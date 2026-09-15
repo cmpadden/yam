@@ -6,7 +6,7 @@ The first vertical slice is intentionally small: a single client and two local s
 
 ## Status
 
-Early implementation. This is a real two-pane local multiplexer—not a tmux replacement yet. It currently has a fixed side-by-side split, basic focus/label modes, a full-frame renderer, and no sessions, scrollback UI, copy mode, or mouse input. libghostty-derived cell colors and basic text styles are rendered, but the renderer is not yet optimized.
+Early implementation. This is a real two-pane local multiplexer—not a tmux replacement yet. It currently has a fixed side-by-side split, basic focus/label modes, and no sessions, scrollback UI, copy mode, or mouse input. PTY output redraws only its own pane; focus and label changes redraw shared UI only. libghostty-derived cell colors and basic text styles are rendered, but a durable cell-diff/output-queue renderer is still pending.
 
 The Ghostty source is a Git submodule pinned at `d4c88d8069912b653d707191388ca98e24751f12`. Clone recursively, or initialize it after cloning:
 
@@ -37,6 +37,8 @@ Run `zig build run` from a real terminal (not a redirected/piped stdin), or use 
 | `Ctrl-a x` | Close the active pane; the remaining pane expands to fill the window. |
 | `Ctrl-a d` | Exit zmux and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
+
+When a pane's child process exits naturally (for example, `exit` or `Ctrl-d` in its shell), zmux also closes that pane immediately. The surviving pane expands to the complete terminal; when the last pane exits, zmux restores the outer terminal and exits.
 
 ### Configuration
 

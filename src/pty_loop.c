@@ -26,6 +26,7 @@
 #define LABEL_TIMEOUT_MS 2000
 
 static volatile sig_atomic_t resize_pending;
+static volatile sig_atomic_t child_exit_pending;
 
 struct Config {
     unsigned char prefix;
@@ -93,6 +94,11 @@ static void load_config(struct Config *config) {
 static void on_winch(int signal_number) {
     (void)signal_number;
     resize_pending = 1;
+}
+
+static void on_sigchld(int signal_number) {
+    (void)signal_number;
+    child_exit_pending = 1;
 }
 
 static int write_all(int fd, const char *buffer, size_t length) {
@@ -272,16 +278,36 @@ static void write_codepoint(uint32_t codepoint) {
     (void)write_all(STDOUT_FILENO, utf8, length);
 }
 
-static void draw_pane_content(struct Pane *pane) {
+static void clear_pane(const struct Pane *pane) {
+    // Erase-character is constrained to the pane's row, unlike CSI 2 K which
+    // would erase the entire physical terminal row and damage a neighbor.
+    char sequence[32];
+    const int length = snprintf(sequence, sizeof(sequence), "\033[%uX", pane->columns);
+    if (length <= 0) return;
+    for (uint16_t y = 0; y < pane->rows; y++) {
+        move_cursor(pane->x, y);
+        (void)write_all(STDOUT_FILENO, sequence, (size_t)length);
+    }
+}
+
+static void draw_pane_content(struct Pane *pane, bool dirty_only) {
     if (ghostty_render_state_update(pane->render_state, pane->terminal) != GHOSTTY_SUCCESS ||
         ghostty_render_state_get(pane->render_state,
                                  GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
                                  &pane->row_iterator) != GHOSTTY_SUCCESS) return;
 
+    uint16_t sequential_y = 0;
     uint16_t y = 0;
-    bool style_active = false;
-    while (ghostty_render_state_row_iterator_next(pane->row_iterator)) {
-        uint16_t x = 0;
+    while (dirty_only
+               ? ghostty_render_state_row_iterator_next_dirty(pane->row_iterator, &y)
+               : ghostty_render_state_row_iterator_next(pane->row_iterator)) {
+        if (!dirty_only) y = sequential_y++;
+        // Paint the complete dirty row, including blanks. This is necessary
+        // when an application replaces a longer line with a shorter one, but
+        // avoids touching all non-dirty rows in the pane.
+        move_cursor(pane->x, y);
+        (void)write_all(STDOUT_FILENO, "\033[0m", 4);
+        bool style_active = false;
         if (ghostty_render_state_row_get(pane->row_iterator,
                                          GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
                                          &pane->row_cells) == GHOSTTY_SUCCESS) {
@@ -291,23 +317,21 @@ static void draw_pane_content(struct Pane *pane) {
                 (void)ghostty_render_state_row_cells_get(
                     pane->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw_cell);
                 (void)ghostty_cell_get(raw_cell, GHOSTTY_CELL_DATA_WIDE, &width);
-                if (width == GHOSTTY_CELL_WIDE_SPACER_TAIL) {
-                    x++;
-                    continue;
-                }
+                if (width == GHOSTTY_CELL_WIDE_SPACER_TAIL) continue;
 
                 uint32_t grapheme_length = 0;
                 (void)ghostty_render_state_row_cells_get(
                     pane->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
                     &grapheme_length);
                 if (grapheme_length == 0) {
-                    x++;
+                    if (style_active) {
+                        (void)write_all(STDOUT_FILENO, "\033[0m", 4);
+                        style_active = false;
+                    }
+                    (void)write_all(STDOUT_FILENO, " ", 1);
                     continue;
                 }
 
-                // The outer frame was erased before composition. Sparse
-                // output avoids emitting thousands of blank cells per redraw.
-                move_cursor(pane->x + x, y);
                 apply_style(pane->row_cells, &style_active);
                 uint32_t codepoints[16] = {0};
                 (void)ghostty_render_state_row_cells_get(
@@ -315,12 +339,10 @@ static void draw_pane_content(struct Pane *pane) {
                     codepoints);
                 const uint32_t limit = grapheme_length < 16 ? grapheme_length : 16;
                 for (uint32_t index = 0; index < limit; index++) write_codepoint(codepoints[index]);
-                x++;
             }
         }
-        y++;
+        if (style_active) (void)write_all(STDOUT_FILENO, "\033[0m", 4);
     }
-    if (style_active) (void)write_all(STDOUT_FILENO, "\033[0m", 4);
     (void)ghostty_render_state_clean(pane->render_state);
 }
 
@@ -339,22 +361,77 @@ static void draw_label(const struct Pane *pane, unsigned int label, bool focused
     (void)write_all(STDOUT_FILENO, "\033[0m", 4);
 }
 
-static void render(struct Pane panes[PANE_COUNT], uint16_t outer_rows,
-                   unsigned int focused, bool show_labels) {
-    (void)write_all(STDOUT_FILENO, "\033[H\033[2J\033[?25l", 13);
-    for (unsigned int index = 0; index < PANE_COUNT; index++) {
-        if (panes[index].open) draw_pane_content(&panes[index]);
+static void begin_update(void) {
+    // Synchronized updates prevent a terminal that supports DEC mode 2026
+    // from presenting a half-painted pane/frame to the user.
+    (void)write_all(STDOUT_FILENO, "\033[?2026h", 8);
+}
+
+static void end_update(void) {
+    (void)write_all(STDOUT_FILENO, "\033[?2026l", 8);
+}
+
+static void draw_focused_cursor(const struct Pane *pane, bool hidden_by_ui) {
+    bool visible = false;
+    uint16_t x = 0;
+    uint16_t y = 0;
+    (void)ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, &visible);
+    (void)ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_X, &x);
+    (void)ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &y);
+    if (hidden_by_ui || !visible || x >= pane->columns || y >= pane->rows) {
+        (void)write_all(STDOUT_FILENO, "\033[?25l", 6);
+        return;
     }
-    if (panes[0].open && panes[1].open) {
-        // A focused border communicates which pane receives input, as tmux's
-        // pane-active-border-style does, without boxing each pane.
-        draw_separator(panes[1].x - 1, outer_rows, true);
-    }
+    move_cursor(pane->x + x, y);
+    // Use a steady block until cursor-shape translation becomes part of the
+    // terminal adapter. The position/visibility are application-owned.
+    (void)write_all(STDOUT_FILENO, "\033[2 q\033[?25h", 11);
+}
+
+static void draw_shared_ui(const struct Pane panes[PANE_COUNT], uint16_t outer_rows,
+                           unsigned int focused, bool show_labels) {
+    if (panes[0].open && panes[1].open) draw_separator(panes[1].x - 1, outer_rows, true);
     if (show_labels) {
         for (unsigned int index = 0; index < PANE_COUNT; index++) {
             if (panes[index].open) draw_label(&panes[index], index, index == focused);
         }
     }
+    if (panes[focused].open) draw_focused_cursor(&panes[focused], show_labels);
+}
+
+static void render_ui(const struct Pane panes[PANE_COUNT], uint16_t outer_rows,
+                      unsigned int focused, bool show_labels) {
+    begin_update();
+    draw_shared_ui(panes, outer_rows, focused, show_labels);
+    end_update();
+}
+
+static void render_all(struct Pane panes[PANE_COUNT], uint16_t outer_rows,
+                       unsigned int focused, bool show_labels, bool clear_outer) {
+    begin_update();
+    if (clear_outer) (void)write_all(STDOUT_FILENO, "\033[H\033[2J", 7);
+    for (unsigned int index = 0; index < PANE_COUNT; index++) {
+        if (!panes[index].open) continue;
+        clear_pane(&panes[index]);
+        draw_pane_content(&panes[index], false);
+    }
+    draw_shared_ui(panes, outer_rows, focused, show_labels);
+    end_update();
+}
+
+static void render_dirty_panes(struct Pane panes[PANE_COUNT], uint16_t outer_rows,
+                               unsigned int focused, bool show_labels,
+                               const bool dirty[PANE_COUNT]) {
+    // Drain all ready PTYs before this call. One synchronized batch amortizes
+    // separator/label/cursor work across concurrent pane output and avoids
+    // repainting shared UI once for every 16 KiB read.
+    begin_update();
+    for (unsigned int index = 0; index < PANE_COUNT; index++) {
+        if (!dirty[index] || !panes[index].open) continue;
+        draw_pane_content(&panes[index], true);
+    }
+    draw_shared_ui(panes, outer_rows, focused, show_labels);
+    end_update();
 }
 
 static int set_raw_mode(int fd, struct termios *saved) {
@@ -406,7 +483,7 @@ static unsigned int next_open_pane(const struct Pane panes[PANE_COUNT], unsigned
 
 static unsigned int pane_in_direction(const struct Pane panes[PANE_COUNT],
                                       unsigned int current, unsigned char direction) {
-    // The initial layout is a fixed horizontal split. Keep directional keys in
+    // The initial layout is a fixed side-by-side split. Keep directional keys in
     // the input API now; once the layout becomes a tree this function will
     // select the geometrically nearest pane in the requested direction.
     if (direction == 'h' && current == 1 && panes[0].open) return 0;
@@ -423,6 +500,26 @@ static void close_pane(struct Pane *pane) {
     pane->open = false;
     pane_terminate_and_reap(pane);
     pane_destroy(pane);
+}
+
+// Reap naturally exited children independently of PTY readability. A child
+// can exit while output is still buffered, or close its slave side without an
+// immediately useful PTY read event; neither case should leave a dead pane.
+static bool reap_exited_panes(struct Pane panes[PANE_COUNT]) {
+    bool changed = false;
+    for (unsigned int index = 0; index < PANE_COUNT; index++) {
+        struct Pane *pane = &panes[index];
+        if (!pane->open) continue;
+        const pid_t result = waitpid(pane->child, NULL, WNOHANG);
+        if (result == 0) continue;
+        if (result == pane->child || (result == -1 && errno == ECHILD)) {
+            pane->child = 0;
+            pane->open = false;
+            pane_destroy(pane);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 int zmux_run_pty_loop(const char *shell) {
@@ -458,20 +555,41 @@ int zmux_run_pty_loop(const char *shell) {
     sigemptyset(&winch_action.sa_mask);
     (void)sigaction(SIGWINCH, &winch_action, &old_winch);
 
+    struct sigaction old_sigchld;
+    struct sigaction sigchld_action = {0};
+    sigchld_action.sa_handler = on_sigchld;
+    sigemptyset(&sigchld_action.sa_mask);
+    // Deliberately omit SA_RESTART: SIGCHLD interrupts select so a naturally
+    // exited pane is removed and the survivor is expanded immediately.
+    (void)sigaction(SIGCHLD, &sigchld_action, &old_sigchld);
+
     (void)write_all(STDOUT_FILENO, "\033[?1049h\033[?25l", 14);
     unsigned int focused = 0;
     bool prefix = false;
     bool selecting_pane = false;
     uint64_t labels_until = 0;
-    render(panes, size.ws_row, focused, false);
+    render_all(panes, size.ws_row, focused, false, true);
 
     bool running = true;
     while (running && !all_panes_closed(panes)) {
+        if (child_exit_pending) child_exit_pending = 0;
+        if (reap_exited_panes(panes)) {
+            if (all_panes_closed(panes)) break;
+            if (!panes[focused].open) focused = next_open_pane(panes, focused);
+            labels_until = 0;
+            selecting_pane = false;
+            layout_panes(panes, size.ws_col, size.ws_row);
+            // A pane disappeared, so clear once to remove its old cells.
+            render_all(panes, size.ws_row, focused, false, true);
+        }
+
         if (resize_pending) {
             resize_pending = 0;
             if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) == 0 &&
-                size.ws_col >= 12 && size.ws_row >= 4) layout_panes(panes, size.ws_col, size.ws_row);
-            render(panes, size.ws_row, focused, monotonic_milliseconds() < labels_until);
+                size.ws_col >= 3 && size.ws_row >= 1) {
+                layout_panes(panes, size.ws_col, size.ws_row);
+                render_all(panes, size.ws_row, focused, selecting_pane && monotonic_milliseconds() < labels_until, true);
+            }
         }
 
         const uint64_t now = monotonic_milliseconds();
@@ -482,7 +600,7 @@ int zmux_run_pty_loop(const char *shell) {
         FD_SET(STDIN_FILENO, &readable);
         int highest_fd = STDIN_FILENO;
         for (unsigned int index = 0; index < PANE_COUNT; index++) {
-            if (!panes[index].open) continue;
+            if (!panes[index].open || panes[index].pty_master < 0) continue;
             FD_SET(panes[index].pty_master, &readable);
             if (panes[index].pty_master > highest_fd) highest_fd = panes[index].pty_master;
         }
@@ -502,7 +620,9 @@ int zmux_run_pty_loop(const char *shell) {
         }
         if (ready == 0) {
             selecting_pane = false;
-            render(panes, size.ws_row, focused, false);
+            // Labels overwrite application cells. Restore their underlying
+            // cells without clearing or repainting the physical terminal.
+            render_all(panes, size.ws_row, focused, false, false);
             continue;
         }
 
@@ -520,10 +640,9 @@ int zmux_run_pty_loop(const char *shell) {
                     labels_until = 0;
                     if (byte >= '0' && byte < '0' + PANE_COUNT && panes[byte - '0'].open) {
                         focused = byte - '0';
-                        render(panes, size.ws_row, focused, false);
+                        // Restore cells hidden by labels in both panes.
+                        render_all(panes, size.ws_row, focused, false, false);
                     } else if (panes[focused].open) {
-                        // A non-number leaves selection mode and is delivered
-                        // normally instead of being swallowed.
                         (void)write_all(panes[focused].pty_master, (const char *)&byte, 1);
                     }
                     continue;
@@ -531,25 +650,25 @@ int zmux_run_pty_loop(const char *shell) {
                 if (prefix) {
                     prefix = false;
                     if (byte == config.prefix) (void)write_all(panes[focused].pty_master, (const char *)&byte, 1);
-                    else if (byte == 'o') { focused = next_open_pane(panes, focused); render(panes, size.ws_row, focused, show_labels); }
+                    else if (byte == 'o') { focused = next_open_pane(panes, focused); render_ui(panes, size.ws_row, focused, show_labels); }
                     else if (byte == 'h' || byte == 'j' || byte == 'k' || byte == 'l') {
                         focused = pane_in_direction(panes, focused, byte);
-                        render(panes, size.ws_row, focused, show_labels);
+                        render_ui(panes, size.ws_row, focused, show_labels);
                     }
                     else if (byte == 'q') {
                         selecting_pane = true;
                         labels_until = monotonic_milliseconds() + LABEL_TIMEOUT_MS;
-                        render(panes, size.ws_row, focused, true);
+                        render_ui(panes, size.ws_row, focused, true);
                     }
                     else if (byte == 'x') {
                         close_pane(&panes[focused]);
                         labels_until = 0;
                         if (!all_panes_closed(panes)) focused = next_open_pane(panes, focused);
                         layout_panes(panes, size.ws_col, size.ws_row);
-                        render(panes, size.ws_row, focused, false);
+                        render_all(panes, size.ws_row, focused, false, true);
                     }
                     else if (byte == 'd') goto shutdown;
-                    else if (byte >= '0' && byte < '0' + PANE_COUNT && panes[byte - '0'].open) { focused = byte - '0'; labels_until = 0; render(panes, size.ws_row, focused, false); }
+                    else if (byte >= '0' && byte < '0' + PANE_COUNT && panes[byte - '0'].open) { focused = byte - '0'; labels_until = 0; render_ui(panes, size.ws_row, focused, false); }
                     continue;
                 }
                 if (byte == config.prefix) { prefix = true; continue; }
@@ -557,16 +676,35 @@ int zmux_run_pty_loop(const char *shell) {
             }
         }
 
+        bool dirty[PANE_COUNT] = { false, false };
         for (unsigned int index = 0; index < PANE_COUNT; index++) {
-            if (!panes[index].open || !FD_ISSET(panes[index].pty_master, &readable)) continue;
-            char output[16 * 1024];
-            const ssize_t count = read(panes[index].pty_master, output, sizeof(output));
-            if (count > 0) {
-                ghostty_terminal_vt_write(panes[index].terminal, (const uint8_t *)output, (size_t)count);
-                render(panes, size.ws_row, focused, monotonic_milliseconds() < labels_until);
-            } else if (count == 0 || (count < 0 && errno == EIO)) {
-                panes[index].open = false;
+            struct Pane *pane = &panes[index];
+            if (!pane->open || pane->pty_master < 0 || !FD_ISSET(pane->pty_master, &readable)) continue;
+
+            // PTYs are nonblocking. Drain the ready stream into libghostty so
+            // a busy TUI results in one render batch per loop turn, not one
+            // render for every read-sized chunk.
+            for (;;) {
+                char output[16 * 1024];
+                const ssize_t count = read(pane->pty_master, output, sizeof(output));
+                if (count > 0) {
+                    ghostty_terminal_vt_write(pane->terminal, (const uint8_t *)output, (size_t)count);
+                    dirty[index] = true;
+                    continue;
+                }
+                if (count == 0 || (count < 0 && errno == EIO)) {
+                    (void)close(pane->pty_master);
+                    pane->pty_master = -1;
+                }
+                // EAGAIN means this PTY is drained. Other errors will be
+                // resolved by the child-reaping lifecycle path above.
+                break;
             }
+        }
+        if (dirty[0] || dirty[1]) {
+            render_dirty_panes(panes, size.ws_row, focused,
+                               selecting_pane && monotonic_milliseconds() < labels_until,
+                               dirty);
         }
     }
 
@@ -574,6 +712,7 @@ shutdown:
     (void)write_all(STDOUT_FILENO, "\033[?25h\033[?1049l", 14);
     (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved);
     (void)sigaction(SIGWINCH, &old_winch, NULL);
+    (void)sigaction(SIGCHLD, &old_sigchld, NULL);
     for (unsigned int index = 0; index < PANE_COUNT; index++) {
         pane_terminate_and_reap(&panes[index]);
         pane_destroy(&panes[index]);

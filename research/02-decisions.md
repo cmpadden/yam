@@ -40,7 +40,7 @@
 
 **Why:** Layers, clipping, wide characters, cursor state, and resize correctness are easier to reason about with a single authoritative frame.
 
-**Consequence:** Performance may be poor under sustained redraw. The renderer API must nevertheless retain `previous_frame`/damage hooks so ANSI diffing can be added without changing pane semantics.
+**Consequence:** The current implementation drains ready PTYs before one synchronized render batch, repaints only libghostty-reported dirty rows of changed panes, and redraws shared UI once. It does not clear the outer terminal during normal PTY output. A durable `previous_frame` cell diff and output queue remain necessary for optimal performance and back-pressure handling.
 
 ### D-006: Pane labels are compositor state
 
