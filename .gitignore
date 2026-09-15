@@ -1,0 +1,9 @@
+# Zig build artifacts and caches
+.zig-cache/
+zig-out/
+
+# Editor and operating-system state
+.DS_Store
+
+# Zig package downloads
+zig-pkg/

@@ -1,0 +1,10 @@
+.{
+    .name = .zmux,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.16.0",
+    .paths = .{""},
+    .dependencies = .{
+        .ghostty = .{ .path = "deps/ghostty" },
+    },
+    .fingerprint = 0x695fb32a93e6afcc,
+}
