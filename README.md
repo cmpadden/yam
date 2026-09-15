@@ -6,7 +6,7 @@ The first vertical slice is intentionally small: a single client and two local s
 
 ## Status
 
-Early implementation. This is a real two-pane local multiplexer—not a tmux replacement yet. It currently has a fixed side-by-side split, basic focus/label modes, and no sessions, scrollback UI, copy mode, or mouse input. PTY output redraws only its own pane; focus and label changes redraw shared UI only. libghostty-derived cell colors and basic text styles are rendered, but a durable cell-diff/output-queue renderer is still pending.
+Early implementation. This is a real two-pane local multiplexer—not a tmux replacement yet. It currently has a fixed side-by-side split, basic focus/label modes, and no sessions, scrollback UI, copy mode, or mouse input. PTY output redraws only its own pane; focus and label changes redraw shared UI only. libghostty-derived cell colors and basic text styles are rendered; ANSI 16/256 palette colors remain palette-indexed so the outer terminal theme resolves them. A durable cell-diff/output-queue renderer is still pending.
 
 The Ghostty source is a Git submodule pinned at `d4c88d8069912b653d707191388ca98e24751f12`. Clone recursively, or initialize it after cloning:
 

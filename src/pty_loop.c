@@ -216,6 +216,51 @@ static void draw_separator(uint16_t x, uint16_t rows, bool focused) {
     (void)write_all(STDOUT_FILENO, "\033[0m", 4);
 }
 
+static void apply_color(GhosttyStyleColor color, bool foreground) {
+    if (color.tag == GHOSTTY_STYLE_COLOR_NONE) return;
+
+    char sequence[32];
+    int length = 0;
+    if (color.tag == GHOSTTY_STYLE_COLOR_PALETTE) {
+        const uint8_t index = color.value.palette;
+        if (index < 8) {
+            length = snprintf(sequence, sizeof(sequence), "\033[%um",
+                              (foreground ? 30 : 40) + index);
+        } else if (index < 16) {
+            length = snprintf(sequence, sizeof(sequence), "\033[%um",
+                              (foreground ? 90 : 100) + (index - 8));
+        } else {
+            length = snprintf(sequence, sizeof(sequence), "\033[%u;5;%um",
+                              foreground ? 38 : 48, index);
+        }
+    } else if (color.tag == GHOSTTY_STYLE_COLOR_RGB) {
+        const GhosttyColorRgb rgb = color.value.rgb;
+        length = snprintf(sequence, sizeof(sequence), "\033[%u;2;%u;%u;%um",
+                          foreground ? 38 : 48, rgb.r, rgb.g, rgb.b);
+    }
+    if (length > 0) (void)write_all(STDOUT_FILENO, sequence, (size_t)length);
+}
+
+static void apply_cell_background(GhosttyCell cell) {
+    GhosttyCellContentTag content_tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
+    (void)ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CONTENT_TAG, &content_tag);
+    if (content_tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+        GhosttyColorPaletteIndex index = 0;
+        (void)ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &index);
+        apply_color((GhosttyStyleColor){
+            .tag = GHOSTTY_STYLE_COLOR_PALETTE,
+            .value.palette = index,
+        }, false);
+    } else if (content_tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+        GhosttyColorRgb rgb = {0};
+        (void)ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb);
+        apply_color((GhosttyStyleColor){
+            .tag = GHOSTTY_STYLE_COLOR_RGB,
+            .value.rgb = rgb,
+        }, false);
+    }
+}
+
 static void apply_style(GhosttyRenderStateRowCells cells, bool *style_active) {
     bool has_styling = false;
     (void)ghostty_render_state_row_cells_get(
@@ -239,22 +284,11 @@ static void apply_style(GhosttyRenderStateRowCells cells, bool *style_active) {
     if (style.invisible) (void)write_all(STDOUT_FILENO, "\033[8m", 4);
     if (style.strikethrough) (void)write_all(STDOUT_FILENO, "\033[9m", 4);
 
-    GhosttyColorRgb color;
-    char sequence[32];
-    if (ghostty_render_state_row_cells_get(
-            cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &color) ==
-        GHOSTTY_SUCCESS) {
-        const int length = snprintf(sequence, sizeof(sequence), "\033[38;2;%u;%u;%um",
-                                    color.r, color.g, color.b);
-        if (length > 0) (void)write_all(STDOUT_FILENO, sequence, (size_t)length);
-    }
-    if (ghostty_render_state_row_cells_get(
-            cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &color) ==
-        GHOSTTY_SUCCESS) {
-        const int length = snprintf(sequence, sizeof(sequence), "\033[48;2;%u;%u;%um",
-                                    color.r, color.g, color.b);
-        if (length > 0) (void)write_all(STDOUT_FILENO, sequence, (size_t)length);
-    }
+    // Preserve palette identity. Resolving this through libghostty and then
+    // emitting RGB would substitute libghostty's palette for the outer
+    // terminal's active theme, making indexed colors differ from tmux.
+    apply_color(style.fg_color, true);
+    apply_color(style.bg_color, false);
 }
 
 static void write_codepoint(uint32_t codepoint) {
@@ -333,6 +367,7 @@ static void draw_pane_content(struct Pane *pane, bool dirty_only) {
                 }
 
                 apply_style(pane->row_cells, &style_active);
+                apply_cell_background(raw_cell);
                 uint32_t codepoints[16] = {0};
                 (void)ghostty_render_state_row_cells_get(
                     pane->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
