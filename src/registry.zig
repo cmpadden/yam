@@ -10,6 +10,35 @@ const c = @cImport({
 /// The versioned, line-oriented live-session record. It deliberately avoids a
 /// JSON compatibility contract; unknown future fields may be ignored by a
 /// reader after it validates the required v1 keys.
+pub const Paths = struct {
+    id: transport.SessionId,
+    root: [108]u8 = undefined,
+    root_len: usize,
+    socket: [108]u8 = undefined,
+    socket_len: usize,
+    metadata: [108]u8 = undefined,
+    metadata_len: usize,
+
+    pub fn init(id: transport.SessionId) !Paths {
+        var value: Paths = .{ .id = id, .root_len = 0, .socket_len = 0, .metadata_len = 0 };
+        const root = try transport.runtimeRoot(&value.root);
+        value.root_len = root.len;
+        const socket = try transport.sessionPath(&value.socket, root, id, "sock");
+        value.socket_len = socket.len;
+        const metadata = try transport.sessionPath(&value.metadata, root, id, "meta");
+        value.metadata_len = metadata.len;
+        return value;
+    }
+
+    pub fn socketPath(self: *const Paths) [:0]const u8 {
+        return self.socket[0..self.socket_len :0];
+    }
+
+    pub fn metadataPath(self: *const Paths) [:0]const u8 {
+        return self.metadata[0..self.metadata_len :0];
+    }
+};
+
 pub const Record = struct {
     id: transport.SessionId,
     pid: c_int,
@@ -43,6 +72,12 @@ pub fn publish(path: [*:0]const u8, record: Record) !void {
 
 pub fn remove(path: [*:0]const u8) !void {
     if (!c.yam_registry_publish(path, null)) return error.RegistryRemoveFailed;
+}
+
+test "registry paths bind one opaque ID to socket and metadata names" {
+    const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
+    try std.testing.expect(std.mem.endsWith(u8, paths.socketPath(), "/moss-7f4c91.sock"));
+    try std.testing.expect(std.mem.endsWith(u8, paths.metadataPath(), "/moss-7f4c91.meta"));
 }
 
 test "registry records are small versioned line-oriented metadata" {
