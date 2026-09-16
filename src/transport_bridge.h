@@ -13,6 +13,8 @@ YamConnection *yam_listener_accept(YamListener *listener);
 int yam_listener_fd(const YamListener *listener);
 YamConnection *yam_connection_connect(const char *path);
 int yam_connection_fd(const YamConnection *connection);
+/// Verify the AF_UNIX peer is the same effective Unix user as this process.
+bool yam_connection_is_same_user(const YamConnection *connection);
 /// One nonblocking operation. Read returns 0 on EOF and -2 on EAGAIN;
 /// write returns 0 on EAGAIN. Both return -1 for permanent failure.
 long yam_connection_read(YamConnection *connection, void *bytes,

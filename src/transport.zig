@@ -37,6 +37,10 @@ pub const Connection = struct {
         return c.yam_connection_fd(self.raw);
     }
 
+    pub fn isSameUser(self: Connection) bool {
+        return c.yam_connection_is_same_user(self.raw);
+    }
+
     pub const Read = union(enum) { bytes: usize, eof, would_block };
 
     pub fn read(self: *Connection, bytes: []u8) !Read {
@@ -96,6 +100,8 @@ test "owner-only Unix listener accepts a nonblocking local connection" {
     try std.testing.expect(listener.fd() >= 0);
     try std.testing.expect(client.fd() >= 0);
     try std.testing.expect(server.fd() >= 0);
+    try std.testing.expect(client.isSameUser());
+    try std.testing.expect(server.isSameUser());
 
     try std.testing.expectEqual(@as(usize, 3), try client.write("yam"));
     var bytes: [8]u8 = undefined;

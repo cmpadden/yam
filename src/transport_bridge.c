@@ -119,6 +119,24 @@ int yam_connection_fd(const YamConnection *connection) {
   return connection ? connection->fd : -1;
 }
 
+bool yam_connection_is_same_user(const YamConnection *connection) {
+  if (!connection || connection->fd < 0)
+    return false;
+#if defined(__APPLE__) || defined(__FreeBSD__)
+  uid_t euid;
+  gid_t egid;
+  return getpeereid(connection->fd, &euid, &egid) == 0 && euid == geteuid();
+#elif defined(SO_PEERCRED)
+  struct ucred peer;
+  socklen_t length = sizeof(peer);
+  return getsockopt(connection->fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) ==
+             0 &&
+         peer.uid == geteuid();
+#else
+  return false;
+#endif
+}
+
 long yam_connection_read(YamConnection *connection, void *bytes,
                          unsigned long length) {
   if (!connection || (!bytes && length != 0))

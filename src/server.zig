@@ -213,7 +213,7 @@ pub const Server = struct {
     /// are closed immediately without disturbing the active attachment.
     pub fn acceptPending(self: *Server, listener: *transport.Listener) !bool {
         var connection = listener.accept() orelse return false;
-        if (self.attachment.attached() or self.pending_attachment != null) {
+        if (!connection.isSameUser() or self.attachment.attached() or self.pending_attachment != null) {
             connection.deinit();
             return false;
         }
