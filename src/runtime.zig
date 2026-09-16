@@ -50,10 +50,12 @@ pub fn run(shell: [*:0]const u8) !void {
     defer output.deinit(allocator);
 
     try relayoutAll(&session, size, &separators);
-    try render(&session, allocator, &desired, &presented, &separators, &output, config.pane_active_border, null, true);
+    try render(&session, allocator, &desired, &presented, &separators, &output, config.pane_active_border, null, false, 0, true);
 
     var prefix_pending = false;
     var renaming = false;
+    var scrolling = false;
+    var scroll_offset: u64 = 0;
     var rename_buffer: [window_mod.NameMax]u8 = undefined;
     var rename_length: usize = 0;
     var running = true;
@@ -103,6 +105,24 @@ pub fn run(shell: [*:0]const u8) !void {
                     redraw = true;
                     continue;
                 }
+                if (scrolling) {
+                    const window = session.active();
+                    const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
+                    const handle = pane.handle orelse continue;
+                    switch (byte) {
+                        0x15 => scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2)))), // Ctrl-u
+                        0x04 => scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2))), // Ctrl-d
+                        'k' => scroll_offset = handle.scroll(-1),
+                        'j' => scroll_offset = handle.scroll(1),
+                        'q', 0x1b, '\r', '\n' => {
+                            handle.scrollBottom();
+                            scrolling = false;
+                        },
+                        else => {},
+                    }
+                    redraw = true;
+                    continue;
+                }
                 if (!prefix_pending) {
                     if (byte == config.prefix) {
                         prefix_pending = true;
@@ -134,6 +154,14 @@ pub fn run(shell: [*:0]const u8) !void {
                     ',' => {
                         renaming = true;
                         rename_length = 0;
+                        redraw = true;
+                    },
+                    '[' => {
+                        const window = session.active();
+                        const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
+                        const handle = pane.handle orelse continue;
+                        scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
+                        scrolling = true;
                         redraw = true;
                     },
                     'v', 's' => {
@@ -211,6 +239,7 @@ pub fn run(shell: [*:0]const u8) !void {
         }
         for (closed.items) |target| {
             const window = &(session.windows[target.window] orelse continue);
+            if (scrolling and target.window == session.active_window and window.focused_pane == target.pane) scrolling = false;
             _ = window.removePane(target.pane);
             layout_changed = true;
         }
@@ -243,6 +272,8 @@ pub fn run(shell: [*:0]const u8) !void {
             &output,
             config.pane_active_border,
             if (renaming) rename_buffer[0..rename_length] else null,
+            scrolling,
+            scroll_offset,
             layout_changed,
         );
     }
@@ -277,8 +308,21 @@ fn relayoutAll(session: *session_mod.Session, size: Size, active_separators: *st
     }
 }
 
-fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: *frame.Frame, presented: *frame.Frame, separators: *const std.ArrayListUnmanaged(layout.Separator), output: *ansi.Buffer, separator_color: u8, rename: ?[]const u8, full: bool) !void {
-    try compositor.compose(allocator, session.active(), separators.items, separator_color, rename, desired);
+fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: *frame.Frame, presented: *frame.Frame, separators: *const std.ArrayListUnmanaged(layout.Separator), output: *ansi.Buffer, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, full: bool) !void {
+    // Snapshotting updates libghostty's viewport-derived render state. Read the
+    // scrollbar afterward so the overlay reflects the movement just applied.
+    try compositor.compose(allocator, session.active(), separators.items, separator_color, rename, null, desired);
+    if (scrolling) {
+        const window = session.active();
+        if (window.panes.get(window.focused_pane orelse return)) |pane| {
+            if (pane.handle) |handle| {
+                if (handle.scrollbar()) |scrollbar| try compositor.composeScroll(.{
+                    .offset = scroll_offset,
+                    .maximum = scrollbar.total -| scrollbar.visible_rows,
+                }, desired);
+            }
+        }
+    }
     output.clearRetainingCapacity();
     if (full) try ansi.fullRedraw(allocator, desired, output) else try ansi.present(allocator, presented, desired, output);
     try writeAll(output.items);
@@ -290,6 +334,8 @@ fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: 
             compositor.renameCursorX(name.len, desired.width) + 1,
         });
         try writeAll(bytes);
+    } else if (scrolling) {
+        try writeAll("\x1b[?25l");
     } else try presentCursor(session);
     std.mem.swap(frame.Frame, desired, presented);
 }

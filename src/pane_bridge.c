@@ -98,6 +98,12 @@ YamPane *yam_pane_create(const char *shell, uint16_t columns, uint16_t rows) {
     yam_pane_destroy(pane);
     return NULL;
   }
+  // Keep a useful but bounded history by default. This can become a user
+  // setting without changing pane or viewport ownership.
+  const size_t scrollback_lines = 10000;
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                            &scrollback_lines);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_USERDATA,
                             pane);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
@@ -150,6 +156,54 @@ bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
          ghostty_terminal_get(pane->terminal,
                               GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
                               visible) == GHOSTTY_SUCCESS;
+}
+
+uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {
+  if (!pane || !pane->terminal)
+    return 0;
+  GhosttyTerminalScrollbar scrollbar = {0};
+  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                           &scrollbar) != GHOSTTY_SUCCESS)
+    return 0;
+  const uint64_t maximum =
+      scrollbar.total > scrollbar.len ? scrollbar.total - scrollbar.len : 0;
+  uint64_t target = scrollbar.offset;
+  if (rows < 0) {
+    const uint64_t amount = (uint64_t)(-(rows + 1)) + 1;
+    target = amount > target ? 0 : target - amount;
+  } else {
+    const uint64_t amount = (uint64_t)rows;
+    target = amount > maximum - target ? maximum : target + amount;
+  }
+  ghostty_terminal_scroll_viewport(
+      pane->terminal,
+      (GhosttyTerminalScrollViewport){
+          .tag = GHOSTTY_SCROLL_VIEWPORT_ROW,
+          .value.row = (size_t)target,
+      });
+  return target;
+}
+
+void yam_pane_scroll_bottom(YamPane *pane) {
+  if (!pane || !pane->terminal)
+    return;
+  ghostty_terminal_scroll_viewport(
+      pane->terminal,
+      (GhosttyTerminalScrollViewport){.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM});
+}
+
+bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
+                        uint64_t *visible_rows) {
+  if (!pane || !pane->terminal || !total || !offset || !visible_rows)
+    return false;
+  GhosttyTerminalScrollbar scrollbar = {0};
+  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                           &scrollbar) != GHOSTTY_SUCCESS)
+    return false;
+  *total = scrollbar.total;
+  *offset = scrollbar.offset;
+  *visible_rows = scrollbar.len;
+  return true;
 }
 
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {

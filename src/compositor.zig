@@ -6,7 +6,7 @@ const window_mod = @import("window.zig");
 
 /// Compose the active window into a terminal-sized semantic frame. Inactive
 /// windows are drained by the runtime but never enter this path.
-pub fn compose(allocator: std.mem.Allocator, window: *const window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, desired: *frame.Frame) !void {
+pub fn compose(allocator: std.mem.Allocator, window: *const window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, desired: *frame.Frame) !void {
     desired.clear();
 
     var iterator = window.panes.valueIterator();
@@ -32,7 +32,11 @@ pub fn compose(allocator: std.mem.Allocator, window: *const window_mod.Window, s
         }
     }
 
-    if (rename) |name| try composeRename(name, desired);
+    if (rename) |name| {
+        try composeRename(name, desired);
+    } else if (scroll) |status| {
+        try composeScroll(status, desired);
+    }
 }
 
 const rename_label = "rename-window: ";
@@ -52,6 +56,21 @@ fn composeRename(name: []const u8, desired: *frame.Frame) !void {
         if (x >= desired.width) break;
         try desired.set(x, y, &.{byte}, .text, prompt_style);
         x += 1;
+    }
+}
+
+pub const ScrollStatus = struct { offset: u64, maximum: u64 };
+
+pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
+    if (desired.width == 0 or desired.height == 0) return;
+    var buffer: [96]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "scroll-mode  {d}/{d}  [C-u/C-d/j/k, q to exit]", .{ status.offset, status.maximum });
+    const y = desired.height - 1;
+    const prompt_style = frame.Style{ .inverse = true };
+    for (0..desired.width) |x| desired.setBlank(x, y, prompt_style);
+    for (text, 0..) |byte, x| {
+        if (x >= desired.width) break;
+        try desired.set(x, y, &.{byte}, .text, prompt_style);
     }
 }
 

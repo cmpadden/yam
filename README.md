@@ -11,7 +11,7 @@ Yam owns the outer terminal's alternate screen, routes input to the focused pane
 
 ## Status
 
-Early implementation—not a tmux replacement yet. A session owns ordered, named windows; each window owns an unlimited binary split tree of PTY-backed panes. Every split divides the focused pane in half, and closing a pane promotes its sibling subtree into the released space. Background-window PTYs continue to drain into libghostty while only the active window is composed and rendered. ANSI 16/256 colors remain palette-indexed so the outer terminal theme resolves them. Scrollback UI, copy mode, mouse input, and an fzf-style window picker remain pending.
+Early implementation—not a tmux replacement yet. A session owns ordered, named windows; each window owns an unlimited binary split tree of PTY-backed panes. Every split divides the focused pane in half, and closing a pane promotes its sibling subtree into the released space. Background-window PTYs continue to drain into libghostty while only the active window is composed and rendered. ANSI 16/256 colors remain palette-indexed so the outer terminal theme resolves them. Scroll mode supports viewport movement through retained pane history; text selection/search, mouse input, and an fzf-style window picker remain pending.
 
 The Ghostty source is a Git submodule pinned at `d4c88d8069912b653d707191388ca98e24751f12`. Clone recursively, or initialize it after cloning:
 
@@ -43,8 +43,14 @@ Run `zig build run` from a real terminal (not redirected or piped). Yam starts o
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
+| `Ctrl-a [` | Enter scroll mode for the focused pane. |
+| Scroll mode: `Ctrl-u` / `Ctrl-d` | Scroll up / down half a pane. |
+| Scroll mode: `k` / `j` | Scroll up / down one row. |
+| Scroll mode: `q`, Escape, or Return | Return to the live pane viewport. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
+
+Each pane retains up to 10,000 physical lines of scrollback. Pane output continues to be drained while scroll mode is active; leaving the mode returns to the live bottom viewport. Search and text selection are not implemented yet.
 
 When a pane's child process exits naturally (for example, `exit` or `Ctrl-d` in its shell), yam also closes that pane immediately. The surviving pane expands to the complete terminal. When every pane in a window has exited, Yam closes that window and selects the next open window; when the last window closes, Yam restores the outer terminal and exits.
 

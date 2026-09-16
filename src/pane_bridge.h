@@ -22,6 +22,10 @@ void *yam_pane_terminal(const YamPane *pane);
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
 bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
                      bool *visible);
+uint64_t yam_pane_scroll(YamPane *pane, int64_t rows);
+void yam_pane_scroll_bottom(YamPane *pane);
+bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
+                        uint64_t *visible_rows);
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
 
 /// Drain currently available PTY output into libghostty. Returns the byte

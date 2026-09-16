@@ -40,6 +40,22 @@ pub const Handle = struct {
         return .{ .x = x, .y = y, .visible = visible };
     }
 
+    pub fn scroll(self: Handle, rows: i64) u64 {
+        return c.yam_pane_scroll(self.raw, rows);
+    }
+
+    pub fn scrollBottom(self: Handle) void {
+        c.yam_pane_scroll_bottom(self.raw);
+    }
+
+    pub fn scrollbar(self: Handle) ?Scrollbar {
+        var total: u64 = 0;
+        var offset: u64 = 0;
+        var visible_rows: u64 = 0;
+        if (!c.yam_pane_scrollbar(self.raw, &total, &offset, &visible_rows)) return null;
+        return .{ .total = total, .offset = offset, .visible_rows = visible_rows };
+    }
+
     pub fn write(self: Handle, bytes: []const u8) !usize {
         const result = c.yam_pane_write(self.raw, bytes.ptr, bytes.len);
         if (result < 0) return error.WriteFailed;
@@ -62,6 +78,7 @@ pub const Handle = struct {
 };
 
 pub const Cursor = struct { x: u16, y: u16, visible: bool };
+pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
 
 pub const DrainResult = union(enum) {
     bytes: usize,
