@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ghostty/vt.h>
+#include <ghostty/vt/modes.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -156,13 +157,50 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
   if (!pane || pane->pty_master < 0 || pane->child <= 0 || columns == 0 ||
       rows == 0)
     return false;
+  // libghostty normally reflows primary-screen rows on a width change. That
+  // moves a shell's already rendered prompt, then SIGWINCH makes the shell
+  // draw another prompt relative to the moved cursor. tmux leaves prompt
+  // redraw to the shell, so Yam's PTY panes need resize-without-reflow.
+  //
+  // libghostty does not currently expose reflow as a resize option; it derives
+  // it from DEC wraparound mode. Preserve the application's original mode
+  // while temporarily disabling it for this synchronous resize. This is a
+  // compatibility workaround, not the desired long-term API: replace it with
+  // an explicit libghostty `resize(..., .{ .reflow = false })` option when one
+  // is available.
+  GhosttyTerminalModeConfig wraparound = {.mode = GHOSTTY_MODE_WRAPAROUND};
+  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_MODE,
+                           &wraparound) != GHOSTTY_SUCCESS)
+    return false;
+  const bool restore_wraparound = wraparound.value;
+  if (restore_wraparound) {
+    wraparound.value = false;
+    if (ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_MODE,
+                             &wraparound) != GHOSTTY_SUCCESS)
+      return false;
+  }
+  const GhosttyResult resize_result =
+      ghostty_terminal_resize(pane->terminal, columns, rows, 0, 0);
+  if (restore_wraparound) {
+    wraparound.value = true;
+    (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_MODE,
+                                &wraparound);
+  }
+  if (resize_result != GHOSTTY_SUCCESS)
+    return false;
   const struct winsize size = {.ws_col = columns, .ws_row = rows};
   if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
     return false;
-  if (ghostty_terminal_resize(pane->terminal, columns, rows, 0, 0) !=
-      GHOSTTY_SUCCESS)
+  // Pane frames are recreated at their new dimensions. A terminal reflow does
+  // not promise that libghostty will report every visible row as dirty, so a
+  // retained render cache could repopulate that new frame only partially.
+  // Recreate it to force a complete snapshot on the next composition.
+  yam_vt_render_cache_free(pane->render_cache);
+  pane->render_cache = yam_vt_render_cache_new();
+  if (!pane->render_cache)
     return false;
-  (void)kill(pane->child, SIGWINCH);
+  // TIOCSWINSZ notifies the slave's foreground process group. Do not signal
+  // the original forkpty child ourselves: it may no longer be foreground.
   return true;
 }
 
