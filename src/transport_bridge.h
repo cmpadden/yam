@@ -15,6 +15,10 @@ bool yam_runtime_root(char *destination, unsigned long capacity);
 /// Fill bytes from the operating system's cryptographic random source.
 bool yam_random_bytes(void *destination, unsigned long length);
 
+/// Atomically publish an owner-only metadata record at `path`; passing NULL
+/// content removes the record. The caller supplies already-serialized text.
+bool yam_registry_publish(const char *path, const char *content);
+
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);
 int yam_listener_fd(const YamListener *listener);

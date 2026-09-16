@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
@@ -64,6 +65,43 @@ bool yam_random_bytes(void *destination, unsigned long length) {
   (void)close(fd);
   return true;
 #endif
+}
+
+bool yam_registry_publish(const char *path, const char *content) {
+  if (!path)
+    return false;
+  if (!content)
+    return unlink(path) == 0 || errno == ENOENT;
+  char temporary[sizeof(((struct sockaddr_un *)0)->sun_path) + 32];
+  const int name_length = snprintf(temporary, sizeof(temporary), "%s.tmp.%lu",
+                                   path, (unsigned long)getpid());
+  if (name_length < 0 || (size_t)name_length >= sizeof(temporary))
+    return false;
+  const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_EXCL,
+                      S_IRUSR | S_IWUSR);
+  if (fd < 0)
+    return false;
+  const size_t length = strlen(content);
+  size_t offset = 0;
+  while (offset < length) {
+    const ssize_t count = write(fd, content + offset, length - offset);
+    if (count > 0) {
+      offset += (size_t)count;
+      continue;
+    }
+    if (count < 0 && errno == EINTR)
+      continue;
+    (void)close(fd);
+    (void)unlink(temporary);
+    return false;
+  }
+  const bool durable = fsync(fd) == 0;
+  const bool closed = close(fd) == 0;
+  if (!durable || !closed || rename(temporary, path) != 0) {
+    (void)unlink(temporary);
+    return false;
+  }
+  return chmod(path, S_IRUSR | S_IWUSR) == 0;
 }
 
 bool yam_runtime_root(char *destination, unsigned long capacity) {
