@@ -41,6 +41,48 @@ These are future layers, not prerequisites for proving composition.
 
 Each pane owns exactly one child process, PTY master, and terminal-emulator instance. The runtime owns the outer terminal, all layout state, focus, rendering, and mux UI.
 
+## Terminal state versus composed frame
+
+libghostty stays authoritative for **each pane's terminal semantics**. zmux's composed frame is not a second terminal emulator; it is the terminal-sized presentation state for one attached outer-terminal client.
+
+```text
+                    ┌──────────────────────────────┐
+                    │ outer terminal / Ghostty app │
+                    └──────────────▲───────────────┘
+                                   │ ANSI diff output
+                    ┌──────────────┴───────────────┐
+                    │ zmux composed Frame           │
+                    │                               │
+                    │ pane 0 cells │ separator │    │
+                    │ pane 1 cells │ labels    │    │
+                    │ cursor       │ status UI │    │
+                    └──────▲──────────────────▲─────┘
+                           │                  │
+             copied/composed cells      zmux-owned UI cells
+                           │
+          ┌────────────────┴─────────────────┐
+          │                                  │
+┌─────────▼─────────┐              ┌─────────▼─────────┐
+│ libghostty pane 0 │              │ libghostty pane 1 │
+│ terminal state    │              │ terminal state    │
+│                   │              │                   │
+│ primary/alternate │              │ primary/alternate │
+│ screen, cursor,   │              │ screen, cursor,   │
+│ styles, modes,    │              │ styles, modes,    │
+│ scrollback, etc.  │              │ scrollback, etc.  │
+└─────────▲─────────┘              └─────────▲─────────┘
+          │                                  │
+       PTY 0                              PTY 1
+          │                                  │
+     Pi / shell / vim                   shell / htop
+```
+
+**libghostty owns:** VT parsing, primary/alternate screens, cursor and modes, scrollback, graphemes, wide-cell semantics, styles, and terminal replies to the pane PTY.
+
+**zmux owns:** mapping pane-local cells into outer coordinates, separators and overlays, the physical cursor, capability-aware ANSI serialization, the previously presented frame, and coalescing outer-terminal output.
+
+A PTY update changes libghostty pane state. zmux copies only the corresponding dirty pane rows into its `next_frame`, reapplies any overlapping UI, diffs `next_frame` against `presented_frame`, queues the resulting ANSI spans, and updates `presented_frame` only when those spans are written.
+
 ## Event flow
 
 ### Application output

@@ -47,12 +47,19 @@ zmux reads `$XDG_CONFIG_HOME/zmux/config`, falling back to
 `key = value` convention. Blank lines and `#` comments are ignored.
 
 ```ini
-# Default: ctrl-a
+# Defaults: ctrl-a and colour238 for both border styles.
 prefix = ctrl-a
+pane-border = colour238
+pane-active-border = colour238
 ```
 
-The initial parser accepts `ctrl-a` through `ctrl-z` for `prefix`; unknown or
-malformed settings are ignored. A config file is optional.
+`pane-border` and `pane-active-border` accept tmux-style `colour0` through
+`colour255` (or `color0` through `color255`) and are emitted as indexed colors,
+so the outer terminal theme resolves their final appearance. With the current
+two-pane layout, the one shared separator is adjacent to the active pane and
+uses `pane-active-border`. The initial parser accepts `ctrl-a` through `ctrl-z`
+for `prefix`; unknown or malformed settings are ignored. A config file is
+optional.
 
 ## Repository layout
 

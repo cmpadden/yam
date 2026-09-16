@@ -30,6 +30,8 @@ static volatile sig_atomic_t child_exit_pending;
 
 struct Config {
     unsigned char prefix;
+    uint8_t pane_border_color;
+    uint8_t pane_active_border_color;
 };
 
 struct Pane;
@@ -49,8 +51,27 @@ struct Pane {
     GhosttyRenderStateRowCells row_cells;
 };
 
+static bool parse_palette_color(const char *value, uint8_t *color) {
+    // Match tmux's familiar `colour238` spelling while accepting modern
+    // `color238` too. UI colors intentionally remain palette-indexed so the
+    // outer terminal theme continues to own their final RGB values.
+    const char *number = NULL;
+    if (strncmp(value, "colour", 6) == 0) number = value + 6;
+    else if (strncmp(value, "color", 5) == 0) number = value + 5;
+    if (!number || !*number) return false;
+
+    char *end = NULL;
+    const long parsed = strtol(number, &end, 10);
+    if (*end != '\0' || parsed < 0 || parsed > 255) return false;
+    *color = (uint8_t)parsed;
+    return true;
+}
+
 static void load_config(struct Config *config) {
     config->prefix = 0x01; // Ctrl-a
+    // Match the local tmux defaults: fg=colour238 for both styles.
+    config->pane_border_color = 238;
+    config->pane_active_border_color = 238;
 
     const char *config_home = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
@@ -82,10 +103,15 @@ static void load_config(struct Config *config) {
         *value_end = '\0';
         while (value_end > value && isspace((unsigned char)value_end[-1])) *--value_end = '\0';
 
-        if (strcmp(key, "prefix") != 0) continue;
-        if (strlen(value) == 6 && strncmp(value, "ctrl-", 5) == 0 &&
-            value[5] >= 'a' && value[5] <= 'z') {
-            config->prefix = (unsigned char)(value[5] - 'a' + 1);
+        if (strcmp(key, "prefix") == 0) {
+            if (strlen(value) == 6 && strncmp(value, "ctrl-", 5) == 0 &&
+                value[5] >= 'a' && value[5] <= 'z') {
+                config->prefix = (unsigned char)(value[5] - 'a' + 1);
+            }
+        } else if (strcmp(key, "pane-border") == 0) {
+            (void)parse_palette_color(value, &config->pane_border_color);
+        } else if (strcmp(key, "pane-active-border") == 0) {
+            (void)parse_palette_color(value, &config->pane_active_border_color);
         }
     }
     (void)fclose(file);
@@ -205,10 +231,12 @@ static void pane_resize(struct Pane *pane, uint16_t columns, uint16_t rows) {
     pane->rows = rows;
 }
 
-static void draw_separator(uint16_t x, uint16_t rows, bool focused) {
+static void draw_separator(uint16_t x, uint16_t rows, uint8_t color) {
     // Like tmux's default pane-border behavior, only draw the shared boundary.
     // The physical terminal edges are not pane borders.
-    (void)write_all(STDOUT_FILENO, focused ? "\033[1;36m" : "\033[2m", focused ? 7 : 4);
+    char style[20];
+    const int length = snprintf(style, sizeof(style), "\033[38;5;%um", color);
+    if (length > 0) (void)write_all(STDOUT_FILENO, style, (size_t)length);
     for (uint16_t y = 0; y < rows; y++) {
         move_cursor(x, y);
         (void)write_all(STDOUT_FILENO, "│", 3);
@@ -357,17 +385,19 @@ static void draw_pane_content(struct Pane *pane, bool dirty_only) {
                 (void)ghostty_render_state_row_cells_get(
                     pane->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
                     &grapheme_length);
+
+                // Render every non-tail cell, including blanks. A prompt can
+                // deliberately style its trailing blanks to fill the pane
+                // width; skipping them loses its background. Default blanks
+                // also need to be emitted so subsequent cells retain their
+                // libghostty column positions in this sequential row output.
+                apply_style(pane->row_cells, &style_active);
+                apply_cell_background(raw_cell);
                 if (grapheme_length == 0) {
-                    if (style_active) {
-                        (void)write_all(STDOUT_FILENO, "\033[0m", 4);
-                        style_active = false;
-                    }
                     (void)write_all(STDOUT_FILENO, " ", 1);
                     continue;
                 }
 
-                apply_style(pane->row_cells, &style_active);
-                apply_cell_background(raw_cell);
                 uint32_t codepoints[16] = {0};
                 (void)ghostty_render_state_row_cells_get(
                     pane->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
@@ -424,8 +454,12 @@ static void draw_focused_cursor(const struct Pane *pane, bool hidden_by_ui) {
 }
 
 static void draw_shared_ui(const struct Pane panes[PANE_COUNT], uint16_t outer_rows,
-                           unsigned int focused, bool show_labels) {
-    if (panes[0].open && panes[1].open) draw_separator(panes[1].x - 1, outer_rows, true);
+                           unsigned int focused, bool show_labels, const struct Config *config) {
+    if (panes[0].open && panes[1].open) {
+        // The only shared separator touches the focused pane, so use the
+        // active border style just as tmux does for an adjacent active pane.
+        draw_separator(panes[1].x - 1, outer_rows, config->pane_active_border_color);
+    }
     if (show_labels) {
         for (unsigned int index = 0; index < PANE_COUNT; index++) {
             if (panes[index].open) draw_label(&panes[index], index, index == focused);
@@ -435,14 +469,15 @@ static void draw_shared_ui(const struct Pane panes[PANE_COUNT], uint16_t outer_r
 }
 
 static void render_ui(const struct Pane panes[PANE_COUNT], uint16_t outer_rows,
-                      unsigned int focused, bool show_labels) {
+                      unsigned int focused, bool show_labels, const struct Config *config) {
     begin_update();
-    draw_shared_ui(panes, outer_rows, focused, show_labels);
+    draw_shared_ui(panes, outer_rows, focused, show_labels, config);
     end_update();
 }
 
 static void render_all(struct Pane panes[PANE_COUNT], uint16_t outer_rows,
-                       unsigned int focused, bool show_labels, bool clear_outer) {
+                       unsigned int focused, bool show_labels, bool clear_outer,
+                       const struct Config *config) {
     begin_update();
     if (clear_outer) (void)write_all(STDOUT_FILENO, "\033[H\033[2J", 7);
     for (unsigned int index = 0; index < PANE_COUNT; index++) {
@@ -450,13 +485,13 @@ static void render_all(struct Pane panes[PANE_COUNT], uint16_t outer_rows,
         clear_pane(&panes[index]);
         draw_pane_content(&panes[index], false);
     }
-    draw_shared_ui(panes, outer_rows, focused, show_labels);
+    draw_shared_ui(panes, outer_rows, focused, show_labels, config);
     end_update();
 }
 
 static void render_dirty_panes(struct Pane panes[PANE_COUNT], uint16_t outer_rows,
                                unsigned int focused, bool show_labels,
-                               const bool dirty[PANE_COUNT]) {
+                               const bool dirty[PANE_COUNT], const struct Config *config) {
     // Drain all ready PTYs before this call. One synchronized batch amortizes
     // separator/label/cursor work across concurrent pane output and avoids
     // repainting shared UI once for every 16 KiB read.
@@ -465,7 +500,7 @@ static void render_dirty_panes(struct Pane panes[PANE_COUNT], uint16_t outer_row
         if (!dirty[index] || !panes[index].open) continue;
         draw_pane_content(&panes[index], true);
     }
-    draw_shared_ui(panes, outer_rows, focused, show_labels);
+    draw_shared_ui(panes, outer_rows, focused, show_labels, config);
     end_update();
 }
 
@@ -603,7 +638,7 @@ int zmux_run_pty_loop(const char *shell) {
     bool prefix = false;
     bool selecting_pane = false;
     uint64_t labels_until = 0;
-    render_all(panes, size.ws_row, focused, false, true);
+    render_all(panes, size.ws_row, focused, false, true, &config);
 
     bool running = true;
     while (running && !all_panes_closed(panes)) {
@@ -615,7 +650,7 @@ int zmux_run_pty_loop(const char *shell) {
             selecting_pane = false;
             layout_panes(panes, size.ws_col, size.ws_row);
             // A pane disappeared, so clear once to remove its old cells.
-            render_all(panes, size.ws_row, focused, false, true);
+            render_all(panes, size.ws_row, focused, false, true, &config);
         }
 
         if (resize_pending) {
@@ -623,7 +658,7 @@ int zmux_run_pty_loop(const char *shell) {
             if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) == 0 &&
                 size.ws_col >= 3 && size.ws_row >= 1) {
                 layout_panes(panes, size.ws_col, size.ws_row);
-                render_all(panes, size.ws_row, focused, selecting_pane && monotonic_milliseconds() < labels_until, true);
+                render_all(panes, size.ws_row, focused, selecting_pane && monotonic_milliseconds() < labels_until, true, &config);
             }
         }
 
@@ -657,7 +692,7 @@ int zmux_run_pty_loop(const char *shell) {
             selecting_pane = false;
             // Labels overwrite application cells. Restore their underlying
             // cells without clearing or repainting the physical terminal.
-            render_all(panes, size.ws_row, focused, false, false);
+            render_all(panes, size.ws_row, focused, false, false, &config);
             continue;
         }
 
@@ -676,7 +711,7 @@ int zmux_run_pty_loop(const char *shell) {
                     if (byte >= '0' && byte < '0' + PANE_COUNT && panes[byte - '0'].open) {
                         focused = byte - '0';
                         // Restore cells hidden by labels in both panes.
-                        render_all(panes, size.ws_row, focused, false, false);
+                        render_all(panes, size.ws_row, focused, false, false, &config);
                     } else if (panes[focused].open) {
                         (void)write_all(panes[focused].pty_master, (const char *)&byte, 1);
                     }
@@ -685,25 +720,25 @@ int zmux_run_pty_loop(const char *shell) {
                 if (prefix) {
                     prefix = false;
                     if (byte == config.prefix) (void)write_all(panes[focused].pty_master, (const char *)&byte, 1);
-                    else if (byte == 'o') { focused = next_open_pane(panes, focused); render_ui(panes, size.ws_row, focused, show_labels); }
+                    else if (byte == 'o') { focused = next_open_pane(panes, focused); render_ui(panes, size.ws_row, focused, show_labels, &config); }
                     else if (byte == 'h' || byte == 'j' || byte == 'k' || byte == 'l') {
                         focused = pane_in_direction(panes, focused, byte);
-                        render_ui(panes, size.ws_row, focused, show_labels);
+                        render_ui(panes, size.ws_row, focused, show_labels, &config);
                     }
                     else if (byte == 'q') {
                         selecting_pane = true;
                         labels_until = monotonic_milliseconds() + LABEL_TIMEOUT_MS;
-                        render_ui(panes, size.ws_row, focused, true);
+                        render_ui(panes, size.ws_row, focused, true, &config);
                     }
                     else if (byte == 'x') {
                         close_pane(&panes[focused]);
                         labels_until = 0;
                         if (!all_panes_closed(panes)) focused = next_open_pane(panes, focused);
                         layout_panes(panes, size.ws_col, size.ws_row);
-                        render_all(panes, size.ws_row, focused, false, true);
+                        render_all(panes, size.ws_row, focused, false, true, &config);
                     }
                     else if (byte == 'd') goto shutdown;
-                    else if (byte >= '0' && byte < '0' + PANE_COUNT && panes[byte - '0'].open) { focused = byte - '0'; labels_until = 0; render_ui(panes, size.ws_row, focused, false); }
+                    else if (byte >= '0' && byte < '0' + PANE_COUNT && panes[byte - '0'].open) { focused = byte - '0'; labels_until = 0; render_ui(panes, size.ws_row, focused, false, &config); }
                     continue;
                 }
                 if (byte == config.prefix) { prefix = true; continue; }
@@ -739,7 +774,7 @@ int zmux_run_pty_loop(const char *shell) {
         if (dirty[0] || dirty[1]) {
             render_dirty_panes(panes, size.ws_row, focused,
                                selecting_pane && monotonic_milliseconds() < labels_until,
-                               dirty);
+                               dirty, &config);
         }
     }
 
