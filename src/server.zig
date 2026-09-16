@@ -86,6 +86,20 @@ pub const UiState = struct {
     }
 };
 
+/// A connection accepted by the listener but not yet allowed to mutate the
+/// session. It owns the socket until it is promoted to `socket_client` after a
+/// complete valid attach handshake.
+pub const PendingAttachment = struct {
+    connection: transport.Connection,
+    received: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *PendingAttachment, allocator: std.mem.Allocator) void {
+        self.connection.deinit();
+        self.received.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
@@ -93,6 +107,10 @@ pub const Server = struct {
     /// A socket attachment owns its accepted connection here. Stdio clients
     /// leave this null because their descriptors are owned by the wrapper.
     socket_client: ?transport.Connection = null,
+    /// Bound the unauthenticated/pre-attach surface to a single socket. A
+    /// second candidate is rejected by the listener without disturbing an
+    /// already attached client or this in-progress handshake.
+    pending_attachment: ?PendingAttachment = null,
     presentation: Presentation,
     ui: UiState = .{},
     /// Reused each server tick. Poll ownership belongs to the durable server,
@@ -128,6 +146,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        if (self.pending_attachment) |*pending| pending.deinit(self.allocator);
         if (self.socket_client) |*client| client.deinit();
         self.ui.deinit();
         self.poll_fds.deinit(self.allocator);
@@ -176,6 +195,29 @@ pub const Server = struct {
         self.socket_client = owned;
     }
 
+    /// Takes ownership of one prospective connection. The listener must not
+    /// call this while a client is attached or another handshake is pending.
+    pub fn beginHandshake(self: *Server, connection: transport.Connection) !void {
+        if (self.attachment.attached()) return error.SessionAlreadyAttached;
+        if (self.pending_attachment != null) return error.HandshakeInProgress;
+        self.pending_attachment = .{ .connection = connection };
+    }
+
+    /// Receives the mandatory attach envelope incrementally and atomically
+    /// promotes its socket only after validation. `false` means more bytes are
+    /// needed; every error closes the candidate and leaves the session intact.
+    pub fn advanceHandshake(self: *Server) !bool {
+        const pending = &(self.pending_attachment orelse return error.NoPendingHandshake);
+        _ = try pending.connection.readInto(&pending.received, self.allocator);
+        const message = try protocol.decode(&pending.received) orelse return false;
+        var owned = self.pending_attachment.?;
+        self.pending_attachment = null;
+        defer owned.received.deinit(self.allocator);
+        errdefer owned.connection.deinit();
+        try self.attachHandshake(owned.connection, message);
+        return true;
+    }
+
     /// Validates the mandatory first message before taking ownership of an
     /// accepted connection. Callers keep the connection on validation errors.
     pub fn attachHandshake(self: *Server, connection: transport.Connection, message: protocol.Decoded) !void {
@@ -183,6 +225,21 @@ pub const Server = struct {
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
         if (!hello.valid()) return error.IncompatibleProtocol;
         try self.attachSocket(connection, .{ .columns = hello.columns_le, .rows = hello.rows_le });
+    }
+
+    /// Reads a prospective client's first envelope without transferring socket
+    /// ownership. The listener retains it until this returns a complete,
+    /// validated attach message, which prevents partial handshakes from
+    /// becoming live session attachments.
+    pub fn readAttach(self: *Server, connection: *transport.Connection, buffered: *std.ArrayListUnmanaged(u8)) !bool {
+        _ = self;
+        _ = try connection.readInto(buffered, std.heap.c_allocator);
+        const message = try protocol.decode(buffered) orelse return false;
+        defer protocol.consume(buffered, message);
+        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) return error.InvalidAttach;
+        const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
+        if (!hello.valid()) return error.IncompatibleProtocol;
+        return true;
     }
 
     /// Applies an attached client's current geometry. Socket resize messages
@@ -301,6 +358,37 @@ test "detached server accepts its first client" {
     try std.testing.expect(server.attachment.takeRedraw());
     try std.testing.expectEqual(journal.Kind.resized, server.session.journal.events.items[1].kind);
     try std.testing.expectEqual(journal.Kind.client_attached, server.session.journal.events.items[2].kind);
+}
+
+test "server promotes a complete framed socket attach" {
+    const path = "/tmp/yam-server-handshake-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| {
+        if (listener.accept()) |connection| {
+            incoming = connection;
+            break;
+        }
+    }
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.beginHandshake(incoming orelse return error.TestExpectedConnection);
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(120, 40), &bytes, std.testing.allocator);
+    _ = try client.write(bytes.items);
+    var attached = false;
+    for (0..100) |_| {
+        attached = try server.advanceHandshake();
+        if (attached) break;
+    }
+    try std.testing.expect(attached);
+    try std.testing.expect(server.pending_attachment == null);
+    try std.testing.expect(server.socket_client != null);
+    try std.testing.expectEqual(@as(u16, 120), server.size.columns);
 }
 
 test "server owns a validated accepted socket attachment" {

@@ -55,6 +55,21 @@ pub const Connection = struct {
         return @intCast(count);
     }
 
+    /// Appends one currently readable chunk. `false` means the socket has no
+    /// new bytes yet; EOF and permanent errors remain distinct so a server can
+    /// detach only after a completed attachment has actually gone away.
+    pub fn readInto(self: *Connection, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !bool {
+        var buffer: [4096]u8 = undefined;
+        return switch (try self.read(&buffer)) {
+            .bytes => |count| {
+                try destination.appendSlice(allocator, buffer[0..count]);
+                return true;
+            },
+            .would_block => false,
+            .eof => error.PeerClosed,
+        };
+    }
+
     pub fn deinit(self: *Connection) void {
         c.yam_connection_destroy(self.raw);
         self.* = undefined;
