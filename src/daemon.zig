@@ -37,6 +37,17 @@ pub const Daemon = struct {
         self.* = undefined;
     }
 
+    /// Advances listener-side lifecycle work. The later server tick will call
+    /// this alongside PTY polling; keeping it on Daemon ensures discovery
+    /// metadata changes only after authoritative socket state transitions.
+    pub fn advanceListener(self: *Daemon, now_ms: u64) !void {
+        const was_attached = self.server.attachment.attached();
+        _ = try self.server.acceptPending(&self.listener);
+        _ = self.server.expirePendingHandshake(now_ms);
+        if (self.server.pending_attachment != null) _ = self.server.advanceHandshake() catch {};
+        if (was_attached != self.server.attachment.attached()) try self.publish();
+    }
+
     pub fn publish(self: *const Daemon) !void {
         try registry.publish(self.paths.metadataPath().ptr, .{
             .id = self.paths.id,
@@ -47,6 +58,23 @@ pub const Daemon = struct {
         });
     }
 };
+
+test "daemon promotes a listener client and refreshes attached metadata" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer client.deinit();
+    var hello: std.ArrayListUnmanaged(u8) = .empty;
+    defer hello.deinit(std.testing.allocator);
+    const protocol = @import("protocol.zig");
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &hello, std.testing.allocator);
+    _ = try client.write(hello.items);
+    for (0..100) |_| {
+        try daemon.advanceListener(0);
+        if (daemon.server.attachment.attached()) break;
+    }
+    try std.testing.expect(daemon.server.attachment.attached());
+}
 
 test "daemon publishes listener-backed session metadata" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
