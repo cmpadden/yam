@@ -16,8 +16,9 @@ pub fn build(b: *std.Build) void {
     });
     yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pty_loop.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "vt_snapshot.c" },
     });
+    yam.root_module.addIncludePath(b.path("src"));
     yam.root_module.addIncludePath(ghostty.path("include"));
     yam.root_module.addCMacro("GHOSTTY_STATIC", "");
     yam.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
@@ -31,11 +32,20 @@ pub fn build(b: *std.Build) void {
 
     const frame_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/frame.zig"),
+            .root_source_file = b.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
+    frame_tests.root_module.addCSourceFiles(.{
+        .root = b.path("src"),
+        .files = &.{ "pane_bridge.c", "vt_snapshot.c" },
+    });
+    frame_tests.root_module.addIncludePath(b.path("src"));
+    frame_tests.root_module.addIncludePath(ghostty.path("include"));
+    frame_tests.root_module.addCMacro("GHOSTTY_STATIC", "");
+    frame_tests.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_frame_tests.step);

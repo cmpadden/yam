@@ -1,0 +1,34 @@
+#ifndef YAM_PANE_BRIDGE_H
+#define YAM_PANE_BRIDGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+typedef struct YamPane YamPane;
+
+/// Spawn an interactive shell in a nonblocking PTY and create its libghostty
+/// terminal. The returned object is owned by the caller.
+YamPane *yam_pane_create(const char *shell, uint16_t columns, uint16_t rows);
+
+/// Terminate the pane's process group, reap it, and release PTY/VT resources.
+void yam_pane_destroy(YamPane *pane);
+
+int yam_pane_fd(const YamPane *pane);
+pid_t yam_pane_pid(const YamPane *pane);
+void *yam_pane_terminal(const YamPane *pane);
+
+bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
+bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
+                     bool *visible);
+ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
+
+/// Drain currently available PTY output into libghostty. Returns the byte
+/// count, 0 for EOF, or -1 on error. EAGAIN/EWOULDBLOCK are reported as -2.
+ssize_t yam_pane_drain(YamPane *pane);
+
+/// Nonblocking process-state check. Returns true once the child was reaped.
+bool yam_pane_exited(YamPane *pane);
+
+#endif

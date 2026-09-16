@@ -1,0 +1,243 @@
+const std = @import("std");
+const layout = @import("layout.zig");
+const pane_bridge = @import("pane.zig");
+
+pub const PaneId = layout.PaneId;
+
+/// Migrating ownership means a Pane in Zig holds the process/PTY/terminal
+/// handles that the C bridge (libghostty + forkpty) will attach. The model and
+/// geometry are fully Zig; I/O is delegated to the C VT/PTY bridge.
+pub const Pane = struct {
+    handle: ?pane_bridge.Handle = null,
+    open: bool = false,
+    rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+
+    pub fn deinit(self: *Pane) void {
+        if (self.handle) |*handle| handle.deinit();
+        self.* = .{};
+    }
+};
+
+pub const NameMax = 64;
+
+pub const Window = struct {
+    allocator: std.mem.Allocator,
+    name: [NameMax]u8 = [_]u8{0} ** NameMax,
+    tree: layout.Tree,
+    panes: std.AutoHashMapUnmanaged(PaneId, Pane) = .empty,
+    focused_pane: ?PaneId = null,
+    open: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, name: []const u8) Window {
+        var window: Window = .{
+            .allocator = allocator,
+            .tree = layout.Tree.init(allocator),
+        };
+        const count = @min(name.len, NameMax - 1);
+        @memcpy(window.name[0..count], name[0..count]);
+        window.name[count] = 0;
+        return window;
+    }
+
+    pub fn deinit(self: *Window) void {
+        var iterator = self.panes.valueIterator();
+        while (iterator.next()) |pane| pane.deinit();
+        self.tree.deinit();
+        self.panes.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Add the first full-screen pane. Returns its id.
+    pub fn createInitialPane(self: *Window) !PaneId {
+        const pane_id = try self.tree.createInitialPane();
+        try self.panes.put(self.allocator, pane_id, .{ .open = true });
+        self.focused_pane = pane_id;
+        self.open = true;
+        return pane_id;
+    }
+
+    /// Split the focused pane (or any pane) in half. Returns the new pane id.
+    pub fn splitFocused(self: *Window, direction: layout.SplitDirection) !PaneId {
+        const target = self.focused_pane orelse return error.NoFocusedPane;
+        const new_pane = try self.tree.splitPane(target, direction);
+        try self.panes.put(self.allocator, new_pane, .{ .open = true });
+        self.focused_pane = new_pane;
+        return new_pane;
+    }
+
+    pub fn attachHandle(self: *Window, pane: PaneId, handle: pane_bridge.Handle) !void {
+        const entry = self.panes.getPtr(pane) orelse return error.PaneNotFound;
+        if (entry.handle != null) return error.HandleAlreadyAttached;
+        entry.handle = handle;
+    }
+
+    pub fn removePane(self: *Window, pane: PaneId) bool {
+        if (!self.tree.removePane(pane)) return false;
+        if (self.panes.getPtr(pane)) |entry| entry.deinit();
+        _ = self.panes.remove(pane);
+        if (self.focused_pane == pane) {
+            // Re-derive a focused pane from the (possibly collapsed) tree.
+            self.focused_pane = self.firstPaneId();
+            self.open = self.focused_pane != null;
+        }
+        return true;
+    }
+
+    /// Recompute every pane rectangle and the mux separators for `bounds`,
+    /// storing rects on the panes. Returns the separator rectangles so the
+    /// renderer can draw them.
+    pub fn computeRects(self: *Window, bounds: layout.Rect, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+        var rects: std.AutoHashMapUnmanaged(PaneId, layout.Rect) = .empty;
+        defer rects.deinit(self.allocator);
+        try self.tree.assignRects(bounds, &rects, separators);
+        var it = rects.iterator();
+        while (it.next()) |entry| {
+            if (self.panes.getPtr(entry.key_ptr.*)) |pane| pane.rect = entry.value_ptr.*;
+            // A pane ID may have been removed but still owned by tree; ignore.
+        }
+    }
+
+    pub fn paneCount(self: *const Window) usize {
+        return self.panes.count();
+    }
+
+    pub fn focusNext(self: *Window) void {
+        const current = self.focused_pane orelse return;
+        var candidate: ?PaneId = null;
+        var wrapped: ?PaneId = null;
+        var iterator = self.panes.keyIterator();
+        while (iterator.next()) |pane| {
+            if (wrapped == null or pane.* < wrapped.?) wrapped = pane.*;
+            if (pane.* > current and (candidate == null or pane.* < candidate.?)) candidate = pane.*;
+        }
+        self.focused_pane = candidate orelse wrapped;
+    }
+
+    pub fn focusDirection(self: *Window, direction: Direction) void {
+        const current_id = self.focused_pane orelse return;
+        const current = (self.panes.get(current_id) orelse return).rect;
+        var best: ?PaneId = null;
+        var best_overlap = false;
+        var best_distance: u32 = std.math.maxInt(u32);
+        var best_offset: u32 = std.math.maxInt(u32);
+        var iterator = self.panes.iterator();
+        while (iterator.next()) |entry| {
+            if (entry.key_ptr.* == current_id or !entry.value_ptr.open) continue;
+            const candidate = entry.value_ptr.rect;
+            const valid = switch (direction) {
+                .left => candidate.right() <= current.x,
+                .right => candidate.x >= current.right(),
+                .up => candidate.bottom() <= current.y,
+                .down => candidate.y >= current.bottom(),
+            };
+            if (!valid) continue;
+            const horizontal = direction == .left or direction == .right;
+            const overlap = if (horizontal)
+                rangesOverlap(current.y, current.bottom(), candidate.y, candidate.bottom())
+            else
+                rangesOverlap(current.x, current.right(), candidate.x, candidate.right());
+            const distance: u32 = switch (direction) {
+                .left => current.x - candidate.right(),
+                .right => candidate.x - current.right(),
+                .up => current.y - candidate.bottom(),
+                .down => candidate.y - current.bottom(),
+            };
+            const offset = if (horizontal)
+                centerDistance(current.y, current.height, candidate.y, candidate.height)
+            else
+                centerDistance(current.x, current.width, candidate.x, candidate.width);
+            if (best == null or (overlap and !best_overlap) or
+                (overlap == best_overlap and (distance < best_distance or
+                    (distance == best_distance and (offset < best_offset or
+                        (offset == best_offset and entry.key_ptr.* < best.?))))))
+            {
+                best = entry.key_ptr.*;
+                best_overlap = overlap;
+                best_distance = distance;
+                best_offset = offset;
+            }
+        }
+        if (best) |pane| self.focused_pane = pane;
+    }
+
+    pub fn nameSlice(self: *const Window) []const u8 {
+        return self.name[0..(std.mem.indexOfScalar(u8, &self.name, 0) orelse NameMax)];
+    }
+
+    fn firstPaneId(self: *const Window) ?PaneId {
+        for (self.tree.nodes.items, 0..) |node, index| switch (node) {
+            .pane => |pane| {
+                if (self.panes.contains(pane)) return pane;
+                _ = index;
+            },
+            .split => {},
+        };
+        return null;
+    }
+};
+
+pub const Direction = enum { left, right, up, down };
+
+fn rangesOverlap(a_start: u16, a_end: u16, b_start: u16, b_end: u16) bool {
+    return a_start < b_end and b_start < a_end;
+}
+
+fn centerDistance(a_start: u16, a_size: u16, b_start: u16, b_size: u16) u32 {
+    const a_center = @as(u32, a_start) * 2 + a_size;
+    const b_center = @as(u32, b_start) * 2 + b_size;
+    return if (a_center > b_center) a_center - b_center else b_center - a_center;
+}
+
+test "window splits and reassigns focused pane" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var window = Window.init(allocator, "main");
+    defer window.deinit();
+    const zero = try window.createInitialPane();
+    try std.testing.expectEqual(zero, window.focused_pane.?);
+
+    const one = try window.splitFocused(.vertical);
+    try std.testing.expect(one != zero);
+    try std.testing.expectEqual(one, window.focused_pane.?);
+    try std.testing.expectEqual(@as(usize, 2), window.paneCount());
+}
+
+test "directional focus follows nested geometry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var window = Window.init(allocator, "main");
+    defer window.deinit();
+    const top = try window.createInitialPane();
+    const lower_left = try window.splitFocused(.vertical);
+    const lower_right = try window.splitFocused(.horizontal);
+    var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
+    defer separators.deinit(allocator);
+    try window.computeRects(.{ .x = 0, .y = 0, .width = 81, .height = 25 }, &separators);
+
+    window.focused_pane = top;
+    window.focusDirection(.down);
+    try std.testing.expectEqual(lower_left, window.focused_pane.?);
+    window.focusDirection(.right);
+    try std.testing.expectEqual(lower_right, window.focused_pane.?);
+    window.focusDirection(.up);
+    try std.testing.expectEqual(top, window.focused_pane.?);
+}
+
+test "removing the focused pane collapses the tree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var window = Window.init(allocator, "main");
+    defer window.deinit();
+    _ = try window.createInitialPane();
+    _ = try window.splitFocused(.horizontal);
+    const remove = window.focused_pane.?;
+    try std.testing.expect(window.removePane(remove));
+    try std.testing.expectEqual(@as(usize, 1), window.paneCount());
+    try std.testing.expect(window.focused_pane != null);
+}

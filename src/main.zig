@@ -1,9 +1,8 @@
 const std = @import("std");
+const runtime = @import("runtime.zig");
 
-extern fn yam_run_pty_loop(shell: [*:0]const u8) c_int;
-
-/// Start two PTY-backed shells. yam parses each stream with libghostty and
-/// composes the panes, shared separator, focus state, and temporary pane labels.
+/// Start a Zig-owned session. C remains the narrow PTY/libghostty bridge;
+/// windows, split trees, pane lifecycle, composition, and rendering live here.
 pub fn main(init: std.process.Init) !void {
     if (!try std.Io.File.stdin().isTty(init.io)) {
         std.debug.print("yam: standard input must be a terminal\n", .{});
@@ -11,6 +10,5 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
-    const status = yam_run_pty_loop(shell.ptr);
-    if (status != 0) std.process.exit(@intCast(status));
+    try runtime.run(shell.ptr);
 }

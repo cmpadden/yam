@@ -1,0 +1,61 @@
+const std = @import("std");
+const frame = @import("frame.zig");
+const layout = @import("layout.zig");
+const snapshot = @import("snapshot.zig");
+const window_mod = @import("window.zig");
+
+/// Compose the active window into a terminal-sized semantic frame. Inactive
+/// windows are drained by the runtime but never enter this path.
+pub fn compose(allocator: std.mem.Allocator, window: *const window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, desired: *frame.Frame) !void {
+    desired.clear();
+
+    var iterator = window.panes.valueIterator();
+    while (iterator.next()) |pane| {
+        if (!pane.open) continue;
+        const handle = pane.handle orelse continue;
+        const rect = pane.rect;
+        try snapshot.captureInto(allocator, handle.terminal(), .{
+            .x = rect.x,
+            .y = rect.y,
+            .width = rect.width,
+            .height = rect.height,
+        }, desired);
+    }
+
+    const style = frame.Style{ .foreground = .{ .indexed = separator_color } };
+    for (separators) |separator| {
+        const glyph = if (separator.direction == .vertical) "─" else "│";
+        for (separator.rect.y..separator.rect.bottom()) |y| {
+            for (separator.rect.x..separator.rect.right()) |x| {
+                try desired.set(x, y, glyph, .text, style);
+            }
+        }
+    }
+
+    if (rename) |name| try composeRename(name, desired);
+}
+
+const rename_label = "rename-window: ";
+
+fn composeRename(name: []const u8, desired: *frame.Frame) !void {
+    if (desired.width == 0 or desired.height == 0) return;
+    const y = desired.height - 1;
+    const prompt_style = frame.Style{ .inverse = true };
+    for (0..desired.width) |x| desired.setBlank(x, y, prompt_style);
+    var x: usize = 0;
+    for (rename_label) |byte| {
+        if (x >= desired.width) break;
+        try desired.set(x, y, &.{byte}, .text, prompt_style);
+        x += 1;
+    }
+    for (name) |byte| {
+        if (x >= desired.width) break;
+        try desired.set(x, y, &.{byte}, .text, prompt_style);
+        x += 1;
+    }
+}
+
+pub fn renameCursorX(name_length: usize, width: usize) usize {
+    if (width == 0) return 0;
+    return @min(rename_label.len + name_length, width - 1);
+}
