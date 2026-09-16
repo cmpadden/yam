@@ -1,0 +1,132 @@
+const std = @import("std");
+
+/// Wire protocol version for local Yam daemon connections. Every connection
+/// starts with `.attach`; incompatible versions are rejected before a session
+/// is mutated.
+pub const version: u16 = 1;
+pub const max_payload_bytes: usize = 64 * 1024;
+
+pub const Tag = enum(u8) {
+    attach = 1,
+    input = 2,
+    resize = 3,
+    detach = 4,
+    ping = 5,
+    delete = 6,
+    accepted = 7,
+    rejected = 8,
+    output = 9,
+};
+
+/// Each message has a fixed six-byte little-endian envelope. Length excludes
+/// the envelope and is bounded before allocation or buffering.
+pub const Header = struct {
+    tag: Tag,
+    reserved: u8 = 0,
+    length_le: u32,
+
+    pub const bytes_len = 6;
+
+    pub fn init(tag: Tag, payload_len: usize) !Header {
+        if (payload_len > max_payload_bytes) return error.MessageTooLarge;
+        return .{ .tag = tag, .length_le = @intCast(payload_len) };
+    }
+
+    pub fn length(self: Header) usize {
+        return self.length_le;
+    }
+};
+
+pub const Attach = extern struct {
+    protocol_version_le: u16,
+    columns_le: u16,
+    rows_le: u16,
+
+    pub fn init(columns: u16, rows: u16) Attach {
+        return .{ .protocol_version_le = version, .columns_le = columns, .rows_le = rows };
+    }
+
+    pub fn valid(self: Attach) bool {
+        return self.protocol_version_le == version and self.columns_le >= 3 and self.rows_le != 0;
+    }
+};
+
+pub const Resize = extern struct {
+    columns_le: u16,
+    rows_le: u16,
+
+    pub fn valid(self: Resize) bool {
+        return self.columns_le >= 3 and self.rows_le != 0;
+    }
+};
+
+fn appendHeader(header: Header, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    var bytes: [Header.bytes_len]u8 = undefined;
+    bytes[0] = @intFromEnum(header.tag);
+    bytes[1] = header.reserved;
+    std.mem.writeInt(u32, bytes[2..6], header.length_le, .little);
+    try destination.appendSlice(allocator, &bytes);
+}
+
+pub fn encodeFixed(comptime T: type, tag: Tag, value: T, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    const header = try Header.init(tag, @sizeOf(T));
+    try appendHeader(header, destination, allocator);
+    try destination.appendSlice(allocator, std.mem.asBytes(&value));
+}
+
+pub fn encodeBytes(tag: Tag, bytes: []const u8, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    const header = try Header.init(tag, bytes.len);
+    try appendHeader(header, destination, allocator);
+    try destination.appendSlice(allocator, bytes);
+}
+
+pub const Decoded = struct { tag: Tag, payload: []const u8 };
+
+/// Removes and returns one complete envelope from `source`; an incomplete
+/// header/payload is retained for the next nonblocking read.
+pub fn decode(source: *std.ArrayListUnmanaged(u8)) !?Decoded {
+    if (source.items.len < Header.bytes_len) return null;
+    const header = Header{
+        .tag = std.enums.fromInt(Tag, source.items[0]) orelse return error.InvalidMessage,
+        .reserved = source.items[1],
+        .length_le = std.mem.readInt(u32, source.items[2..6], .little),
+    };
+    if (header.reserved != 0 or header.length() > max_payload_bytes) return error.InvalidMessage;
+    const end = Header.bytes_len + header.length();
+    if (source.items.len < end) return null;
+    // Callers consume payload before calling decode again. This mirrors a
+    // single-threaded server tick and avoids allocation for input/output.
+    return .{ .tag = header.tag, .payload = source.items[Header.bytes_len..end] };
+}
+
+pub fn consume(source: *std.ArrayListUnmanaged(u8), message: Decoded) void {
+    const count = Header.bytes_len + message.payload.len;
+    std.mem.copyForwards(u8, source.items[0 .. source.items.len - count], source.items[count..]);
+    source.items.len -= count;
+}
+
+test "protocol retains partial envelope and decodes attach" {
+    try std.testing.expectEqual(@as(usize, 6), Header.bytes_len);
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try encodeFixed(Attach, .attach, Attach.init(120, 40), &bytes, std.testing.allocator);
+    const full_len = bytes.items.len;
+    bytes.items.len = Header.bytes_len - 1;
+    try std.testing.expect((try decode(&bytes)) == null);
+    bytes.items.len = full_len;
+    const message = (try decode(&bytes)).?;
+    try std.testing.expectEqual(Tag.attach, message.tag);
+    const attach = std.mem.bytesAsValue(Attach, message.payload).*;
+    try std.testing.expect(attach.valid());
+    consume(&bytes, message);
+    try std.testing.expectEqual(@as(usize, 0), bytes.items.len);
+}
+
+test "protocol rejects oversized and reserved envelopes" {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try std.testing.expectError(error.MessageTooLarge, encodeBytes(.input, &[_]u8{0} ** (max_payload_bytes + 1), &bytes, std.testing.allocator));
+    const invalid = Header{ .tag = .ping, .reserved = 1, .length_le = 0 };
+    try appendHeader(invalid, &bytes, std.testing.allocator);
+    try std.testing.expectError(error.InvalidMessage, decode(&bytes));
+}

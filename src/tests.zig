@@ -12,5 +12,6 @@ test {
     _ = @import("journal.zig");
     _ = @import("attachment.zig");
     _ = @import("server.zig");
+    _ = @import("protocol.zig");
     _ = @import("runtime.zig");
 }
