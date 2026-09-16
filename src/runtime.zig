@@ -4,6 +4,7 @@ const compositor = @import("compositor.zig");
 const config_mod = @import("config.zig");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
+const modal = @import("modal.zig");
 const pane_mod = @import("pane.zig");
 const output_queue = @import("output_queue.zig");
 const session_mod = @import("session.zig");
@@ -59,7 +60,7 @@ pub fn run(shell: [*:0]const u8) !void {
     defer output.deinit(allocator);
 
     try relayoutAll(&session, size, &separators);
-    try render(&session, allocator, &desired, &presented, &separators, &render_bytes, &output, config.pane_active_border, null, false, 0, true);
+    try render(&session, allocator, &desired, &presented, &separators, &render_bytes, &output, config.pane_active_border, null, false, 0, null, true);
     var frame_dirty = false;
     var last_render_ms = monotonicMilliseconds();
 
@@ -69,6 +70,8 @@ pub fn run(shell: [*:0]const u8) !void {
     var scroll_offset: u64 = 0;
     var rename_buffer: [window_mod.NameMax]u8 = undefined;
     var rename_length: usize = 0;
+    var picker: ?modal.Picker = null;
+    defer if (picker) |*value| value.deinit();
     var running = true;
     // Reused on every event-loop turn; idle polling must not allocate.
     var poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty;
@@ -114,6 +117,26 @@ pub fn run(shell: [*:0]const u8) !void {
             const count = c.read(stdin_fd, &input, input.len);
             if (count <= 0) break;
             for (input[0..@intCast(count)]) |byte| {
+                if (picker) |*value| {
+                    switch (byte) {
+                        'q', 0x1b, 0x07 => {
+                            value.deinit();
+                            picker = null;
+                        },
+                        '\r', '\n' => if (value.selectedId()) |id| {
+                            session.active_window = id;
+                            value.deinit();
+                            picker = null;
+                            layout_changed = true;
+                        },
+                        0x7f, 0x08 => value.backspace(&session),
+                        0x0e => value.move(1), // Ctrl-n
+                        0x10 => value.move(-1), // Ctrl-p
+                        else => if (byte >= 0x20 and byte < 0x7f) value.append(byte, &session) catch {},
+                    }
+                    redraw = true;
+                    continue;
+                }
                 if (renaming) {
                     if (byte == '\r' or byte == '\n') {
                         setWindowName(session.active(), rename_buffer[0..rename_length]);
@@ -180,6 +203,10 @@ pub fn run(shell: [*:0]const u8) !void {
                     ',' => {
                         renaming = true;
                         rename_length = 0;
+                        redraw = true;
+                    },
+                    'w' => {
+                        picker = modal.Picker.init(allocator, &session);
                         redraw = true;
                     },
                     '[' => {
@@ -318,6 +345,7 @@ pub fn run(shell: [*:0]const u8) !void {
                 if (renaming) rename_buffer[0..rename_length] else null,
                 scrolling,
                 scroll_offset,
+                picker,
                 layout_changed,
             );
             frame_dirty = false;
@@ -355,10 +383,18 @@ fn relayoutAll(session: *session_mod.Session, size: Size, active_separators: *st
     }
 }
 
-fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: *frame.Frame, presented: *frame.Frame, separators: *const std.ArrayListUnmanaged(layout.Separator), render_bytes: *ansi.Buffer, output: *output_queue.Queue, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, full: bool) !void {
+fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: *frame.Frame, presented: *frame.Frame, separators: *const std.ArrayListUnmanaged(layout.Separator), render_bytes: *ansi.Buffer, output: *output_queue.Queue, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, picker: ?modal.Picker, full: bool) !void {
     // Snapshotting updates libghostty's viewport-derived render state. Read the
     // scrollbar afterward so the overlay reflects the movement just applied.
-    try compositor.compose(allocator, session.active(), separators.items, separator_color, rename, null, desired);
+    var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
+    var picker_view: ?compositor.PickerView = null;
+    if (picker) |value| {
+        for (value.matches[0..value.match_count], 0..) |id, index| {
+            picker_items[index] = .{ .id = id, .name = session.windows[id].?.nameSlice(), .selected = index == value.selected };
+        }
+        picker_view = .{ .query = value.query.items, .items = picker_items[0..value.match_count] };
+    }
+    try compositor.compose(allocator, session.active(), separators.items, separator_color, rename, null, picker_view, desired);
     if (scrolling) {
         const window = session.active();
         if (window.panes.get(window.focused_pane orelse return)) |pane| {

@@ -6,7 +6,7 @@ const window_mod = @import("window.zig");
 
 /// Compose the active window into a terminal-sized semantic frame. Inactive
 /// windows are drained by the runtime but never enter this path.
-pub fn compose(allocator: std.mem.Allocator, window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, desired: *frame.Frame) !void {
+pub fn compose(allocator: std.mem.Allocator, window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, desired: *frame.Frame) !void {
     desired.clear();
 
     var iterator = window.panes.valueIterator();
@@ -33,6 +33,8 @@ pub fn compose(allocator: std.mem.Allocator, window: *window_mod.Window, separat
         try composeRename(name, desired);
     } else if (scroll) |status| {
         try composeScroll(status, desired);
+    } else if (picker) |view| {
+        try composePicker(view, desired);
     }
 }
 
@@ -56,6 +58,9 @@ fn composeRename(name: []const u8, desired: *frame.Frame) !void {
     }
 }
 
+pub const PickerItem = struct { id: u16, name: []const u8, selected: bool };
+pub const PickerView = struct { query: []const u8, items: []const PickerItem };
+
 pub const ScrollStatus = struct { offset: u64, maximum: u64 };
 
 pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
@@ -68,6 +73,55 @@ pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
     for (text, 0..) |byte, x| {
         if (x >= desired.width) break;
         try desired.set(x, y, &.{byte}, .text, prompt_style);
+    }
+}
+
+fn composePicker(view: PickerView, desired: *frame.Frame) !void {
+    if (desired.width < 12 or desired.height < 5) return;
+    const width = @min(desired.width - 4, @max(@as(usize, 30), desired.width * 7 / 10));
+    const height = @min(desired.height - 2, @max(@as(usize, 4), view.items.len + 3));
+    const x0 = (desired.width - width) / 2;
+    const y0 = (desired.height - height) / 2;
+    // Do not paint an opaque palette background: it conflicts with terminal
+    // themes and can expose stale popup geometry during a resize. Text uses
+    // the outer terminal's default foreground; only the border is subdued.
+    const text_style = frame.Style{ .foreground = .{ .ansi = 15 } };
+    const border_style = frame.Style{ .foreground = .{ .indexed = 244 } };
+    try textAt(desired, x0, y0, "┌", border_style);
+    try textAt(desired, x0 + width - 1, y0, "┐", border_style);
+    try textAt(desired, x0, y0 + height - 1, "└", border_style);
+    try textAt(desired, x0 + width - 1, y0 + height - 1, "┘", border_style);
+    for (x0 + 1..x0 + width - 1) |x| {
+        try textAt(desired, x, y0, "─", border_style);
+        try textAt(desired, x, y0 + height - 1, "─", border_style);
+    }
+    for (y0 + 1..y0 + height - 1) |y| {
+        try textAt(desired, x0, y, "│", border_style);
+        try textAt(desired, x0 + width - 1, y, "│", border_style);
+    }
+    var header: [128]u8 = undefined;
+    const prompt = try std.fmt.bufPrint(&header, "window> {s}", .{view.query});
+    try asciiAt(desired, x0 + 2, y0 + 1, x0 + width - 2, prompt, .{ .foreground = .{ .indexed = 14 } });
+    for (view.items, 0..) |item, index| {
+        if (index + 3 >= height) break;
+        const y = y0 + 2 + index;
+        const style = text_style;
+        // `›` is one terminal cell but three UTF-8 bytes. Place it as one
+        // grapheme instead of feeding its bytes through the ASCII writer.
+        try textAt(desired, x0 + 2, y, if (item.selected) "›" else " ", if (item.selected) frame.Style{ .foreground = .{ .ansi = 14 } } else style);
+        var line: [128]u8 = undefined;
+        const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ item.id, item.name });
+        try asciiAt(desired, x0 + 4, y, x0 + width - 2, value, style);
+    }
+}
+
+fn textAt(desired: *frame.Frame, x: usize, y: usize, text: []const u8, style: frame.Style) !void {
+    try desired.set(x, y, text, .text, style);
+}
+fn asciiAt(desired: *frame.Frame, x0: usize, y: usize, max_x: usize, text: []const u8, style: frame.Style) !void {
+    for (text, 0..) |byte, index| {
+        if (x0 + index >= max_x or x0 + index >= desired.width) break;
+        try desired.set(x0 + index, y, &.{byte}, .text, style);
     }
 }
 

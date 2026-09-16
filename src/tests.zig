@@ -8,4 +8,5 @@ test {
     _ = @import("ansi.zig");
     _ = @import("config.zig");
     _ = @import("output_queue.zig");
+    _ = @import("modal.zig");
 }

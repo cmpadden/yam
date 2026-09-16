@@ -37,6 +37,10 @@ Run `zig build run` from a real terminal (not redirected or piped). Yam starts o
 | `Ctrl-a c` | Create and select a new one-pane window. |
 | `Ctrl-a n` / `Ctrl-a p` | Select the next / previous open window. |
 | `Ctrl-a ,`, then type a name and Return | Rename the active window. |
+| `Ctrl-a w` | Open the current-session window picker. |
+| Picker: text / Backspace | Filter named windows. |
+| Picker: `Ctrl-n` / `Ctrl-p` | Move selection. |
+| Picker: Return / Escape / `q` | Select / cancel. |
 | `Ctrl-a v` | Split the focused pane top/bottom (`tmux split-window -v`). |
 | `Ctrl-a s` | Split the focused pane left/right (`tmux split-window -h`). |
 | `Ctrl-a h` / `Ctrl-a l` | Focus the nearest pane to the left / right. |
