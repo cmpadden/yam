@@ -7,6 +7,7 @@ const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
 const session_mod = @import("session.zig");
+const transport = @import("transport.zig");
 const journal = @import("journal.zig");
 const window_mod = @import("window.zig");
 
@@ -88,6 +89,9 @@ pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
     attachment: attachment.Slot,
+    /// A socket attachment owns its accepted connection here. Stdio clients
+    /// leave this null because their descriptors are owned by the wrapper.
+    socket_client: ?transport.Connection = null,
     presentation: Presentation,
     ui: UiState = .{},
     /// Reused each server tick. Poll ownership belongs to the durable server,
@@ -123,6 +127,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        if (self.socket_client) |*client| client.deinit();
         self.ui.deinit();
         self.poll_fds.deinit(self.allocator);
         self.poll_targets.deinit(self.allocator);
@@ -149,8 +154,25 @@ pub const Server = struct {
 
     pub fn detach(self: *Server) !void {
         if (!self.attachment.attached()) return;
+        if (self.socket_client) |*client| client.deinit();
+        self.socket_client = null;
         self.attachment.detach(&self.presentation.output);
         try self.session.record(.client_detached, .{}, .none);
+    }
+
+    /// Takes ownership of an accepted Unix connection after its attach
+    /// handshake has been validated by the transport dispatcher.
+    pub fn attachSocket(self: *Server, connection: transport.Connection, size: attachment.Size) !void {
+        var owned = connection;
+        errdefer owned.deinit();
+        if (self.attachment.attached()) return error.SessionAlreadyAttached;
+        try self.attach(.{
+            .input_fd = owned.fd(),
+            .output_fd = owned.fd(),
+            .resize_fd = owned.fd(),
+            .size = size,
+        });
+        self.socket_client = owned;
     }
 
     /// Applies an attached client's current geometry. Socket resize messages
@@ -269,6 +291,29 @@ test "detached server accepts its first client" {
     try std.testing.expect(server.attachment.takeRedraw());
     try std.testing.expectEqual(journal.Kind.resized, server.session.journal.events.items[1].kind);
     try std.testing.expectEqual(journal.Kind.client_attached, server.session.journal.events.items[2].kind);
+}
+
+test "server owns a validated accepted socket attachment" {
+    const path = "/tmp/yam-server-attachment-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| {
+        if (listener.accept()) |connection| {
+            incoming = connection;
+            break;
+        }
+    }
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 120, .rows = 40 });
+    try std.testing.expect(server.socket_client != null);
+    try std.testing.expect(server.attachment.value.?.input_fd >= 0);
+    try std.testing.expect(server.attachment.value.?.input_fd != client.fd());
+    try server.detach();
+    try std.testing.expect(server.socket_client == null);
 }
 
 test "server retains session state while replacing its sole attachment" {
