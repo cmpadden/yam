@@ -60,6 +60,18 @@ pub const Handle = struct {
         return .{ .total = total, .offset = offset, .visible_rows = visible_rows };
     }
 
+    /// Copies a complete CRC-protected libghostty terminal snapshot. It is a
+    /// checkpoint primitive, not a PTY-output log: it captures terminal state
+    /// including scrollback and unfinished VT parsing.
+    pub fn snapshot(self: Handle, allocator: std.mem.Allocator) ![]u8 {
+        var bytes: ?[*]u8 = null;
+        var length: usize = 0;
+        if (!c.yam_pane_snapshot_alloc(self.raw, &bytes, &length)) return error.SnapshotFailed;
+        defer if (bytes) |value| c.yam_pane_snapshot_free(value, length);
+        if (length == 0) return allocator.alloc(u8, 0);
+        return allocator.dupe(u8, bytes.?[0..length]);
+    }
+
     pub fn write(self: Handle, bytes: []const u8) !usize {
         const result = c.yam_pane_write(self.raw, bytes.ptr, bytes.len);
         if (result < 0) return error.WriteFailed;
@@ -90,3 +102,13 @@ pub const DrainResult = union(enum) {
     eof,
     failed,
 };
+
+test "pane snapshot is a complete Ghostty snapshot stream" {
+    const shell = "/bin/sh";
+    var handle = try Handle.spawn(shell, 80, 24);
+    defer handle.deinit();
+    const bytes = try handle.snapshot(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(bytes.len >= 10);
+    try std.testing.expectEqualStrings("GHOSTSNP", bytes[0..8]);
+}

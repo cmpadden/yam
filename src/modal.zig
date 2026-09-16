@@ -115,7 +115,7 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 test "picker filters ordered windows and preserves selection" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var session = session_mod.Session.init(arena.allocator());
+    var session = try session_mod.Session.init(arena.allocator());
     defer session.deinit();
     _ = try session.createWindow("main");
     const server = try session.createWindow("server");

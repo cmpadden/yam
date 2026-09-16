@@ -9,4 +9,8 @@ test {
     _ = @import("config.zig");
     _ = @import("output_queue.zig");
     _ = @import("modal.zig");
+    _ = @import("journal.zig");
+    _ = @import("attachment.zig");
+    _ = @import("server.zig");
+    _ = @import("runtime.zig");
 }

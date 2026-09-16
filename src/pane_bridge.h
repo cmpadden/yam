@@ -32,6 +32,14 @@ uint64_t yam_pane_scroll(YamPane *pane, int64_t rows);
 void yam_pane_scroll_bottom(YamPane *pane);
 bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
                         uint64_t *visible_rows);
+
+/// Allocate a CRC-protected libghostty terminal snapshot. The caller owns the
+/// returned Ghostty buffer and must release it with yam_pane_snapshot_free(),
+/// passing the returned length.
+bool yam_pane_snapshot_alloc(const YamPane *pane, uint8_t **bytes,
+                             size_t *length);
+void yam_pane_snapshot_free(uint8_t *bytes, size_t length);
+
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
 
 /// Drain currently available PTY output into libghostty. Returns the byte

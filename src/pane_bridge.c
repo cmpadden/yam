@@ -265,6 +265,21 @@ bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
   return true;
 }
 
+bool yam_pane_snapshot_alloc(const YamPane *pane, uint8_t **bytes,
+                             size_t *length) {
+  if (!pane || !pane->terminal || !bytes || !length)
+    return false;
+  *bytes = NULL;
+  *length = 0;
+  return ghostty_snapshot_encode_alloc(pane->terminal, NULL, bytes, length) ==
+         GHOSTTY_SUCCESS;
+}
+
+void yam_pane_snapshot_free(uint8_t *bytes, size_t length) {
+  if (bytes)
+    ghostty_free(NULL, bytes, length);
+}
+
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
   if (!pane || pane->pty_master < 0 || (!bytes && length != 0))
     return -1;

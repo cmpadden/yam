@@ -1,0 +1,230 @@
+const std = @import("std");
+const attachment = @import("attachment.zig");
+const ansi = @import("ansi.zig");
+const compositor = @import("compositor.zig");
+const frame = @import("frame.zig");
+const layout = @import("layout.zig");
+const modal = @import("modal.zig");
+const output_queue = @import("output_queue.zig");
+const session_mod = @import("session.zig");
+const journal = @import("journal.zig");
+const window_mod = @import("window.zig");
+
+/// The durable side of the daemon/client boundary. A Server owns session state
+/// and the currently attached client slot independently. The runtime renderer
+/// is intentionally still separate while its stack-local state is migrated
+/// here; no caller may own a Session and attachment independently.
+pub const Presentation = struct {
+    desired: frame.Frame,
+    presented: frame.Frame,
+    separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
+    render_bytes: ansi.Buffer = .empty,
+    output: output_queue.Queue = .{},
+    frame_dirty: bool = false,
+    last_render_ms: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, size: attachment.Size) !Presentation {
+        return .{
+            .desired = try frame.Frame.init(allocator, size.columns, size.rows),
+            .presented = try frame.Frame.init(allocator, size.columns, size.rows),
+        };
+    }
+
+    pub fn deinit(self: *Presentation, allocator: std.mem.Allocator) void {
+        self.desired.deinit();
+        self.presented.deinit();
+        self.separators.deinit(allocator);
+        self.render_bytes.deinit(allocator);
+        self.output.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn resize(self: *Presentation, allocator: std.mem.Allocator, size: attachment.Size) !void {
+        self.desired.deinit();
+        self.presented.deinit();
+        self.desired = try frame.Frame.init(allocator, size.columns, size.rows);
+        errdefer self.desired.deinit();
+        self.presented = try frame.Frame.init(allocator, size.columns, size.rows);
+        self.frame_dirty = true;
+    }
+};
+
+pub const Server = struct {
+    allocator: std.mem.Allocator,
+    session: session_mod.Session,
+    attachment: attachment.Slot,
+    presentation: Presentation,
+    /// Session geometry is retained while detached. An attachment replacement
+    /// updates it before the runtime recomputes pane rectangles and emits its
+    /// mandatory full redraw.
+    size: attachment.Size,
+
+    pub fn init(allocator: std.mem.Allocator, initial_attachment: attachment.Attachment) !Server {
+        var value = try initDetached(allocator, initial_attachment.size);
+        value.attachment = attachment.Slot.init(initial_attachment);
+        return value;
+    }
+
+    /// A daemon is allowed to start before its first terminal client connects.
+    /// It still needs a nonzero retained geometry to create the initial PTY;
+    /// the first attach replaces it and forces a complete redraw.
+    pub fn initDetached(allocator: std.mem.Allocator, size: attachment.Size) !Server {
+        if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
+        var value: Server = .{
+            .allocator = allocator,
+            .session = try session_mod.Session.init(allocator),
+            .attachment = .{ .value = null },
+            .presentation = try Presentation.init(allocator, size),
+            .size = size,
+        };
+        errdefer value.session.deinit();
+        return value;
+    }
+
+    pub fn deinit(self: *Server) void {
+        self.presentation.deinit(self.allocator);
+        self.session.deinit();
+        self.* = undefined;
+    }
+
+    /// Replaces the sole client while retaining all session-owned PTYs, panes,
+    /// layouts, and libghostty state. The caller applies the new geometry and
+    /// uses `takeRedraw` before presenting any ANSI bytes.
+    pub fn attach(self: *Server, client: attachment.Attachment) !void {
+        if (self.attachment.attached()) return error.SessionAlreadyAttached;
+        const size_changed = client.size.columns != self.size.columns or client.size.rows != self.size.rows;
+        self.attachment.attach(client, &self.presentation.output);
+        self.size = client.size;
+        try self.presentation.resize(self.allocator, client.size);
+        try self.relayout();
+        if (size_changed) try self.session.record(.resized, .{}, .{ .resize = .{ .columns = self.size.columns, .rows = self.size.rows } });
+        try self.session.record(.client_attached, .{}, .none);
+    }
+
+    pub fn detach(self: *Server) !void {
+        if (!self.attachment.attached()) return;
+        self.attachment.detach(&self.presentation.output);
+        try self.session.record(.client_detached, .{}, .none);
+    }
+
+    /// Applies retained server geometry to all panes. This is server work even
+    /// while detached; only ANSI presentation belongs to an attachment.
+    pub fn relayout(self: *Server) !void {
+        for (&self.session.windows, 0..) |*maybe_window, index| {
+            if (maybe_window.*) |*window| {
+                var scratch: std.ArrayListUnmanaged(layout.Separator) = .empty;
+                defer scratch.deinit(self.allocator);
+                const separators = if (index == self.session.active_window) &self.presentation.separators else &scratch;
+                try window.computeRects(.{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, separators);
+                var iterator = window.panes.valueIterator();
+                while (iterator.next()) |pane| {
+                    if (pane.handle) |handle| try handle.resize(pane.rect.width, pane.rect.height);
+                }
+            }
+        }
+    }
+
+    /// Builds one complete client presentation from durable session state.
+    /// Callers use this for the first attach and after geometry changes.
+    pub fn render(self: *Server, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, picker: ?modal.Picker, full: bool) !void {
+        var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
+        var picker_view: ?compositor.PickerView = null;
+        if (picker) |value| {
+            for (value.matches[0..value.match_count], 0..) |id, index| {
+                picker_items[index] = .{ .id = id, .name = self.session.windows[id].?.nameSlice(), .selected = index == value.selected };
+            }
+            picker_view = .{ .query = value.query.items, .items = picker_items[0..value.match_count] };
+        }
+        try compositor.compose(self.allocator, self.session.active(), self.presentation.separators.items, separator_color, rename, null, picker_view, &self.presentation.desired);
+        if (scrolling) {
+            const window = self.session.active();
+            if (window.panes.get(window.focused_pane orelse return)) |pane| {
+                if (pane.handle) |handle| {
+                    if (handle.scrollbar()) |scrollbar| try compositor.composeScroll(.{
+                        .offset = scroll_offset,
+                        .maximum = scrollbar.total -| scrollbar.visible_rows,
+                    }, &self.presentation.desired);
+                }
+            }
+        }
+        self.presentation.render_bytes.clearRetainingCapacity();
+        if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.present(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.render_bytes);
+        try queueTitle(self.session.active(), &self.presentation.render_bytes);
+        if (rename) |name| {
+            var sequence: [48]u8 = undefined;
+            const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{
+                self.presentation.desired.height,
+                compositor.renameCursorX(name.len, self.presentation.desired.width) + 1,
+            });
+            try self.presentation.render_bytes.appendSlice(self.allocator, bytes);
+        } else if (scrolling) {
+            try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
+        } else try queueCursor(&self.session, &self.presentation.render_bytes);
+        try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
+        std.mem.swap(frame.Frame, &self.presentation.desired, &self.presentation.presented);
+    }
+};
+
+fn queueTitle(window: *const window_mod.Window, output: *ansi.Buffer) !void {
+    try output.appendSlice(std.heap.c_allocator, "\x1b]2;yam: ");
+    try output.appendSlice(std.heap.c_allocator, window.nameSlice());
+    try output.appendSlice(std.heap.c_allocator, "\x1b\\");
+}
+
+fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
+    const window = session.active();
+    const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+    const handle = pane.handle orelse return;
+    const cursor = handle.cursor() orelse return;
+    if (!cursor.visible or pane.rect.width == 0 or pane.rect.height == 0) {
+        try output.appendSlice(std.heap.c_allocator, "\x1b[?25l");
+        return;
+    }
+    const x = pane.rect.x + @min(cursor.x, pane.rect.width - 1);
+    const y = pane.rect.y + @min(cursor.y, pane.rect.height - 1);
+    var sequence: [48]u8 = undefined;
+    const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
+    try output.appendSlice(std.heap.c_allocator, bytes);
+}
+
+test "detached server accepts its first client" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+
+    try std.testing.expect(!server.attachment.attached());
+    try server.attach(.{
+        .input_fd = 3,
+        .output_fd = 4,
+        .resize_fd = 3,
+        .size = .{ .columns = 120, .rows = 40 },
+    });
+    try std.testing.expect(server.attachment.attached());
+    try std.testing.expect(server.attachment.takeRedraw());
+    try std.testing.expectEqual(journal.Kind.resized, server.session.journal.events.items[1].kind);
+    try std.testing.expectEqual(journal.Kind.client_attached, server.session.journal.events.items[2].kind);
+}
+
+test "server retains session state while replacing its sole attachment" {
+    var server = try Server.init(std.testing.allocator, .{
+        .input_fd = 1,
+        .output_fd = 2,
+        .resize_fd = 1,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    defer server.deinit();
+    _ = try server.session.createWindow("main");
+
+    try server.detach();
+    try std.testing.expect(!server.attachment.attached());
+    try server.attach(.{
+        .input_fd = 3,
+        .output_fd = 4,
+        .resize_fd = 3,
+        .size = .{ .columns = 120, .rows = 40 },
+    });
+    try std.testing.expectEqual(@as(usize, 1), server.session.openCount());
+    try std.testing.expect(server.attachment.takeRedraw());
+    try std.testing.expectEqual(@as(c_int, 4), server.attachment.value.?.output_fd);
+    try std.testing.expectEqual(@as(u16, 120), server.size.columns);
+    try std.testing.expectEqual(@as(u16, 40), server.size.rows);
+}

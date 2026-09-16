@@ -1,0 +1,146 @@
+const std = @import("std");
+const c = @cImport({
+    @cInclude("time.h");
+});
+
+/// A monotonically ordered record of Yam-domain operations. The session server
+/// is its sole writer; clients never mutate session state directly.
+///
+/// This first implementation is deliberately in-memory. It establishes the
+/// canonical event vocabulary and makes state-transition tests inspectable.
+/// The daemon vertical slice will provide the file-backed implementation and
+/// append an event before acknowledging its corresponding command.
+pub const Kind = enum {
+    session_created,
+    client_attached,
+    client_detached,
+    resized,
+    window_created,
+    window_closed,
+    window_selected,
+    window_renamed,
+    pane_split,
+    pane_closed,
+    pane_focused,
+    pane_input_accepted,
+    pane_scrolled,
+    pane_process_exited,
+    session_deleted,
+};
+
+pub const Target = struct {
+    window: ?u16 = null,
+    pane: ?u32 = null,
+};
+
+pub const Event = struct {
+    pub const schema_version: u16 = 1;
+
+    sequence: u64,
+    schema: u16 = schema_version,
+    /// The pair makes ordering/debugging useful across process lifetime and
+    /// correlatable with external logs without using wall time for ordering.
+    monotonic_ns: i128,
+    wall_seconds: i64,
+    kind: Kind,
+    target: Target = .{},
+    /// An operation may carry compact, non-sensitive data (for example a
+    /// resize's columns/rows or accepted input byte count). Terminal input
+    /// itself is intentionally not retained: it commonly includes secrets.
+    detail: Detail = .none,
+
+    pub const Detail = union(enum) {
+        none,
+        resize: struct { columns: u16, rows: u16 },
+        window_name: Name,
+        split: SplitDirection,
+        scroll_offset: u64,
+        bytes: usize,
+
+        pub const Name = struct {
+            bytes: [63]u8 = [_]u8{0} ** 63,
+            length: u8 = 0,
+
+            pub fn fromSlice(value: []const u8) Name {
+                var name: Name = .{};
+                const length = @min(value.len, name.bytes.len);
+                @memcpy(name.bytes[0..length], value[0..length]);
+                name.length = @intCast(length);
+                return name;
+            }
+        };
+
+        pub const SplitDirection = enum { horizontal, vertical };
+    };
+};
+
+pub const Log = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayListUnmanaged(Event) = .empty,
+    next_sequence: u64 = 1,
+
+    pub fn init(allocator: std.mem.Allocator) Log {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Log) void {
+        self.events.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Appends exactly one event and returns its assigned sequence number.
+    /// Sequence zero is reserved as an invalid/unrecorded value.
+    pub fn append(self: *Log, kind: Kind, target: Target, detail: Event.Detail) !u64 {
+        const sequence = self.next_sequence;
+        try self.events.append(self.allocator, .{
+            .sequence = sequence,
+            .monotonic_ns = monotonicNanoseconds(),
+            .wall_seconds = c.time(null),
+            .kind = kind,
+            .target = target,
+            .detail = detail,
+        });
+        self.next_sequence += 1;
+        return sequence;
+    }
+
+    /// The first sequence currently retained. A file-backed journal may
+    /// compact old records after checkpointing; callers use this value to
+    /// reject an unavailable `events --since` prefix rather than silently
+    /// skipping it.
+    pub fn earliestSequence(self: *const Log) u64 {
+        return if (self.events.items.len == 0) self.next_sequence else self.events.items[0].sequence;
+    }
+
+    /// Returns every retained event at or after `sequence`. The returned view
+    /// remains valid until the next append/reallocation. The socket server will
+    /// capture this view and register a subscriber in the same event-loop turn
+    /// to make replay-then-follow race-free.
+    pub fn eventsSince(self: *const Log, sequence: u64) []const Event {
+        if (sequence <= self.earliestSequence()) return self.events.items;
+        if (sequence >= self.next_sequence) return &.{};
+        return self.events.items[@intCast(sequence - self.earliestSequence())..];
+    }
+};
+
+fn monotonicNanoseconds() i128 {
+    var value: c.timespec = undefined;
+    if (c.clock_gettime(c.CLOCK_MONOTONIC, &value) != 0) return 0;
+    return @as(i128, value.tv_sec) * std.time.ns_per_s + @as(i128, value.tv_nsec);
+}
+
+test "journal preserves append order and operation detail" {
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+
+    try std.testing.expectEqual(@as(u64, 1), try log.append(.session_created, .{}, .none));
+    try std.testing.expectEqual(@as(u64, 2), try log.append(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } }));
+    try std.testing.expectEqual(@as(usize, 2), log.events.items.len);
+    try std.testing.expectEqual(Kind.resized, log.events.items[1].kind);
+    try std.testing.expectEqual(Event.schema_version, log.events.items[1].schema);
+    try std.testing.expect(log.events.items[1].monotonic_ns >= log.events.items[0].monotonic_ns);
+    try std.testing.expectEqual(@as(u16, 120), log.events.items[1].detail.resize.columns);
+    try std.testing.expectEqual(@as(u64, 1), log.earliestSequence());
+    try std.testing.expectEqual(@as(usize, 1), log.eventsSince(2).len);
+    try std.testing.expectEqual(@as(usize, 0), log.eventsSince(3).len);
+}
