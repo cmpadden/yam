@@ -10,6 +10,13 @@ const session_mod = @import("session.zig");
 const journal = @import("journal.zig");
 const window_mod = @import("window.zig");
 
+const c = @cImport({
+    @cInclude("poll.h");
+});
+
+pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
+pub const CloseTarget = PollTarget;
+
 /// The durable side of the daemon/client boundary. A Server owns session state
 /// and the currently attached client slot independently. The runtime renderer
 /// is intentionally still separate while its stack-local state is migrated
@@ -83,6 +90,11 @@ pub const Server = struct {
     attachment: attachment.Slot,
     presentation: Presentation,
     ui: UiState = .{},
+    /// Reused each server tick. Poll ownership belongs to the durable server,
+    /// even though socket-listener registration is added in the next slice.
+    poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty,
+    poll_targets: std.ArrayListUnmanaged(?PollTarget) = .empty,
+    closed_panes: std.ArrayListUnmanaged(CloseTarget) = .empty,
     /// Session geometry is retained while detached. An attachment replacement
     /// updates it before the runtime recomputes pane rectangles and emits its
     /// mandatory full redraw.
@@ -112,6 +124,9 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         self.ui.deinit();
+        self.poll_fds.deinit(self.allocator);
+        self.poll_targets.deinit(self.allocator);
+        self.closed_panes.deinit(self.allocator);
         self.presentation.deinit(self.allocator);
         self.session.deinit();
         self.* = undefined;
@@ -136,6 +151,15 @@ pub const Server = struct {
         if (!self.attachment.attached()) return;
         self.attachment.detach(&self.presentation.output);
         try self.session.record(.client_detached, .{}, .none);
+    }
+
+    pub fn resetPollSet(self: *Server) void {
+        self.poll_fds.clearRetainingCapacity();
+        self.poll_targets.clearRetainingCapacity();
+    }
+
+    pub fn resetClosedPanes(self: *Server) void {
+        self.closed_panes.clearRetainingCapacity();
     }
 
     /// Applies retained server geometry to all panes. This is server work even

@@ -50,9 +50,6 @@ pub const SessionIo = struct {
     disconnect_policy: DisconnectPolicy = .stop_session,
 };
 
-const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
-const CloseTarget = PollTarget;
-
 pub fn run(shell: [*:0]const u8) !void {
     var saved: c.termios = undefined;
     if (c.tcgetattr(stdin_fd, &saved) == -1) return error.TerminalSetupFailed;
@@ -101,17 +98,10 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
     var last_render_ms = monotonicMilliseconds();
 
     var running = true;
-    // Reused on every event-loop turn; idle polling must not allocate.
-    var poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty;
-    defer poll_fds.deinit(allocator);
-    var targets: std.ArrayListUnmanaged(?PollTarget) = .empty;
-    defer targets.deinit(allocator);
-    var closed: std.ArrayListUnmanaged(CloseTarget) = .empty;
-    defer closed.deinit(allocator);
-
     while (running and session.openCount() != 0) {
-        poll_fds.clearRetainingCapacity();
-        targets.clearRetainingCapacity();
+        server.resetPollSet();
+        const poll_fds = &server.poll_fds;
+        const targets = &server.poll_targets;
         const input_poll_index: ?usize = if (attachment.value) |client| index: {
             try poll_fds.append(allocator, .{ .fd = client.input_fd, .events = c.POLLIN, .revents = 0 });
             try targets.append(allocator, null);
@@ -134,7 +124,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
             }
         }
 
-        const poll_result = c.poll(poll_fds.items.ptr, @intCast(poll_fds.items.len), pollTimeout(frame_dirty, server.presentation.output.pending(), last_render_ms));
+        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), pollTimeout(frame_dirty, server.presentation.output.pending(), last_render_ms));
         if (poll_result < 0) continue;
         var redraw = false;
         var layout_changed = false;
@@ -325,7 +315,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         var drain_budget: usize = 256 * 1024;
         for (poll_fds.items, targets.items) |poll_fd, maybe_target| {
             if (poll_fd.revents == 0 or drain_budget == 0) continue;
-            const target = maybe_target orelse continue;
+            const target: server_mod.PollTarget = maybe_target orelse continue;
             const window = &(session.windows[target.window] orelse continue);
             const pane = window.panes.getPtr(target.pane) orelse continue;
             const handle = pane.handle orelse continue;
@@ -341,7 +331,8 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
             }
         }
 
-        closed.clearRetainingCapacity();
+        server.resetClosedPanes();
+        const closed = &server.closed_panes;
         for (&session.windows, 0..) |*maybe_window, window_index| {
             if (maybe_window.*) |*window| {
                 var iterator = window.panes.iterator();
