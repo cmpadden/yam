@@ -39,6 +39,14 @@ pub const Paths = struct {
     }
 };
 
+pub fn currentPid() c_int {
+    return c.getpid();
+}
+
+pub fn nowUnixSeconds() i64 {
+    return c.time(null);
+}
+
 pub const Record = struct {
     id: transport.SessionId,
     pid: c_int,
@@ -49,8 +57,8 @@ pub const Record = struct {
     pub fn current(id: transport.SessionId, window_count: usize, attached: bool) Record {
         return .{
             .id = id,
-            .pid = c.getpid(),
-            .created_unix_seconds = c.time(null),
+            .pid = currentPid(),
+            .created_unix_seconds = nowUnixSeconds(),
             .window_count = window_count,
             .attached = attached,
         };

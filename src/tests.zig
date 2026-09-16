@@ -15,5 +15,6 @@ test {
     _ = @import("protocol.zig");
     _ = @import("transport.zig");
     _ = @import("registry.zig");
+    _ = @import("daemon.zig");
     _ = @import("runtime.zig");
 }
