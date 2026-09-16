@@ -260,20 +260,28 @@ pub const Server = struct {
                 const resize_message = std.mem.bytesAsValue(protocol.Resize, message.payload).*;
                 if (!resize_message.valid()) return error.InvalidResize;
                 _ = try self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le });
+                try self.queueAccepted();
             },
             .detach => {
                 if (message.payload.len != 0) return error.InvalidMessage;
                 protocol.consume(&self.active_received, message);
+                // Deliberately no acknowledgement: detach immediately closes
+                // the client transport after accepting the request.
                 try self.detach();
                 return null;
             },
             .ping => {
                 if (message.payload.len != 0) return error.InvalidMessage;
+                try self.queueAccepted();
             },
             else => return error.UnexpectedMessage,
         }
         protocol.consume(&self.active_received, message);
         return null;
+    }
+
+    fn queueAccepted(self: *Server) !void {
+        try protocol.encodeBytes(.accepted, "", &self.presentation.output.bytes, self.allocator);
     }
 
     pub fn consumeSocketInput(self: *Server, input: []const u8) void {
