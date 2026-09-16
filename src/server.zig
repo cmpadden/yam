@@ -294,8 +294,18 @@ pub const Server = struct {
     /// dispatch remains part of the ongoing server-loop migration.
     pub fn advanceSocket(self: *Server) !?[]const u8 {
         const client = &(self.socket_client orelse return error.NoSocketClient);
-        _ = try client.readInto(&self.active_received, self.allocator);
-        const message = try protocol.decode(&self.active_received) orelse return null;
+        _ = client.readInto(&self.active_received, self.allocator) catch {
+            // A client crash, EOF, or protocol transport failure is a detach,
+            // never a reason to tear down the daemon-owned session/PTYs.
+            try self.detach();
+            return null;
+        };
+        const message = protocol.decode(&self.active_received) catch {
+            // Do not retain an active connection after malformed framing. A
+            // later same-UID client can attach to the unaffected session.
+            try self.detach();
+            return null;
+        } orelse return null;
         switch (message.tag) {
             .input => return message.payload,
             .resize => {
@@ -588,6 +598,26 @@ test "server dispatches framed socket resize and detach" {
         if (!server.attachment.attached()) break;
     }
     try std.testing.expect(!server.attachment.attached());
+}
+
+test "active socket EOF detaches without deleting session state" {
+    const path = "/tmp/yam-server-eof-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| if (listener.accept()) |connection| {
+        incoming = connection;
+        break;
+    };
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    _ = try server.session.createWindow("main");
+    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
+    client.deinit();
+    _ = try server.advanceSocket();
+    try std.testing.expect(!server.attachment.attached());
+    try std.testing.expectEqual(@as(usize, 1), server.session.openCount());
 }
 
 test "server dispatches a framed delete request" {
