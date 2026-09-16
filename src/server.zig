@@ -233,6 +233,7 @@ pub const Server = struct {
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
         if (!hello.valid()) return error.IncompatibleProtocol;
         try self.attachSocket(connection, .{ .columns = hello.columns_le, .rows = hello.rows_le });
+        try self.queueAccepted();
     }
 
     /// Reads a prospective client's first envelope without transferring socket
@@ -467,6 +468,8 @@ test "server promotes a complete framed socket attach" {
     try std.testing.expect(server.pending_attachment == null);
     try std.testing.expect(server.socket_client != null);
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
+    const accepted = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.accepted, accepted.tag);
 }
 
 test "server dispatches framed socket resize and detach" {
