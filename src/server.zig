@@ -111,6 +111,8 @@ pub const Server = struct {
     /// second candidate is rejected by the listener without disturbing an
     /// already attached client or this in-progress handshake.
     pending_attachment: ?PendingAttachment = null,
+    /// Incremental bytes received from the active framed socket client.
+    active_received: std.ArrayListUnmanaged(u8) = .empty,
     presentation: Presentation,
     ui: UiState = .{},
     /// Reused each server tick. Poll ownership belongs to the durable server,
@@ -151,6 +153,7 @@ pub const Server = struct {
         self.ui.deinit();
         self.poll_fds.deinit(self.allocator);
         self.poll_targets.deinit(self.allocator);
+        self.active_received.deinit(self.allocator);
         self.closed_panes.deinit(self.allocator);
         self.presentation.deinit(self.allocator);
         self.session.deinit();
@@ -176,6 +179,7 @@ pub const Server = struct {
         if (!self.attachment.attached()) return;
         if (self.socket_client) |*client| client.deinit();
         self.socket_client = null;
+        self.active_received.clearRetainingCapacity();
         self.attachment.detach(&self.presentation.output);
         try self.session.record(.client_detached, .{}, .none);
     }
@@ -240,6 +244,41 @@ pub const Server = struct {
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
         if (!hello.valid()) return error.IncompatibleProtocol;
         return true;
+    }
+
+    /// Reads and dispatches complete frames from the active socket client.
+    /// Raw `.input` payloads are returned to the caller because mux prefix/UI
+    /// dispatch remains part of the ongoing server-loop migration.
+    pub fn advanceSocket(self: *Server) !?[]const u8 {
+        const client = &(self.socket_client orelse return error.NoSocketClient);
+        _ = try client.readInto(&self.active_received, self.allocator);
+        const message = try protocol.decode(&self.active_received) orelse return null;
+        switch (message.tag) {
+            .input => return message.payload,
+            .resize => {
+                if (message.payload.len != @sizeOf(protocol.Resize)) return error.InvalidResize;
+                const resize_message = std.mem.bytesAsValue(protocol.Resize, message.payload).*;
+                if (!resize_message.valid()) return error.InvalidResize;
+                _ = try self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le });
+            },
+            .detach => {
+                if (message.payload.len != 0) return error.InvalidMessage;
+                protocol.consume(&self.active_received, message);
+                try self.detach();
+                return null;
+            },
+            .ping => {
+                if (message.payload.len != 0) return error.InvalidMessage;
+            },
+            else => return error.UnexpectedMessage,
+        }
+        protocol.consume(&self.active_received, message);
+        return null;
+    }
+
+    pub fn consumeSocketInput(self: *Server, input: []const u8) void {
+        const message = protocol.Decoded{ .tag = .input, .payload = input };
+        protocol.consume(&self.active_received, message);
     }
 
     /// Applies an attached client's current geometry. Socket resize messages
@@ -389,6 +428,39 @@ test "server promotes a complete framed socket attach" {
     try std.testing.expect(server.pending_attachment == null);
     try std.testing.expect(server.socket_client != null);
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
+}
+
+test "server dispatches framed socket resize and detach" {
+    const path = "/tmp/yam-server-command-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| if (listener.accept()) |connection| {
+        incoming = connection;
+        break;
+    };
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try protocol.encodeFixed(protocol.Resize, .resize, .{ .columns_le = 100, .rows_le = 30 }, &bytes, std.testing.allocator);
+    _ = try client.write(bytes.items);
+    for (0..100) |_| {
+        _ = try server.advanceSocket();
+        if (server.size.columns == 100) break;
+    }
+    try std.testing.expectEqual(@as(u16, 100), server.size.columns);
+    bytes.clearRetainingCapacity();
+    try protocol.encodeBytes(.detach, "", &bytes, std.testing.allocator);
+    _ = try client.write(bytes.items);
+    for (0..100) |_| {
+        _ = try server.advanceSocket();
+        if (!server.attachment.attached()) break;
+    }
+    try std.testing.expect(!server.attachment.attached());
 }
 
 test "server owns a validated accepted socket attachment" {
