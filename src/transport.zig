@@ -5,6 +5,12 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
+pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {
+    if (buffer.len == 0 or !c.yam_runtime_root(buffer.ptr, buffer.len)) return error.RuntimeRootFailed;
+    const length = std.mem.indexOfScalar(u8, buffer, 0) orelse return error.RuntimeRootFailed;
+    return buffer[0..length :0];
+}
+
 pub const Listener = struct {
     raw: *c.YamListener,
 
@@ -79,6 +85,12 @@ pub const Connection = struct {
         self.* = undefined;
     }
 };
+
+test "runtime root resolves beneath an owner-specific Yam directory" {
+    var buffer: [108]u8 = undefined;
+    const root = try runtimeRoot(&buffer);
+    try std.testing.expect(std.mem.endsWith(u8, root, "/yam") or std.mem.indexOf(u8, root, "/yam-") != null);
+}
 
 test "owner-only Unix listener accepts a nonblocking local connection" {
     const path = "/tmp/yam-transport-test.sock";

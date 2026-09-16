@@ -3,10 +3,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -18,6 +20,41 @@ struct YamListener {
 struct YamConnection {
   int fd;
 };
+
+bool yam_runtime_root(char *destination, unsigned long capacity) {
+  if (!destination || capacity == 0)
+    return false;
+  const char *base = getenv("XDG_RUNTIME_DIR");
+  char fallback[64];
+  if (!base || base[0] == '\0') {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] == '\0')
+      tmp = "/tmp";
+    const int written = snprintf(fallback, sizeof(fallback), "%s/yam-%lu", tmp,
+                                 (unsigned long)geteuid());
+    if (written < 0 || (size_t)written >= sizeof(fallback))
+      return false;
+    base = fallback;
+  } else {
+    char runtime_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    const int written = snprintf(runtime_path, sizeof(runtime_path), "%s/yam", base);
+    if (written < 0 || (size_t)written >= sizeof(runtime_path))
+      return false;
+    base = runtime_path;
+    if (strlen(base) + 1 > capacity)
+      return false;
+    memcpy(destination, base, strlen(base) + 1);
+    if (mkdir(destination, S_IRWXU) != 0 && errno != EEXIST)
+      return false;
+    return chmod(destination, S_IRWXU) == 0;
+  }
+  if (strlen(base) + 1 > capacity)
+    return false;
+  memcpy(destination, base, strlen(base) + 1);
+  if (mkdir(destination, S_IRWXU) != 0 && errno != EEXIST)
+    return false;
+  return chmod(destination, S_IRWXU) == 0;
+}
 
 static int set_nonblocking(int fd) {
   const int flags = fcntl(fd, F_GETFL);

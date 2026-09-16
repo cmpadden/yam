@@ -8,6 +8,10 @@
 typedef struct YamListener YamListener;
 typedef struct YamConnection YamConnection;
 
+/// Resolve and create the owner-only daemon runtime root. Writes a
+/// NUL-terminated path into `destination`; false includes insufficient space.
+bool yam_runtime_root(char *destination, unsigned long capacity);
+
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);
 int yam_listener_fd(const YamListener *listener);
