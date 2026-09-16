@@ -6,6 +6,7 @@ const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
+const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 const transport = @import("transport.zig");
 const journal = @import("journal.zig");
@@ -173,6 +174,15 @@ pub const Server = struct {
             .size = size,
         });
         self.socket_client = owned;
+    }
+
+    /// Validates the mandatory first message before taking ownership of an
+    /// accepted connection. Callers keep the connection on validation errors.
+    pub fn attachHandshake(self: *Server, connection: transport.Connection, message: protocol.Decoded) !void {
+        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) return error.InvalidAttach;
+        const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
+        if (!hello.valid()) return error.IncompatibleProtocol;
+        try self.attachSocket(connection, .{ .columns = hello.columns_le, .rows = hello.rows_le });
     }
 
     /// Applies an attached client's current geometry. Socket resize messages
