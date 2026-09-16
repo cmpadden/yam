@@ -113,6 +113,10 @@ pub const Server = struct {
     pending_attachment: ?PendingAttachment = null,
     /// Incremental bytes received from the active framed socket client.
     active_received: std.ArrayListUnmanaged(u8) = .empty,
+    /// Set only by an authenticated active-client delete request. The daemon
+    /// loop observes this after acknowledging the request, then removes its
+    /// registry/socket and exits.
+    delete_requested: bool = false,
     presentation: Presentation,
     ui: UiState = .{},
     /// Reused each server tick. Poll ownership belongs to the durable server,
@@ -274,10 +278,29 @@ pub const Server = struct {
                 if (message.payload.len != 0) return error.InvalidMessage;
                 try self.queueAccepted();
             },
+            .delete => {
+                if (message.payload.len != 0) return error.InvalidMessage;
+                try self.requestDelete();
+                try self.queueAccepted();
+            },
             else => return error.UnexpectedMessage,
         }
         protocol.consume(&self.active_received, message);
         return null;
+    }
+
+    /// Closes all windows, which destroys their panes and terminates pane
+    /// process groups through the existing Pane deinitializer. The listener
+    /// performs final socket/registry cleanup after observing this flag.
+    fn requestDelete(self: *Server) !void {
+        if (self.delete_requested) return;
+        while (self.session.order_len != 0) try self.session.closeWindow(self.session.order[0]);
+        try self.session.record(.session_deleted, .{}, .none);
+        self.delete_requested = true;
+    }
+
+    pub fn shouldStop(self: *const Server) bool {
+        return self.delete_requested or self.session.openCount() == 0;
     }
 
     fn queueAccepted(self: *Server) !void {
@@ -477,6 +500,33 @@ test "server dispatches framed socket resize and detach" {
         if (!server.attachment.attached()) break;
     }
     try std.testing.expect(!server.attachment.attached());
+}
+
+test "server dispatches a framed delete request" {
+    const path = "/tmp/yam-server-delete-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| if (listener.accept()) |connection| {
+        incoming = connection;
+        break;
+    };
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    _ = try server.session.createWindow("main");
+    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try protocol.encodeBytes(.delete, "", &bytes, std.testing.allocator);
+    _ = try client.write(bytes.items);
+    for (0..100) |_| {
+        _ = try server.advanceSocket();
+        if (server.shouldStop()) break;
+    }
+    try std.testing.expect(server.shouldStop());
+    try std.testing.expectEqual(@as(usize, 0), server.session.openCount());
 }
 
 test "server owns a validated accepted socket attachment" {
