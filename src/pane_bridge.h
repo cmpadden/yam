@@ -8,8 +8,13 @@
 
 typedef struct YamPane YamPane;
 
+/// One nonblocking write. Returns bytes written, 0 for EAGAIN/EWOULDBLOCK,
+/// and -1 for a permanent error.
+
 /// Spawn an interactive shell in a nonblocking PTY and create its libghostty
 /// terminal. The returned object is owned by the caller.
+ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length);
+
 YamPane *yam_pane_create(const char *shell, uint16_t columns, uint16_t rows);
 
 /// Terminate the pane's process group, reap it, and release PTY/VT resources.
@@ -18,6 +23,7 @@ void yam_pane_destroy(YamPane *pane);
 int yam_pane_fd(const YamPane *pane);
 pid_t yam_pane_pid(const YamPane *pane);
 void *yam_pane_terminal(const YamPane *pane);
+void *yam_pane_render_cache(const YamPane *pane);
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
 bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,

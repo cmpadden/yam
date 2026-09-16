@@ -19,11 +19,15 @@ pub fn present(allocator: std.mem.Allocator, previous: *const frame.Frame, next:
             while (x < next.width and !previous.cellEql(next, previous.cell(x, y).*, next.cell(x, y).*)) : (x += 1) {}
             try cursor(allocator, output, start, y);
             var column = start;
+            var active_style: ?frame.Style = null;
             while (column < x) : (column += 1) {
                 const cell = next.cell(column, y).*;
                 if (cell.kind == .wide_tail) continue;
-                try output.appendSlice(allocator, "\x1b[0m");
-                try style(allocator, output, cell.style);
+                if (active_style == null or !std.meta.eql(active_style.?, cell.style)) {
+                    try output.appendSlice(allocator, "\x1b[0m");
+                    try style(allocator, output, cell.style);
+                    active_style = cell.style;
+                }
                 const grapheme = next.grapheme(cell);
                 try output.appendSlice(allocator, if (grapheme.len == 0) " " else grapheme);
             }
@@ -36,11 +40,15 @@ pub fn fullRedraw(allocator: std.mem.Allocator, next: *const frame.Frame, output
     try output.appendSlice(allocator, "\x1b[2J");
     for (0..next.height) |y| {
         try cursor(allocator, output, 0, y);
+        var active_style: ?frame.Style = null;
         for (0..next.width) |x| {
             const cell = next.cell(x, y).*;
             if (cell.kind == .wide_tail) continue;
-            try output.appendSlice(allocator, "\x1b[0m");
-            try style(allocator, output, cell.style);
+            if (active_style == null or !std.meta.eql(active_style.?, cell.style)) {
+                try output.appendSlice(allocator, "\x1b[0m");
+                try style(allocator, output, cell.style);
+                active_style = cell.style;
+            }
             const grapheme = next.grapheme(cell);
             try output.appendSlice(allocator, if (grapheme.len == 0) " " else grapheme);
         }
@@ -82,6 +90,20 @@ fn appendFmt(allocator: std.mem.Allocator, output: *Buffer, comptime format: []c
     var temporary: [96]u8 = undefined;
     const result = try std.fmt.bufPrint(&temporary, format, args);
     try output.appendSlice(allocator, result);
+}
+
+test "style is emitted once for a contiguous changed run" {
+    var previous = try frame.Frame.init(std.testing.allocator, 2, 1);
+    defer previous.deinit();
+    var next = try frame.Frame.init(std.testing.allocator, 2, 1);
+    defer next.deinit();
+    const value = frame.Style{ .foreground = .{ .indexed = 238 } };
+    try next.set(0, 0, "a", .text, value);
+    try next.set(1, 0, "b", .text, value);
+    var output: Buffer = .empty;
+    defer output.deinit(std.testing.allocator);
+    try present(std.testing.allocator, &previous, &next, &output);
+    try std.testing.expectEqualStrings("\x1b[1;1H\x1b[0m\x1b[38;5;238mab\x1b[0m", output.items);
 }
 
 test "diff emits only changed cell with semantic indexed color" {

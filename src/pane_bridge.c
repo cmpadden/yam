@@ -1,4 +1,5 @@
 #include "pane_bridge.h"
+#include "vt_snapshot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +21,21 @@ struct YamPane {
   int pty_master;
   pid_t child;
   GhosttyTerminal terminal;
+  YamVtRenderCache *render_cache;
 };
+
+ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length) {
+  for (;;) {
+    const ssize_t written = write(fd, bytes, length);
+    if (written >= 0)
+      return written;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+    return -1;
+  }
+}
 
 static ssize_t write_all(int fd, const uint8_t *bytes, size_t length) {
   size_t offset = 0;
@@ -94,7 +109,8 @@ YamPane *yam_pane_create(const char *shell, uint16_t columns, uint16_t rows) {
   if (flags < 0 ||
       fcntl(pane->pty_master, F_SETFL, flags | O_NONBLOCK) == -1 ||
       ghostty_terminal_new(NULL, &pane->terminal, columns, rows) !=
-          GHOSTTY_SUCCESS) {
+          GHOSTTY_SUCCESS ||
+      !(pane->render_cache = yam_vt_render_cache_new())) {
     yam_pane_destroy(pane);
     return NULL;
   }
@@ -117,6 +133,7 @@ void yam_pane_destroy(YamPane *pane) {
   terminate_and_reap(pane);
   if (pane->pty_master >= 0)
     (void)close(pane->pty_master);
+  yam_vt_render_cache_free(pane->render_cache);
   ghostty_terminal_free(pane->terminal);
   free(pane);
 }
@@ -129,6 +146,10 @@ pid_t yam_pane_pid(const YamPane *pane) { return pane ? pane->child : 0; }
 
 void *yam_pane_terminal(const YamPane *pane) {
   return pane ? pane->terminal : NULL;
+}
+
+void *yam_pane_render_cache(const YamPane *pane) {
+  return pane ? pane->render_cache : NULL;
 }
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
@@ -209,7 +230,18 @@ bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
   if (!pane || pane->pty_master < 0 || (!bytes && length != 0))
     return -1;
-  return write_all(pane->pty_master, bytes, length);
+  for (;;) {
+    const ssize_t written = write(pane->pty_master, bytes, length);
+    if (written >= 0)
+      return written;
+    if (errno == EINTR)
+      continue;
+    // A nonblocking PTY is temporarily full. The Zig runtime retains the
+    // unwritten suffix and retries it when poll reports POLLOUT.
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+    return -1;
+  }
 }
 
 ssize_t yam_pane_drain(YamPane *pane) {

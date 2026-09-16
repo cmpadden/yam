@@ -115,6 +115,22 @@ pub const Frame = struct {
         };
     }
 
+    /// Reclaim superseded incremental graphemes while preserving every current
+    /// cell. This keeps long-lived dirty-row pane frames memory-bounded.
+    pub fn compact(self: *Frame) !void {
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer bytes.deinit(self.allocator);
+        for (self.cells) |*current| {
+            const text = self.grapheme(current.*);
+            if (bytes.items.len > std.math.maxInt(u32) or text.len > std.math.maxInt(u32)) return error.GraphemeArenaTooLarge;
+            const offset: u32 = @intCast(bytes.items.len);
+            try bytes.appendSlice(self.allocator, text);
+            current.grapheme = .{ .offset = offset, .len = @intCast(text.len) };
+        }
+        self.grapheme_bytes.deinit(self.allocator);
+        self.grapheme_bytes = bytes;
+    }
+
     pub fn setBlank(self: *Frame, x: usize, y: usize, style: Style) void {
         std.debug.assert(x < self.width and y < self.height);
         self.cells[y * self.width + x] = .{ .style = style };

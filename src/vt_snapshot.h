@@ -50,7 +50,30 @@ typedef struct {
   uint8_t *grapheme_bytes;
   size_t grapheme_capacity;
   size_t grapheme_len;
+  // Caller-owned `rows` bytes. A nonzero byte marks a row populated by this
+  // snapshot; clean rows are deliberately left untouched in `cells`.
+  uint8_t *dirty_rows;
+  size_t dirty_rows_capacity;
 } YamVtSnapshot;
+
+typedef struct YamVtRenderCache YamVtRenderCache;
+
+/// Persistent libghostty render state for one pane. It tracks dirty rows
+/// across updates and owns all libghostty render-state helper objects.
+YamVtRenderCache *yam_vt_render_cache_new(void);
+void yam_vt_render_cache_free(YamVtRenderCache *cache);
+
+/// Update the cache from `terminal`, then return the grapheme capacity needed
+/// for only dirty rows. SIZE_MAX indicates an API/error condition.
+size_t yam_vt_snapshot_dirty_grapheme_bytes(YamVtRenderCache *cache,
+                                             void *terminal,
+                                             uint16_t columns,
+                                             uint16_t rows);
+
+/// Copy only dirty rows into caller-owned buffers and mark them in
+/// `dirty_rows`. On success the cache is marked clean.
+bool yam_vt_snapshot_dirty(YamVtRenderCache *cache, uint16_t columns,
+                           uint16_t rows, YamVtSnapshot *snapshot);
 
 /// Return the exact UTF-8 arena capacity required for the terminal's visible
 /// cells, or SIZE_MAX if libghostty cannot provide a render-state snapshot.

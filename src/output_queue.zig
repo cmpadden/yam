@@ -1,0 +1,48 @@
+const std = @import("std");
+
+const c = @cImport({
+    @cInclude("pane_bridge.h");
+});
+
+/// Ordered, bounded bytes waiting for the outer terminal. Rendering may append
+/// only complete ANSI transactions; flushing never blocks PTY I/O or input.
+pub const Queue = struct {
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    start: usize = 0,
+
+    pub fn deinit(self: *Queue, allocator: std.mem.Allocator) void {
+        self.bytes.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn pending(self: *const Queue) usize {
+        return self.bytes.items.len - self.start;
+    }
+
+    pub fn append(self: *Queue, allocator: std.mem.Allocator, value: []const u8) !void {
+        try self.bytes.appendSlice(allocator, value);
+    }
+
+    /// Returns false when the file descriptor would block. A true result means
+    /// all currently queued bytes were accepted by the kernel.
+    pub fn flush(self: *Queue, allocator: std.mem.Allocator, fd: c_int) !bool {
+        while (self.start < self.bytes.items.len) {
+            const written = c.yam_fd_write_nonblocking(fd, self.bytes.items[self.start..].ptr, self.pending());
+            if (written < 0) return error.OutputWriteFailed;
+            if (written == 0) return false;
+            self.start += @intCast(written);
+        }
+        self.bytes.clearRetainingCapacity();
+        self.start = 0;
+        _ = allocator;
+        return true;
+    }
+};
+
+test "queue retains a partial write suffix" {
+    var queue = Queue{};
+    defer queue.deinit(std.testing.allocator);
+    try queue.append(std.testing.allocator, "abc");
+    queue.start = 1;
+    try std.testing.expectEqual(@as(usize, 2), queue.pending());
+}

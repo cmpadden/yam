@@ -5,18 +5,23 @@ const config_mod = @import("config.zig");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const pane_mod = @import("pane.zig");
+const output_queue = @import("output_queue.zig");
 const session_mod = @import("session.zig");
 const window_mod = @import("window.zig");
 
 const c = @cImport({
+    @cInclude("fcntl.h");
     @cInclude("poll.h");
     @cInclude("sys/ioctl.h");
     @cInclude("termios.h");
+    @cInclude("time.h");
     @cInclude("unistd.h");
 });
 
 const stdin_fd = 0;
 const stdout_fd = 1;
+const render_interval_ms: u64 = 8; // load ceiling: 125 Hz, never an idle tick
+const output_backlog_limit: usize = 512 * 1024;
 
 const Size = struct { columns: u16, rows: u16 };
 const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
@@ -32,6 +37,9 @@ pub fn run(shell: [*:0]const u8) !void {
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
     try writeAll("\x1b[?1049h\x1b[?25l\x1b[2J");
+    const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
+    if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
+    defer _ = c.fcntl(stdout_fd, c.F_SETFL, stdout_flags);
     defer writeAll("\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
 
     var size = try terminalSize();
@@ -46,11 +54,15 @@ pub fn run(shell: [*:0]const u8) !void {
     defer presented.deinit();
     var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
     defer separators.deinit(allocator);
-    var output: ansi.Buffer = .empty;
+    var render_bytes: ansi.Buffer = .empty;
+    defer render_bytes.deinit(allocator);
+    var output: output_queue.Queue = .{};
     defer output.deinit(allocator);
 
     try relayoutAll(&session, size, &separators);
-    try render(&session, allocator, &desired, &presented, &separators, &output, config.pane_active_border, null, false, 0, true);
+    try render(&session, allocator, &desired, &presented, &separators, &render_bytes, &output, config.pane_active_border, null, false, 0, true);
+    var frame_dirty = false;
+    var last_render_ms = monotonicMilliseconds();
 
     var prefix_pending = false;
     var renaming = false;
@@ -59,29 +71,44 @@ pub fn run(shell: [*:0]const u8) !void {
     var rename_buffer: [window_mod.NameMax]u8 = undefined;
     var rename_length: usize = 0;
     var running = true;
+    // Reused on every event-loop turn; idle polling must not allocate.
+    var poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty;
+    defer poll_fds.deinit(allocator);
+    var targets: std.ArrayListUnmanaged(?PollTarget) = .empty;
+    defer targets.deinit(allocator);
+    var closed: std.ArrayListUnmanaged(CloseTarget) = .empty;
+    defer closed.deinit(allocator);
 
     while (running and session.openCount() != 0) {
-        var poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty;
-        defer poll_fds.deinit(allocator);
-        var targets: std.ArrayListUnmanaged(?PollTarget) = .empty;
-        defer targets.deinit(allocator);
+        poll_fds.clearRetainingCapacity();
+        targets.clearRetainingCapacity();
         try poll_fds.append(allocator, .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 });
         try targets.append(allocator, null);
+        const stdout_poll_index: ?usize = if (output.pending() != 0) index: {
+            try poll_fds.append(allocator, .{ .fd = stdout_fd, .events = c.POLLOUT, .revents = 0 });
+            try targets.append(allocator, null);
+            break :index poll_fds.items.len - 1;
+        } else null;
         for (&session.windows, 0..) |*maybe_window, window_index| {
             if (maybe_window.*) |*window| {
                 var iterator = window.panes.iterator();
                 while (iterator.next()) |entry| {
                     const handle = entry.value_ptr.handle orelse continue;
-                    try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = c.POLLIN, .revents = 0 });
+                    const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
+                    try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = events, .revents = 0 });
                     try targets.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
                 }
             }
         }
 
-        const poll_result = c.poll(poll_fds.items.ptr, @intCast(poll_fds.items.len), 25);
+        const poll_result = c.poll(poll_fds.items.ptr, @intCast(poll_fds.items.len), pollTimeout(frame_dirty, output.pending(), last_render_ms));
         if (poll_result < 0) continue;
         var redraw = false;
         var layout_changed = false;
+
+        if (stdout_poll_index) |index| {
+            if ((poll_fds.items[index].revents & c.POLLOUT) != 0) _ = output.flush(allocator, stdout_fd) catch {};
+        }
 
         if ((poll_fds.items[0].revents & c.POLLIN) != 0) {
             var input: [4096]u8 = undefined;
@@ -210,14 +237,22 @@ pub fn run(shell: [*:0]const u8) !void {
             }
         }
 
+        // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
+        // stay readable and are picked up by the next poll turn.
+        var drain_budget: usize = 256 * 1024;
         for (poll_fds.items[1..], targets.items[1..]) |poll_fd, maybe_target| {
-            if (poll_fd.revents == 0) continue;
-            const target = maybe_target.?;
+            if (poll_fd.revents == 0 or drain_budget == 0) continue;
+            const target = maybe_target orelse continue;
             const window = &(session.windows[target.window] orelse continue);
             const pane = window.panes.getPtr(target.pane) orelse continue;
             const handle = pane.handle orelse continue;
-            while (true) switch (handle.drain()) {
-                .bytes => {
+            if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch {};
+            var pane_budget: usize = 64 * 1024;
+            while (pane_budget != 0 and drain_budget != 0) switch (handle.drain()) {
+                .bytes => |count| {
+                    const consumed = @min(count, @min(pane_budget, drain_budget));
+                    pane_budget -= consumed;
+                    drain_budget -= consumed;
                     if (target.window == session.active_window) redraw = true;
                 },
                 .would_block => break,
@@ -225,8 +260,7 @@ pub fn run(shell: [*:0]const u8) !void {
             };
         }
 
-        var closed: std.ArrayListUnmanaged(CloseTarget) = .empty;
-        defer closed.deinit(allocator);
+        closed.clearRetainingCapacity();
         for (&session.windows, 0..) |*maybe_window, window_index| {
             if (maybe_window.*) |*window| {
                 var iterator = window.panes.iterator();
@@ -263,19 +297,31 @@ pub fn run(shell: [*:0]const u8) !void {
             try relayoutAll(&session, size, &separators);
             redraw = true;
         }
-        if (redraw) try render(
-            &session,
-            allocator,
-            &desired,
-            &presented,
-            &separators,
-            &output,
-            config.pane_active_border,
-            if (renaming) rename_buffer[0..rename_length] else null,
-            scrolling,
-            scroll_offset,
-            layout_changed,
-        );
+        frame_dirty = frame_dirty or redraw;
+        const now = monotonicMilliseconds();
+        // Present immediately after idle, then coalesce continuous changes into
+        // at most one complete transaction per interval. This is a rate ceiling
+        // under load, not a fixed-rate renderer.
+        if (frame_dirty and output.pending() <= output_backlog_limit and
+            (last_render_ms == 0 or now -| last_render_ms >= render_interval_ms))
+        {
+            try render(
+                &session,
+                allocator,
+                &desired,
+                &presented,
+                &separators,
+                &render_bytes,
+                &output,
+                config.pane_active_border,
+                if (renaming) rename_buffer[0..rename_length] else null,
+                scrolling,
+                scroll_offset,
+                layout_changed,
+            );
+            frame_dirty = false;
+            last_render_ms = now;
+        }
     }
 }
 
@@ -308,7 +354,7 @@ fn relayoutAll(session: *session_mod.Session, size: Size, active_separators: *st
     }
 }
 
-fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: *frame.Frame, presented: *frame.Frame, separators: *const std.ArrayListUnmanaged(layout.Separator), output: *ansi.Buffer, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, full: bool) !void {
+fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: *frame.Frame, presented: *frame.Frame, separators: *const std.ArrayListUnmanaged(layout.Separator), render_bytes: *ansi.Buffer, output: *output_queue.Queue, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, full: bool) !void {
     // Snapshotting updates libghostty's viewport-derived render state. Read the
     // scrollbar afterward so the overlay reflects the movement just applied.
     try compositor.compose(allocator, session.active(), separators.items, separator_color, rename, null, desired);
@@ -323,56 +369,70 @@ fn render(session: *session_mod.Session, allocator: std.mem.Allocator, desired: 
             }
         }
     }
-    output.clearRetainingCapacity();
-    if (full) try ansi.fullRedraw(allocator, desired, output) else try ansi.present(allocator, presented, desired, output);
-    try writeAll(output.items);
-    try presentTitle(session.active());
+    render_bytes.clearRetainingCapacity();
+    if (full) try ansi.fullRedraw(allocator, desired, render_bytes) else try ansi.present(allocator, presented, desired, render_bytes);
+    try queueTitle(session.active(), render_bytes);
     if (rename) |name| {
         var sequence: [48]u8 = undefined;
         const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{
             desired.height,
             compositor.renameCursorX(name.len, desired.width) + 1,
         });
-        try writeAll(bytes);
+        try render_bytes.appendSlice(allocator, bytes);
     } else if (scrolling) {
-        try writeAll("\x1b[?25l");
-    } else try presentCursor(session);
+        try render_bytes.appendSlice(allocator, "\x1b[?25l");
+    } else try queueCursor(session, render_bytes);
+    try output.append(allocator, render_bytes.items);
     std.mem.swap(frame.Frame, desired, presented);
 }
 
-fn presentTitle(window: *const window_mod.Window) !void {
-    try writeAll("\x1b]2;yam: ");
-    try writeAll(window.nameSlice());
-    try writeAll("\x1b\\");
+fn queueTitle(window: *const window_mod.Window, output: *ansi.Buffer) !void {
+    try output.appendSlice(std.heap.c_allocator, "\x1b]2;yam: ");
+    try output.appendSlice(std.heap.c_allocator, window.nameSlice());
+    try output.appendSlice(std.heap.c_allocator, "\x1b\\");
 }
 
-fn presentCursor(session: *session_mod.Session) !void {
+fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
     const window = session.active();
     const pane = window.panes.get(window.focused_pane orelse return) orelse return;
     const handle = pane.handle orelse return;
     const cursor = handle.cursor() orelse return;
     if (!cursor.visible or pane.rect.width == 0 or pane.rect.height == 0) {
-        try writeAll("\x1b[?25l");
+        try output.appendSlice(std.heap.c_allocator, "\x1b[?25l");
         return;
     }
     const x = pane.rect.x + @min(cursor.x, pane.rect.width - 1);
     const y = pane.rect.y + @min(cursor.y, pane.rect.height - 1);
     var sequence: [48]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
-    try writeAll(bytes);
+    try output.appendSlice(std.heap.c_allocator, bytes);
 }
 
 fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
     const window = session.active();
-    const pane = window.panes.get(window.focused_pane orelse return) orelse return;
-    const handle = pane.handle orelse return;
-    _ = try handle.write(bytes);
+    const pane = window.panes.getPtr(window.focused_pane orelse return) orelse return;
+    try pane.queueInput(bytes);
+    _ = try pane.flushInput();
 }
 
 fn setWindowName(window: *window_mod.Window, name: []const u8) void {
     @memset(&window.name, 0);
     const length = @min(name.len, window.name.len - 1);
     @memcpy(window.name[0..length], name[0..length]);
+}
+
+fn monotonicMilliseconds() u64 {
+    var value: c.timespec = undefined;
+    if (c.clock_gettime(c.CLOCK_MONOTONIC, &value) != 0) return 0;
+    return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
+}
+
+fn pollTimeout(frame_dirty: bool, queued_output: usize, last_render_ms: u64) c_int {
+    if (queued_output != 0) return 25; // POLLOUT normally wakes immediately.
+    if (!frame_dirty) return 25; // Resize and child-exit fallback polling.
+    const elapsed = monotonicMilliseconds() -| last_render_ms;
+    if (elapsed >= render_interval_ms) return 0;
+    return @intCast(render_interval_ms - elapsed);
 }
 
 fn terminalSize() !Size {

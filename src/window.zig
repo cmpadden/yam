@@ -1,6 +1,7 @@
 const std = @import("std");
 const layout = @import("layout.zig");
 const pane_bridge = @import("pane.zig");
+const frame = @import("frame.zig");
 
 pub const PaneId = layout.PaneId;
 
@@ -9,12 +10,58 @@ pub const PaneId = layout.PaneId;
 /// geometry are fully Zig; I/O is delegated to the C VT/PTY bridge.
 pub const Pane = struct {
     handle: ?pane_bridge.Handle = null,
+    /// Cached pane-local semantic image. libghostty updates only dirty rows.
+    render_frame: ?frame.Frame = null,
+    /// Bytes accepted from outer-terminal input but not yet accepted by this
+    /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
+    pending_input: std.ArrayListUnmanaged(u8) = .empty,
+    input_start: usize = 0,
     open: bool = false,
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 
     pub fn deinit(self: *Pane) void {
         if (self.handle) |*handle| handle.deinit();
+        if (self.render_frame) |*render_frame| render_frame.deinit();
+        self.pending_input.deinit(std.heap.c_allocator);
         self.* = .{};
+    }
+
+    pub fn ensureRenderFrame(self: *Pane, columns: usize, rows: usize) !*frame.Frame {
+        if (self.render_frame) |*render_frame| {
+            if (render_frame.width == columns and render_frame.height == rows) return render_frame;
+            render_frame.deinit();
+            self.render_frame = null;
+        }
+        self.render_frame = try frame.Frame.init(std.heap.c_allocator, columns, rows);
+        return &self.render_frame.?;
+    }
+
+    pub fn queueInput(self: *Pane, bytes: []const u8) !void {
+        try self.pending_input.appendSlice(std.heap.c_allocator, bytes);
+    }
+
+    pub fn flushInput(self: *Pane) !bool {
+        const handle = self.handle orelse return true;
+        const remaining = self.pending_input.items[self.input_start..];
+        if (remaining.len == 0) return true;
+        const written = try handle.write(remaining);
+        self.input_start += written;
+        if (self.input_start == self.pending_input.items.len) {
+            self.pending_input.clearRetainingCapacity();
+            self.input_start = 0;
+            return true;
+        }
+        if (self.input_start >= 4096) {
+            const count = self.pending_input.items.len - self.input_start;
+            std.mem.copyForwards(u8, self.pending_input.items[0..count], self.pending_input.items[self.input_start..]);
+            self.pending_input.items.len = count;
+            self.input_start = 0;
+        }
+        return false;
+    }
+
+    pub fn inputPending(self: *const Pane) bool {
+        return self.input_start < self.pending_input.items.len;
     }
 };
 

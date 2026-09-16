@@ -28,6 +28,10 @@ pub const Handle = struct {
         return c.yam_pane_terminal(self.raw).?;
     }
 
+    pub fn renderCache(self: Handle) *anyopaque {
+        return c.yam_pane_render_cache(self.raw).?;
+    }
+
     pub fn resize(self: Handle, columns: u16, rows: u16) !void {
         if (!c.yam_pane_resize(self.raw, columns, rows)) return error.ResizeFailed;
     }

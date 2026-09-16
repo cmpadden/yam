@@ -7,4 +7,5 @@ test {
     _ = @import("compositor.zig");
     _ = @import("ansi.zig");
     _ = @import("config.zig");
+    _ = @import("output_queue.zig");
 }
