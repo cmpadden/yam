@@ -14,7 +14,10 @@ const window_mod = @import("window.zig");
 
 const c = @cImport({
     @cInclude("poll.h");
+    @cInclude("time.h");
 });
+
+const handshake_timeout_ms: u64 = 5_000;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
@@ -92,6 +95,7 @@ pub const UiState = struct {
 pub const PendingAttachment = struct {
     connection: transport.Connection,
     received: std.ArrayListUnmanaged(u8) = .empty,
+    accepted_at_ms: u64,
 
     pub fn deinit(self: *PendingAttachment, allocator: std.mem.Allocator) void {
         self.connection.deinit();
@@ -222,7 +226,7 @@ pub const Server = struct {
     pub fn beginHandshake(self: *Server, connection: transport.Connection) !void {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
         if (self.pending_attachment != null) return error.HandshakeInProgress;
-        self.pending_attachment = .{ .connection = connection };
+        self.pending_attachment = .{ .connection = connection, .accepted_at_ms = monotonicMilliseconds() };
     }
 
     /// Receives the mandatory attach envelope incrementally and atomically
@@ -249,6 +253,15 @@ pub const Server = struct {
     pub fn abortPendingHandshake(self: *Server) void {
         if (self.pending_attachment) |*pending| pending.deinit(self.allocator);
         self.pending_attachment = null;
+    }
+
+    /// Returns true only when it discarded an incomplete attach that exceeded
+    /// the bounded pre-authentication lifetime.
+    pub fn expirePendingHandshake(self: *Server, now_ms: u64) bool {
+        const pending = self.pending_attachment orelse return false;
+        if (now_ms -| pending.accepted_at_ms < handshake_timeout_ms) return false;
+        self.abortPendingHandshake();
+        return true;
     }
 
     /// Validates the mandatory first message before taking ownership of an
@@ -425,6 +438,12 @@ pub const Server = struct {
     }
 };
 
+fn monotonicMilliseconds() u64 {
+    var value: c.timespec = undefined;
+    if (c.clock_gettime(c.CLOCK_MONOTONIC, &value) != 0) return 0;
+    return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
+}
+
 fn queueTitle(window: *const window_mod.Window, output: *ansi.Buffer) !void {
     try output.appendSlice(std.heap.c_allocator, "\x1b]2;yam: ");
     try output.appendSlice(std.heap.c_allocator, window.nameSlice());
@@ -483,6 +502,26 @@ test "server accepts only one pending socket handshake" {
     try std.testing.expect(server.pending_attachment != null);
     try std.testing.expect(!try server.acceptPending(&listener));
     try std.testing.expect(server.pending_attachment != null);
+}
+
+test "server expires an incomplete pending handshake" {
+    const path = "/tmp/yam-server-expired-pending-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| if (listener.accept()) |connection| {
+        incoming = connection;
+        break;
+    };
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.beginHandshake(incoming orelse return error.TestExpectedConnection);
+    const accepted_at = server.pending_attachment.?.accepted_at_ms;
+    try std.testing.expect(!server.expirePendingHandshake(accepted_at + handshake_timeout_ms - 1));
+    try std.testing.expect(server.expirePendingHandshake(accepted_at + handshake_timeout_ms));
+    try std.testing.expect(server.pending_attachment == null);
 }
 
 test "server promotes a complete framed socket attach" {
