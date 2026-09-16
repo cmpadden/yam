@@ -203,6 +203,20 @@ pub const Server = struct {
         self.socket_client = owned;
     }
 
+    /// Accepts at most one prospective socket client. The server, rather than
+    /// a CLI/listener wrapper, enforces the single active/pending policy.
+    /// Returns false when no connection is waiting; rejected excess clients
+    /// are closed immediately without disturbing the active attachment.
+    pub fn acceptPending(self: *Server, listener: *transport.Listener) !bool {
+        var connection = listener.accept() orelse return false;
+        if (self.attachment.attached() or self.pending_attachment != null) {
+            connection.deinit();
+            return false;
+        }
+        try self.beginHandshake(connection);
+        return true;
+    }
+
     /// Takes ownership of one prospective connection. The listener must not
     /// call this while a client is attached or another handshake is pending.
     pub fn beginHandshake(self: *Server, connection: transport.Connection) !void {
@@ -437,6 +451,27 @@ test "detached server accepts its first client" {
     try std.testing.expect(server.attachment.takeRedraw());
     try std.testing.expectEqual(journal.Kind.resized, server.session.journal.events.items[1].kind);
     try std.testing.expectEqual(journal.Kind.client_attached, server.session.journal.events.items[2].kind);
+}
+
+test "server accepts only one pending socket handshake" {
+    const path = "/tmp/yam-server-pending-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var first = try transport.Connection.connect(path);
+    defer first.deinit();
+    var second = try transport.Connection.connect(path);
+    defer second.deinit();
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    var accepted = false;
+    for (0..100) |_| {
+        accepted = try server.acceptPending(&listener);
+        if (accepted) break;
+    }
+    try std.testing.expect(accepted);
+    try std.testing.expect(server.pending_attachment != null);
+    try std.testing.expect(!try server.acceptPending(&listener));
+    try std.testing.expect(server.pending_attachment != null);
 }
 
 test "server promotes a complete framed socket attach" {
