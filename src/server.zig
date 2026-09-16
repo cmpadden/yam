@@ -230,14 +230,25 @@ pub const Server = struct {
     /// needed; every error closes the candidate and leaves the session intact.
     pub fn advanceHandshake(self: *Server) !bool {
         const pending = &(self.pending_attachment orelse return error.NoPendingHandshake);
-        _ = try pending.connection.readInto(&pending.received, self.allocator);
-        const message = try protocol.decode(&pending.received) orelse return false;
+        _ = pending.connection.readInto(&pending.received, self.allocator) catch |err| {
+            self.abortPendingHandshake();
+            return err;
+        };
+        const message = protocol.decode(&pending.received) catch |err| {
+            self.abortPendingHandshake();
+            return err;
+        } orelse return false;
         var owned = self.pending_attachment.?;
         self.pending_attachment = null;
         defer owned.received.deinit(self.allocator);
         errdefer owned.connection.deinit();
         try self.attachHandshake(owned.connection, message);
         return true;
+    }
+
+    pub fn abortPendingHandshake(self: *Server) void {
+        if (self.pending_attachment) |*pending| pending.deinit(self.allocator);
+        self.pending_attachment = null;
     }
 
     /// Validates the mandatory first message before taking ownership of an
