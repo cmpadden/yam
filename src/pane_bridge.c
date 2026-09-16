@@ -247,7 +247,9 @@ ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
 ssize_t yam_pane_drain(YamPane *pane) {
   if (!pane || pane->pty_master < 0)
     return -1;
-  uint8_t buffer[16384];
+  // Keep a single VT write bounded so a large producer cannot delay keyboard
+  // handling for an entire 16 KiB parser/update operation.
+  uint8_t buffer[4096];
   const ssize_t count = read(pane->pty_master, buffer, sizeof(buffer));
   if (count > 0) {
     ghostty_terminal_vt_write(pane->terminal, buffer, (size_t)count);

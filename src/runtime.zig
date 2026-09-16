@@ -21,7 +21,6 @@ const c = @cImport({
 const stdin_fd = 0;
 const stdout_fd = 1;
 const render_interval_ms: u64 = 8; // load ceiling: 125 Hz, never an idle tick
-const output_backlog_limit: usize = 512 * 1024;
 
 const Size = struct { columns: u16, rows: u16 };
 const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
@@ -247,17 +246,15 @@ pub fn run(shell: [*:0]const u8) !void {
             const pane = window.panes.getPtr(target.pane) orelse continue;
             const handle = pane.handle orelse continue;
             if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch {};
-            var pane_budget: usize = 64 * 1024;
-            while (pane_budget != 0 and drain_budget != 0) switch (handle.drain()) {
+            // One bounded VT write per pane per poll turn gives stdin and
+            // other panes a scheduling point even while a command floods us.
+            switch (handle.drain()) {
                 .bytes => |count| {
-                    const consumed = @min(count, @min(pane_budget, drain_budget));
-                    pane_budget -= consumed;
-                    drain_budget -= consumed;
+                    drain_budget -= @min(count, drain_budget);
                     if (target.window == session.active_window) redraw = true;
                 },
-                .would_block => break,
-                .eof, .failed => break,
-            };
+                .would_block, .eof, .failed => {},
+            }
         }
 
         closed.clearRetainingCapacity();
@@ -302,7 +299,11 @@ pub fn run(shell: [*:0]const u8) !void {
         // Present immediately after idle, then coalesce continuous changes into
         // at most one complete transaction per interval. This is a rate ceiling
         // under load, not a fixed-rate renderer.
-        if (frame_dirty and output.pending() <= output_backlog_limit and
+        // The terminal stream is ordered and cannot retract bytes already
+        // accepted by the kernel. Keep only one complete transaction in
+        // flight; while it drains, retain the newest semantic frame instead
+        // of queueing stale intermediate scroll states.
+        if (frame_dirty and output.pending() == 0 and
             (last_render_ms == 0 or now -| last_render_ms >= render_interval_ms))
         {
             try render(
