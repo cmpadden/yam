@@ -1,3 +1,8 @@
+<p align="center">
+  <img src="assets/wicker-basket-yams-pixel.jpg" width="160" height="160" alt="Pixel-art wicker basket of yams">
+</p>
+<p align="center"><em>yam - yet another multiplexer</em></p>
+
 # yam
 
 `yam` is an experimental terminal multiplexer written in Zig. Its prototype goal is to compose PTY-backed panes using libghostty as the terminal-emulation engine, with mux-owned UI rendered above pane content.
