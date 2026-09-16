@@ -13,6 +13,12 @@ YamConnection *yam_listener_accept(YamListener *listener);
 int yam_listener_fd(const YamListener *listener);
 YamConnection *yam_connection_connect(const char *path);
 int yam_connection_fd(const YamConnection *connection);
+/// One nonblocking operation. Read returns 0 on EOF and -2 on EAGAIN;
+/// write returns 0 on EAGAIN. Both return -1 for permanent failure.
+long yam_connection_read(YamConnection *connection, void *bytes,
+                         unsigned long length);
+long yam_connection_write(YamConnection *connection, const void *bytes,
+                          unsigned long length);
 void yam_connection_destroy(YamConnection *connection);
 void yam_listener_destroy(YamListener *listener);
 

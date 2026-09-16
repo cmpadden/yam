@@ -37,6 +37,24 @@ pub const Connection = struct {
         return c.yam_connection_fd(self.raw);
     }
 
+    pub const Read = union(enum) { bytes: usize, eof, would_block };
+
+    pub fn read(self: *Connection, bytes: []u8) !Read {
+        const count = c.yam_connection_read(self.raw, bytes.ptr, bytes.len);
+        if (count > 0) return .{ .bytes = @intCast(count) };
+        if (count == 0) return .eof;
+        if (count == -2) return .would_block;
+        return error.ReadFailed;
+    }
+
+    /// A zero-length result means the stream would block. The caller retains
+    /// and retries its suffix after POLLOUT, just like pane input/output.
+    pub fn write(self: *Connection, bytes: []const u8) !usize {
+        const count = c.yam_connection_write(self.raw, bytes.ptr, bytes.len);
+        if (count < 0) return error.WriteFailed;
+        return @intCast(count);
+    }
+
     pub fn deinit(self: *Connection) void {
         c.yam_connection_destroy(self.raw);
         self.* = undefined;
@@ -63,4 +81,20 @@ test "owner-only Unix listener accepts a nonblocking local connection" {
     try std.testing.expect(listener.fd() >= 0);
     try std.testing.expect(client.fd() >= 0);
     try std.testing.expect(server.fd() >= 0);
+
+    try std.testing.expectEqual(@as(usize, 3), try client.write("yam"));
+    var bytes: [8]u8 = undefined;
+    var result: Connection.Read = .would_block;
+    for (0..100) |_| {
+        result = try server.read(&bytes);
+        if (result != .would_block) break;
+        _ = c.usleep(1_000);
+    }
+    switch (result) {
+        .bytes => |count| {
+            try std.testing.expectEqual(@as(usize, 3), count);
+            try std.testing.expectEqualStrings("yam", bytes[0..count]);
+        },
+        else => return error.TestExpectedBytes,
+    }
 }

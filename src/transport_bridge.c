@@ -119,6 +119,38 @@ int yam_connection_fd(const YamConnection *connection) {
   return connection ? connection->fd : -1;
 }
 
+long yam_connection_read(YamConnection *connection, void *bytes,
+                         unsigned long length) {
+  if (!connection || (!bytes && length != 0))
+    return -1;
+  for (;;) {
+    const ssize_t count = read(connection->fd, bytes, (size_t)length);
+    if (count >= 0)
+      return count;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      return -2;
+    return -1;
+  }
+}
+
+long yam_connection_write(YamConnection *connection, const void *bytes,
+                          unsigned long length) {
+  if (!connection || (!bytes && length != 0))
+    return -1;
+  for (;;) {
+    const ssize_t count = write(connection->fd, bytes, (size_t)length);
+    if (count >= 0)
+      return count;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+    return -1;
+  }
+}
+
 void yam_connection_destroy(YamConnection *connection) {
   if (!connection)
     return;
