@@ -355,7 +355,15 @@ pub const Server = struct {
         } else if (scrolling) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(&self.session, &self.presentation.render_bytes);
-        try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
+        // The in-process terminal attachment receives ANSI directly. Socket
+        // clients receive the same transaction inside one protocol frame so
+        // control messages and presentation bytes never share an ambiguous
+        // stream.
+        if (self.socket_client != null) {
+            try protocol.encodeBytes(.output, self.presentation.render_bytes.items, &self.presentation.output.bytes, self.allocator);
+        } else {
+            try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
+        }
         std.mem.swap(frame.Frame, &self.presentation.desired, &self.presentation.presented);
     }
 };
