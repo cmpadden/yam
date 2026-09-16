@@ -49,11 +49,40 @@ pub const Presentation = struct {
     }
 };
 
+/// Transient mux UI belongs to the session server, not a terminal client.
+/// It survives a client replacement only where that is meaningful; a future
+/// attach transport may explicitly reset modal interaction state.
+pub const UiState = struct {
+    prefix_pending: bool = false,
+    renaming: bool = false,
+    scrolling: bool = false,
+    scroll_offset: u64 = 0,
+    rename_buffer: [window_mod.NameMax]u8 = undefined,
+    rename_length: usize = 0,
+    picker: ?modal.Picker = null,
+
+    pub fn deinit(self: *UiState) void {
+        if (self.picker) |*value| value.deinit();
+        self.* = undefined;
+    }
+
+    pub fn resetForAttach(self: *UiState) void {
+        if (self.picker) |*value| value.deinit();
+        self.picker = null;
+        self.prefix_pending = false;
+        self.renaming = false;
+        self.scrolling = false;
+        self.scroll_offset = 0;
+        self.rename_length = 0;
+    }
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
     attachment: attachment.Slot,
     presentation: Presentation,
+    ui: UiState = .{},
     /// Session geometry is retained while detached. An attachment replacement
     /// updates it before the runtime recomputes pane rectangles and emits its
     /// mandatory full redraw.
@@ -82,6 +111,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        self.ui.deinit();
         self.presentation.deinit(self.allocator);
         self.session.deinit();
         self.* = undefined;
@@ -94,6 +124,7 @@ pub const Server = struct {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
         const size_changed = client.size.columns != self.size.columns or client.size.rows != self.size.rows;
         self.attachment.attach(client, &self.presentation.output);
+        self.ui.resetForAttach();
         self.size = client.size;
         try self.presentation.resize(self.allocator, client.size);
         try self.relayout();

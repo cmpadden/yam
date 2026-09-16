@@ -89,6 +89,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
     defer server.deinit();
     const session = &server.session;
     const attachment = &server.attachment;
+    const ui = &server.ui;
     var size = server.size;
     const first_window = try createWindow(session, shell, size, "main");
     try session.selectWindow(first_window);
@@ -99,14 +100,6 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
     var frame_dirty = false;
     var last_render_ms = monotonicMilliseconds();
 
-    var prefix_pending = false;
-    var renaming = false;
-    var scrolling = false;
-    var scroll_offset: u64 = 0;
-    var rename_buffer: [window_mod.NameMax]u8 = undefined;
-    var rename_length: usize = 0;
-    var picker: ?modal.Picker = null;
-    defer if (picker) |*value| value.deinit();
     var running = true;
     // Reused on every event-loop turn; idle polling must not allocate.
     var poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty;
@@ -166,16 +159,16 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                     continue;
                 }
                 for (input[0..@intCast(count)]) |byte| {
-                    if (picker) |*value| {
+                    if (ui.picker) |*value| {
                         switch (byte) {
                             'q', 0x1b, 0x07 => {
                                 value.deinit();
-                                picker = null;
+                                ui.picker = null;
                             },
                             '\r', '\n' => if (value.selectedId()) |id| {
                                 try session.selectWindow(id);
                                 value.deinit();
-                                picker = null;
+                                ui.picker = null;
                                 layout_changed = true;
                             },
                             0x7f, 0x08 => value.backspace(session),
@@ -186,53 +179,53 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                         redraw = true;
                         continue;
                     }
-                    if (renaming) {
+                    if (ui.renaming) {
                         if (byte == '\r' or byte == '\n') {
-                            try setWindowName(session, rename_buffer[0..rename_length]);
-                            renaming = false;
+                            try setWindowName(session, ui.rename_buffer[0..ui.rename_length]);
+                            ui.renaming = false;
                         } else if (byte == 0x1b or byte == 0x03) {
                             // Escape and Ctrl-c cancel rename mode without changing
                             // the existing window name.
-                            renaming = false;
-                        } else if ((byte == 0x7f or byte == 0x08) and rename_length > 0) {
-                            rename_length -= 1;
-                        } else if (byte >= 0x20 and byte < 0x7f and rename_length < rename_buffer.len - 1) {
-                            rename_buffer[rename_length] = byte;
-                            rename_length += 1;
+                            ui.renaming = false;
+                        } else if ((byte == 0x7f or byte == 0x08) and ui.rename_length > 0) {
+                            ui.rename_length -= 1;
+                        } else if (byte >= 0x20 and byte < 0x7f and ui.rename_length < ui.rename_buffer.len - 1) {
+                            ui.rename_buffer[ui.rename_length] = byte;
+                            ui.rename_length += 1;
                         }
                         redraw = true;
                         continue;
                     }
-                    if (scrolling) {
+                    if (ui.scrolling) {
                         const window = session.active();
                         const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
                         const handle = pane.handle orelse continue;
-                        const previous_offset = scroll_offset;
+                        const previous_offset = ui.scroll_offset;
                         switch (byte) {
-                            0x15 => scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2)))), // Ctrl-u
-                            0x04 => scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2))), // Ctrl-d
-                            'k' => scroll_offset = handle.scroll(-1),
-                            'j' => scroll_offset = handle.scroll(1),
+                            0x15 => ui.scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2)))), // Ctrl-u
+                            0x04 => ui.scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2))), // Ctrl-d
+                            'k' => ui.scroll_offset = handle.scroll(-1),
+                            'j' => ui.scroll_offset = handle.scroll(1),
                             'q', 0x1b, '\r', '\n' => {
                                 handle.scrollBottom();
-                                scroll_offset = 0;
-                                scrolling = false;
+                                ui.scroll_offset = 0;
+                                ui.scrolling = false;
                             },
                             else => {},
                         }
-                        if (scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = scroll_offset });
+                        if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
                         redraw = true;
                         continue;
                     }
-                    if (!prefix_pending) {
+                    if (!ui.prefix_pending) {
                         if (byte == config.prefix) {
-                            prefix_pending = true;
+                            ui.prefix_pending = true;
                         } else {
                             try writeFocused(session, &.{byte});
                         }
                         continue;
                     }
-                    prefix_pending = false;
+                    ui.prefix_pending = false;
                     if (byte == config.prefix) {
                         try writeFocused(session, &.{byte});
                     } else switch (byte) {
@@ -260,20 +253,20 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                             layout_changed = true;
                         },
                         ',' => {
-                            renaming = true;
-                            rename_length = 0;
+                            ui.renaming = true;
+                            ui.rename_length = 0;
                             redraw = true;
                         },
                         'w' => {
-                            picker = modal.Picker.init(allocator, session);
+                            ui.picker = modal.Picker.init(allocator, session);
                             redraw = true;
                         },
                         '[' => {
                             const window = session.active();
                             const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
                             const handle = pane.handle orelse continue;
-                            scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
-                            scrolling = true;
+                            ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
+                            ui.scrolling = true;
                             redraw = true;
                         },
                         'v', 's' => {
@@ -361,7 +354,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         }
         for (closed.items) |target| {
             const window = &(session.windows[target.window] orelse continue);
-            if (scrolling and target.window == session.active_window and window.focused_pane == target.pane) scrolling = false;
+            if (ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane) ui.scrolling = false;
             if (window.removePane(target.pane)) {
                 try session.record(.pane_process_exited, .{ .window = target.window, .pane = target.pane }, .none);
                 try session.record(.pane_closed, .{ .window = target.window, .pane = target.pane }, .none);
@@ -404,10 +397,10 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         {
             try server.render(
                 config.pane_active_border,
-                if (renaming) rename_buffer[0..rename_length] else null,
-                scrolling,
-                scroll_offset,
-                picker,
+                if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
+                ui.scrolling,
+                ui.scroll_offset,
+                ui.picker,
                 layout_changed or attachment.takeRedraw(),
             );
             frame_dirty = false;
