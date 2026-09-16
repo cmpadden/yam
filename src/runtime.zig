@@ -360,17 +360,11 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         if (session.openCount() == 0) break;
 
         const new_size = if (attachment.value) |client| terminalSize(client.resize_fd) catch size else size;
-        if (new_size.columns != size.columns or new_size.rows != size.rows) {
-            size = new_size;
-            server.size = size;
-            try server.presentation.resize(allocator, size);
-            try session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } });
+        if (try server.resize(new_size)) {
+            size = server.size;
             layout_changed = true;
         }
-        if (layout_changed) {
-            try server.relayout();
-            redraw = true;
-        }
+        if (layout_changed) redraw = true;
         // A detached daemon keeps draining PTYs but has no outer terminal to
         // present to. Discard presentation dirtiness so it cannot turn into a
         // render-interval busy loop or a stale output queue.

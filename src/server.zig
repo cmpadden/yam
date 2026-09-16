@@ -153,6 +153,18 @@ pub const Server = struct {
         try self.session.record(.client_detached, .{}, .none);
     }
 
+    /// Applies an attached client's current geometry. Socket resize messages
+    /// and the in-process SIGWINCH polling path share this state transition.
+    /// Returns whether a layout/render invalidation was required.
+    pub fn resize(self: *Server, size: attachment.Size) !bool {
+        if (size.columns == self.size.columns and size.rows == self.size.rows) return false;
+        self.size = size;
+        try self.presentation.resize(self.allocator, size);
+        try self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } });
+        try self.relayout();
+        return true;
+    }
+
     pub fn resetPollSet(self: *Server) void {
         self.poll_fds.clearRetainingCapacity();
         self.poll_targets.clearRetainingCapacity();
