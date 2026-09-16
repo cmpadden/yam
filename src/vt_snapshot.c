@@ -1,15 +1,16 @@
 #include "vt_snapshot.h"
 
 #include <ghostty/vt.h>
+#include <stdint.h>
 #include <string.h>
 
-static ZmuxColor color_from_style(GhosttyStyleColor color) {
-  ZmuxColor result = { .tag = ZMUX_COLOR_DEFAULT };
+static YamColor color_from_style(GhosttyStyleColor color) {
+  YamColor result = { .tag = YAM_COLOR_DEFAULT };
   if (color.tag == GHOSTTY_STYLE_COLOR_PALETTE) {
-    result.tag = ZMUX_COLOR_PALETTE;
+    result.tag = YAM_COLOR_PALETTE;
     result.palette = color.value.palette;
   } else if (color.tag == GHOSTTY_STYLE_COLOR_RGB) {
-    result.tag = ZMUX_COLOR_RGB;
+    result.tag = YAM_COLOR_RGB;
     result.r = color.value.rgb.r;
     result.g = color.value.rgb.g;
     result.b = color.value.rgb.b;
@@ -17,58 +18,113 @@ static ZmuxColor color_from_style(GhosttyStyleColor color) {
   return result;
 }
 
-size_t zmux_vt_snapshot(void *opaque_terminal, uint16_t columns, uint16_t rows,
-                        ZmuxCell *out, size_t capacity) {
-  if (!opaque_terminal || !out || capacity < (size_t)columns * rows) return 0;
-  memset(out, 0, (size_t)columns * rows * sizeof(*out));
-
+static bool open_snapshot(void *opaque_terminal, GhosttyRenderState *state,
+                          GhosttyRenderStateRowIterator *iterator,
+                          GhosttyRenderStateRowCells *cells) {
   GhosttyTerminal terminal = opaque_terminal;
-  GhosttyRenderState state = NULL;
-  GhosttyRenderStateRowIterator iterator = NULL;
-  GhosttyRenderStateRowCells cells = NULL;
-  if (ghostty_render_state_new(NULL, &state) != GHOSTTY_SUCCESS ||
-      ghostty_render_state_row_iterator_new(NULL, &iterator) != GHOSTTY_SUCCESS ||
-      ghostty_render_state_row_cells_new(NULL, &cells) != GHOSTTY_SUCCESS ||
-      ghostty_render_state_update(state, terminal) != GHOSTTY_SUCCESS ||
-      ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                               &iterator) != GHOSTTY_SUCCESS) {
-    ghostty_render_state_row_cells_free(cells);
-    ghostty_render_state_row_iterator_free(iterator);
-    ghostty_render_state_free(state);
-    return 0;
+  *state = NULL;
+  *iterator = NULL;
+  *cells = NULL;
+  return terminal &&
+      ghostty_render_state_new(NULL, state) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_row_iterator_new(NULL, iterator) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_row_cells_new(NULL, cells) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_update(*state, terminal) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_get(*state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                               iterator) == GHOSTTY_SUCCESS;
+}
+
+static void close_snapshot(GhosttyRenderState state,
+                           GhosttyRenderStateRowIterator iterator,
+                           GhosttyRenderStateRowCells cells) {
+  ghostty_render_state_row_cells_free(cells);
+  ghostty_render_state_row_iterator_free(iterator);
+  ghostty_render_state_free(state);
+}
+
+size_t yam_vt_snapshot_grapheme_bytes(void *terminal, uint16_t columns,
+                                       uint16_t rows) {
+  GhosttyRenderState state;
+  GhosttyRenderStateRowIterator iterator;
+  GhosttyRenderStateRowCells cells;
+  if (!open_snapshot(terminal, &state, &iterator, &cells)) {
+    close_snapshot(state, iterator, cells);
+    return SIZE_MAX;
+  }
+
+  size_t total = 0;
+  uint16_t y = 0;
+  while (y++ < rows && ghostty_render_state_row_iterator_next(iterator)) {
+    uint16_t x = 0;
+    if (ghostty_render_state_row_get(iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                     &cells) != GHOSTTY_SUCCESS) continue;
+    while (x++ < columns && ghostty_render_state_row_cells_next(cells)) {
+      GhosttyBuffer buffer = {0};
+      GhosttyResult result = ghostty_render_state_row_cells_get(
+          cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buffer);
+      if (result != GHOSTTY_SUCCESS && result != GHOSTTY_OUT_OF_SPACE) {
+        close_snapshot(state, iterator, cells);
+        return SIZE_MAX;
+      }
+      if (buffer.len > SIZE_MAX - total) {
+        close_snapshot(state, iterator, cells);
+        return SIZE_MAX;
+      }
+      total += buffer.len;
+    }
+  }
+
+  close_snapshot(state, iterator, cells);
+  return total;
+}
+
+bool yam_vt_snapshot(void *opaque_terminal, uint16_t columns, uint16_t rows,
+                      YamVtSnapshot *snapshot) {
+  if (!opaque_terminal || !snapshot || !snapshot->cells ||
+      snapshot->cell_capacity < (size_t)columns * rows) return false;
+  const size_t required = yam_vt_snapshot_grapheme_bytes(opaque_terminal, columns, rows);
+  if (required == SIZE_MAX || snapshot->grapheme_capacity < required ||
+      (required && !snapshot->grapheme_bytes)) return false;
+
+  memset(snapshot->cells, 0, (size_t)columns * rows * sizeof(*snapshot->cells));
+  snapshot->grapheme_len = 0;
+
+  GhosttyRenderState state;
+  GhosttyRenderStateRowIterator iterator;
+  GhosttyRenderStateRowCells cells;
+  if (!open_snapshot(opaque_terminal, &state, &iterator, &cells)) {
+    close_snapshot(state, iterator, cells);
+    return false;
   }
 
   uint16_t y = 0;
   while (y < rows && ghostty_render_state_row_iterator_next(iterator)) {
+    uint16_t x = 0;
     if (ghostty_render_state_row_get(iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
                                      &cells) == GHOSTTY_SUCCESS) {
-      uint16_t x = 0;
       while (x < columns && ghostty_render_state_row_cells_next(cells)) {
-        ZmuxCell *cell = &out[(size_t)y * columns + x];
+        YamCell *cell = &snapshot->cells[(size_t)y * columns + x];
         GhosttyCell raw = 0;
         GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
         (void)ghostty_render_state_row_cells_get(cells,
             GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
         (void)ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide);
-        cell->kind = wide == GHOSTTY_CELL_WIDE_SPACER_TAIL ? ZMUX_CELL_WIDE_TAIL : ZMUX_CELL_TEXT;
+        cell->kind = wide == GHOSTTY_CELL_WIDE_SPACER_TAIL ? YAM_CELL_WIDE_TAIL : YAM_CELL_TEXT;
 
-        uint32_t length = 0;
-        (void)ghostty_render_state_row_cells_get(cells,
-            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &length);
-        if (length <= ZMUX_MAX_GRAPHEME_CODEPOINTS) {
-          // The public libghostty API requires a buffer large enough for the
-          // entire grapheme; bounded clusters fit without truncation.
-          (void)ghostty_render_state_row_cells_get(cells,
-              GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, cell->codepoints);
-          cell->grapheme_len = (uint8_t)length;
-        } else {
-          // Do not fabricate an invalid partial combining sequence. Preserve
-          // the base codepoint and make the loss explicit until R1's owned
-          // grapheme arena removes this fixed bridge limit.
-          (void)ghostty_cell_get(raw, GHOSTTY_CELL_DATA_CODEPOINT, &cell->codepoints[0]);
-          cell->grapheme_len = 1;
-          cell->grapheme_truncated = true;
+        GhosttyBuffer grapheme = {
+            .ptr = snapshot->grapheme_bytes
+                ? snapshot->grapheme_bytes + snapshot->grapheme_len : NULL,
+            .cap = snapshot->grapheme_capacity - snapshot->grapheme_len,
+        };
+        if (ghostty_render_state_row_cells_get(cells,
+            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &grapheme) != GHOSTTY_SUCCESS ||
+            grapheme.len > UINT32_MAX || snapshot->grapheme_len > UINT32_MAX) {
+          close_snapshot(state, iterator, cells);
+          return false;
         }
+        cell->grapheme_offset = (uint32_t)snapshot->grapheme_len;
+        cell->grapheme_len = (uint32_t)grapheme.len;
+        snapshot->grapheme_len += grapheme.len;
 
         GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
         (void)ghostty_render_state_row_cells_get(cells,
@@ -84,11 +140,11 @@ size_t zmux_vt_snapshot(void *opaque_terminal, uint16_t columns, uint16_t rows,
         if (content_tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
           GhosttyColorPaletteIndex index = 0;
           (void)ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_PALETTE, &index);
-          cell->background = (ZmuxColor){ .tag = ZMUX_COLOR_PALETTE, .palette = index };
+          cell->background = (YamColor){ .tag = YAM_COLOR_PALETTE, .palette = index };
         } else if (content_tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
           GhosttyColorRgb rgb = {0};
           (void)ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb);
-          cell->background = (ZmuxColor){ .tag = ZMUX_COLOR_RGB, .r = rgb.r, .g = rgb.g, .b = rgb.b };
+          cell->background = (YamColor){ .tag = YAM_COLOR_RGB, .r = rgb.r, .g = rgb.g, .b = rgb.b };
         }
         x++;
       }
@@ -96,8 +152,6 @@ size_t zmux_vt_snapshot(void *opaque_terminal, uint16_t columns, uint16_t rows,
     y++;
   }
 
-  ghostty_render_state_row_cells_free(cells);
-  ghostty_render_state_row_iterator_free(iterator);
-  ghostty_render_state_free(state);
-  return (size_t)columns * rows;
+  close_snapshot(state, iterator, cells);
+  return true;
 }

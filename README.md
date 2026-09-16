@@ -1,8 +1,8 @@
-# zmux
+# yam
 
-`zmux` is an experimental terminal multiplexer written in Zig. Its prototype goal is to compose PTY-backed panes using libghostty as the terminal-emulation engine, with mux-owned UI rendered above pane content.
+`yam` is an experimental terminal multiplexer written in Zig. Its prototype goal is to compose PTY-backed panes using libghostty as the terminal-emulation engine, with mux-owned UI rendered above pane content.
 
-The first vertical slice is intentionally small: a single client and two local shells in independently sized libghostty-backed PTY panes. zmux owns the outer terminal's alternate screen, routes input to the focused pane, parses each application's output through libghostty, composes both panes, and propagates resizes. Pane labels are mux UI rendered after live pane content.
+The first vertical slice is intentionally small: a single client and two local shells in independently sized libghostty-backed PTY panes. yam owns the outer terminal's alternate screen, routes input to the focused pane, parses each application's output through libghostty, composes both panes, and propagates resizes. Pane labels are mux UI rendered after live pane content.
 
 ## Status
 
@@ -23,7 +23,7 @@ zig build
 zig build run
 ```
 
-Run `zig build run` from a real terminal (not a redirected/piped stdin), or use `./scripts/smoke.sh`. zmux starts two interactive `$SHELL` instances.
+Run `zig build run` from a real terminal (not a redirected/piped stdin), or use `./scripts/smoke.sh`. yam starts two interactive `$SHELL` instances.
 
 ### Current bindings
 
@@ -35,15 +35,15 @@ Run `zig build run` from a real terminal (not a redirected/piped stdin), or use 
 | `Ctrl-a q`, then `0` / `1` | Show pane labels for two seconds; press the unprefixed displayed number to focus that open pane. |
 | `Ctrl-a 0` / `Ctrl-a 1` | Also focus that open pane directly. |
 | `Ctrl-a x` | Close the active pane; the remaining pane expands to fill the window. |
-| `Ctrl-a d` | Exit zmux and restore the outer terminal. |
+| `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
-When a pane's child process exits naturally (for example, `exit` or `Ctrl-d` in its shell), zmux also closes that pane immediately. The surviving pane expands to the complete terminal; when the last pane exits, zmux restores the outer terminal and exits.
+When a pane's child process exits naturally (for example, `exit` or `Ctrl-d` in its shell), yam also closes that pane immediately. The surviving pane expands to the complete terminal; when the last pane exits, yam restores the outer terminal and exits.
 
 ### Configuration
 
-zmux reads `$XDG_CONFIG_HOME/zmux/config`, falling back to
-`~/.config/zmux/config`. Its syntax intentionally follows Ghostty's simple
+yam reads `$XDG_CONFIG_HOME/yam/config`, falling back to
+`~/.config/yam/config`. Its syntax intentionally follows Ghostty's simple
 `key = value` convention. Blank lines and `#` comments are ignored.
 
 ```ini
@@ -69,4 +69,4 @@ optional.
 
 ## Design principle
 
-Applications never render directly to the outer terminal. They write to a PTY; zmux parses the PTY stream into per-pane terminal state, composes a complete frame, and renders mux UI last. This is the basis for durable pane labels and other mux-owned overlays.
+Applications never render directly to the outer terminal. They write to a PTY; yam parses the PTY stream into per-pane terminal state, composes a complete frame, and renders mux UI last. This is the basis for durable pane labels and other mux-owned overlays.

@@ -2,9 +2,9 @@
 
 ## Definition of success
 
-The first demonstrable zmux build runs two interactive programs in a split outer terminal. One can be Pi or another application that continuously redraws. Pressing `Ctrl-a q` displays numbered pane labels for a configured interval; those labels remain visible and selectable until expiry despite pane output.
+The first demonstrable yam build runs two interactive programs in a split outer terminal. One can be Pi or another application that continuously redraws. Pressing `Ctrl-a q` displays numbered pane labels for a configured interval; those labels remain visible and selectable until expiry despite pane output.
 
-This validates the product hypothesis and the key technical path: PTY → libghostty terminal state → zmux composition → outer terminal.
+This validates the product hypothesis and the key technical path: PTY → libghostty terminal state → yam composition → outer terminal.
 
 ## MVP interaction contract
 
@@ -18,7 +18,7 @@ This validates the product hypothesis and the key technical path: PTY → libgho
 | `Ctrl-a d` | Exit the prototype cleanly. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
-All non-mux input goes verbatim to the focused pane. `prefix = ctrl-a` is the default and can be overridden in `~/.config/zmux/config`.
+All non-mux input goes verbatim to the focused pane. `prefix = ctrl-a` is the default and can be overridden in `~/.config/yam/config`.
 
 ## Data model
 
@@ -111,7 +111,7 @@ Deliverables:
 - full-frame ANSI output backend;
 - outer resize updates both PTY and terminal adapter.
 
-Exit condition: shell line editing and `vim` work through repeated resizes; exiting zmux restores the outer terminal state.
+Exit condition: shell line editing and `vim` work through repeated resizes; exiting yam restores the outer terminal state.
 
 ### M2 — fixed two-pane composition
 

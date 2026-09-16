@@ -6,7 +6,7 @@
 
 **Decision:** Start as a new Zig implementation with tmux-like vocabulary and a small familiar binding set. Do not modify tmux source for the prototype.
 
-**Why:** tmux's grid, rendering, command, server/client, and compatibility behavior are mature but closely coupled. Replacing its emulator would be a broad internal rewrite before zmux could demonstrate its differentiating rendering model.
+**Why:** tmux's grid, rendering, command, server/client, and compatibility behavior are mature but closely coupled. Replacing its emulator would be a broad internal rewrite before yam could demonstrate its differentiating rendering model.
 
 **Consequence:** The prototype is not compatible with existing `.tmux.conf` files or tmux automation. Compatibility is a later product decision.
 
@@ -22,7 +22,7 @@
 
 **Decision:** Pin Ghostty at `d4c88d8069912b653d707191388ca98e24751f12` as the `deps/ghostty` Git submodule. The first integration is currently a narrow C bridge (`src/pty_loop.c`); move its libghostty surface into `src/vt/ghostty.zig` once the one-pane loop is decomposed.
 
-**Why:** libghostty-vt is designed to be embeddable, but its C API is documented as unstable. This revision supplies the static `ghostty-vt-static` artifact and public headers used by zmux.
+**Why:** libghostty-vt is designed to be embeddable, but its C API is documented as unstable. This revision supplies the static `ghostty-vt-static` artifact and public headers used by yam.
 
 **Consequence:** No libghostty types, callbacks, or allocation rules outside the eventual adapter. The adapter owns creation, feeding PTY bytes, resizing, extracting visible cells, and receiving terminal-generated effects.
 
@@ -32,7 +32,7 @@
 
 **Why:** It makes rendering and cleanup straightforward and proves the core value without a socket protocol.
 
-**Consequence:** Closing the outer terminal ends zmux and its children. Detached sessions are deferred.
+**Consequence:** Closing the outer terminal ends yam and its children. Detached sessions are deferred.
 
 ### D-005: Full-frame renderer first
 
@@ -61,9 +61,9 @@
 ## Assumptions to validate early
 
 - The pinned libghostty build exposes enough stable-in-practice functionality to create a terminal, feed bytes, resize it, inspect visible cells, and handle terminal-write effects.
-- Its licensing is compatible with zmux's eventual intended distribution. Do not select a zmux license until this is reviewed.
+- Its licensing is compatible with yam's eventual intended distribution. Do not select a yam license until this is reviewed.
 - The adapter can express wide/continuation cells and combining marks without losing rendering information.
-- It is safe to call its API in the event-loop ownership model selected for zmux.
+- It is safe to call its API in the event-loop ownership model selected for yam.
 - The outer terminal supports the ANSI feature subset used by the initial renderer. Start with conservative cursor movement, SGR, erase, alternate-screen, and cursor visibility sequences.
 
 ## Open questions
@@ -73,13 +73,13 @@
 3. **Terminal capabilities:** Should the prototype use terminfo from day one, or initially target modern xterm-compatible terminals and add capability negotiation later?
 4. **Outer output queue:** The renderer now uses blocking writes to preserve frame correctness. Replace direct writes with a bounded, coalescing frame queue plus writable-FD polling before treating redraw-heavy TUIs as reliably responsive; never clear a frame and silently drop its replacement.
 5. **Event loop:** Use Zig's polling primitives directly or adopt a small event library? Decide after the one-pane PTY experiment identifies integration needs.
-6. **License:** What license should zmux use, and does it affect the acceptable Ghostty integration method?
-7. **Name availability:** Verify `zmux` naming, binary, repository, package, and trademark conflicts before publishing.
-8. **Outer-terminal protocol:** Which sequences (bracketed paste, focus reporting, mouse, synchronized updates) should zmux claim and forward in the first usable version?
+6. **License:** What license should yam use, and does it affect the acceptable Ghostty integration method?
+7. **Name availability:** Verify `yam` naming, binary, repository, package, and trademark conflicts before publishing.
+8. **Outer-terminal protocol:** Which sequences (bracketed paste, focus reporting, mouse, synchronized updates) should yam claim and forward in the first usable version?
 
 ## Explicit non-decisions
 
-- Whether zmux will ever read `.tmux.conf`.
+- Whether yam will ever read `.tmux.conf`.
 - Whether it will provide a tmux-compatible command/control protocol.
 - Whether sessions use a daemon/client architecture in the long term.
 - Whether it supports graphics protocols, sixel, Kitty graphics, or inline images.

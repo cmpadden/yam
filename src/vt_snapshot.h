@@ -1,5 +1,5 @@
-#ifndef ZMUX_VT_SNAPSHOT_H
-#define ZMUX_VT_SNAPSHOT_H
+#ifndef YAM_VT_SNAPSHOT_H
+#define YAM_VT_SNAPSHOT_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,36 +9,32 @@
 // Palette indices intentionally remain indices; the outer ANSI renderer, not
 // libghostty, decides how to serialize them for the attached terminal.
 typedef enum {
-  ZMUX_COLOR_DEFAULT,
-  ZMUX_COLOR_PALETTE,
-  ZMUX_COLOR_RGB,
-} ZmuxColorTag;
+  YAM_COLOR_DEFAULT,
+  YAM_COLOR_PALETTE,
+  YAM_COLOR_RGB,
+} YamColorTag;
 
 typedef struct {
-  ZmuxColorTag tag;
+  YamColorTag tag;
   uint8_t palette;
   uint8_t r;
   uint8_t g;
   uint8_t b;
-} ZmuxColor;
+} YamColor;
 
 typedef enum {
-  ZMUX_CELL_TEXT,
-  ZMUX_CELL_WIDE_TAIL,
-} ZmuxCellKind;
-
-#define ZMUX_MAX_GRAPHEME_CODEPOINTS 16
+  YAM_CELL_TEXT,
+  YAM_CELL_WIDE_TAIL,
+} YamCellKind;
 
 typedef struct {
-  // A complete bounded grapheme cluster. libghostty permits arbitrary
-  // grapheme length, so a future arena-backed snapshot will remove this cap;
-  // the bridge never silently treats combining codepoints as separate cells.
-  uint32_t codepoints[ZMUX_MAX_GRAPHEME_CODEPOINTS];
-  uint8_t grapheme_len;
-  bool grapheme_truncated;
-  ZmuxCellKind kind;
-  ZmuxColor foreground;
-  ZmuxColor background;
+  // Offset and byte length into YamVtSnapshot.grapheme_bytes. This is UTF-8
+  // and may represent an arbitrary-length combining/ZWJ grapheme cluster.
+  uint32_t grapheme_offset;
+  uint32_t grapheme_len;
+  YamCellKind kind;
+  YamColor foreground;
+  YamColor background;
   bool bold;
   bool dim;
   bool italic;
@@ -46,12 +42,28 @@ typedef struct {
   bool inverse;
   bool invisible;
   bool strikethrough;
-} ZmuxCell;
+} YamCell;
 
-/// Extract every visible cell from a libghostty terminal into caller-owned
-/// row-major storage. `capacity` must be at least columns * rows. Returns the
-/// number of cells written, or 0 on an invalid/error result.
-size_t zmux_vt_snapshot(void *terminal, uint16_t columns, uint16_t rows,
-                        ZmuxCell *out, size_t capacity);
+typedef struct {
+  YamCell *cells;
+  size_t cell_capacity;
+  uint8_t *grapheme_bytes;
+  size_t grapheme_capacity;
+  size_t grapheme_len;
+} YamVtSnapshot;
+
+/// Return the exact UTF-8 arena capacity required for the terminal's visible
+/// cells, or SIZE_MAX if libghostty cannot provide a render-state snapshot.
+/// Call this first, allocate the returned byte count, then call
+/// yam_vt_snapshot().
+size_t yam_vt_snapshot_grapheme_bytes(void *terminal, uint16_t columns,
+                                       uint16_t rows);
+
+/// Extract every visible cell into caller-owned row-major storage. `cells`
+/// needs columns * rows entries; `grapheme_bytes` must have the capacity from
+/// yam_vt_snapshot_grapheme_bytes(). Returns false for invalid capacity/API
+/// errors. On success, `grapheme_len` is the number of bytes written.
+bool yam_vt_snapshot(void *terminal, uint16_t columns, uint16_t rows,
+                      YamVtSnapshot *snapshot);
 
 #endif

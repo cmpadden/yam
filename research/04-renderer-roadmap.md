@@ -2,7 +2,7 @@
 
 ## Definition of done
 
-zmux's rendering path is complete enough for serious interactive use when a
+yam's rendering path is complete enough for serious interactive use when a
 pane update does not repaint unrelated presentation state, never loses a
 partial output batch, preserves terminal semantics, and exposes a measured
 performance envelope.
@@ -11,7 +11,7 @@ performance envelope.
 PTY bytes
   → libghostty pane terminal state
   → semantic pane snapshot (no ANSI emission)
-  → zmux desired composed frame
+  → yam desired composed frame
   → changed styled spans vs presented frame
   → bounded/coalescing byte queue
   → capability-aware ANSI backend
@@ -19,7 +19,7 @@ PTY bytes
 ```
 
 `presented_frame` advances only after its corresponding bytes have been fully
-written. A failed/short write must never cause zmux to believe the display is
+written. A failed/short write must never cause yam to believe the display is
 newer than it is.
 
 ## Required implementation work

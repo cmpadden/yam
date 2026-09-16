@@ -77,9 +77,9 @@ static void load_config(struct Config *config) {
     const char *home = getenv("HOME");
     char path[4096];
     if (config_home && config_home[0]) {
-        (void)snprintf(path, sizeof(path), "%s/zmux/config", config_home);
+        (void)snprintf(path, sizeof(path), "%s/yam/config", config_home);
     } else if (home && home[0]) {
-        (void)snprintf(path, sizeof(path), "%s/.config/zmux/config", home);
+        (void)snprintf(path, sizeof(path), "%s/.config/yam/config", home);
     } else {
         return;
     }
@@ -164,7 +164,7 @@ static void pane_terminate_and_reap(struct Pane *pane) {
     if (pane->child <= 0) return;
     // forkpty makes the child the leader of its own terminal session/process
     // group. Kill the whole group so a shell cannot leave a foreground job
-    // holding the PTY open when zmux exits.
+    // holding the PTY open when yam exits.
     (void)kill(-pane->child, SIGHUP);
     (void)kill(-pane->child, SIGTERM);
     (void)kill(-pane->child, SIGKILL);
@@ -592,7 +592,7 @@ static bool reap_exited_panes(struct Pane panes[PANE_COUNT]) {
     return changed;
 }
 
-int zmux_run_pty_loop(const char *shell) {
+int yam_run_pty_loop(const char *shell) {
     struct Config config;
     load_config(&config);
 

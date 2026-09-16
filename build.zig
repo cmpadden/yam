@@ -5,8 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize });
 
-    const zmux = b.addExecutable(.{
-        .name = "zmux",
+    const yam = b.addExecutable(.{
+        .name = "yam",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -14,19 +14,19 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    zmux.root_module.addCSourceFiles(.{
+    yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pty_loop.c", "vt_snapshot.c" },
     });
-    zmux.root_module.addIncludePath(ghostty.path("include"));
-    zmux.root_module.addCMacro("GHOSTTY_STATIC", "");
-    zmux.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
-    b.installArtifact(zmux);
+    yam.root_module.addIncludePath(ghostty.path("include"));
+    yam.root_module.addCMacro("GHOSTTY_STATIC", "");
+    yam.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    b.installArtifact(yam);
 
-    const run = b.addRunArtifact(zmux);
+    const run = b.addRunArtifact(yam);
     run.step.dependOn(b.getInstallStep());
     if (b.args) |args| run.addArgs(args);
-    const run_step = b.step("run", "Run zmux");
+    const run_step = b.step("run", "Run yam");
     run_step.dependOn(&run.step);
 
     const frame_tests = b.addTest(.{
