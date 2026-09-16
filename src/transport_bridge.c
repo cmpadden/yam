@@ -1,0 +1,139 @@
+#include "transport_bridge.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+struct YamListener {
+  int fd;
+  char *path;
+};
+
+struct YamConnection {
+  int fd;
+};
+
+static int set_nonblocking(int fd) {
+  const int flags = fcntl(fd, F_GETFL);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static bool address_for_path(const char *path, struct sockaddr_un *address,
+                             socklen_t *length) {
+  if (!path || !address || !length)
+    return false;
+  const size_t path_len = strlen(path);
+  if (path_len == 0 || path_len >= sizeof(address->sun_path))
+    return false;
+  memset(address, 0, sizeof(*address));
+  address->sun_family = AF_UNIX;
+  memcpy(address->sun_path, path, path_len + 1);
+  *length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len + 1);
+  return true;
+}
+
+YamListener *yam_listener_create(const char *path) {
+  struct sockaddr_un address;
+  socklen_t length;
+  if (!address_for_path(path, &address, &length))
+    return NULL;
+  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0)
+    return NULL;
+  (void)unlink(path);
+  if (bind(fd, (const struct sockaddr *)&address, length) != 0 ||
+      chmod(path, S_IRUSR | S_IWUSR) != 0 || listen(fd, 16) != 0 ||
+      !set_nonblocking(fd)) {
+    (void)close(fd);
+    (void)unlink(path);
+    return NULL;
+  }
+  YamListener *listener = calloc(1, sizeof(*listener));
+  if (!listener) {
+    (void)close(fd);
+    (void)unlink(path);
+    return NULL;
+  }
+  listener->path = strdup(path);
+  if (!listener->path) {
+    free(listener);
+    (void)close(fd);
+    (void)unlink(path);
+    return NULL;
+  }
+  listener->fd = fd;
+  return listener;
+}
+
+int yam_listener_fd(const YamListener *listener) {
+  return listener ? listener->fd : -1;
+}
+
+YamConnection *yam_listener_accept(YamListener *listener) {
+  if (!listener)
+    return NULL;
+  const int fd = accept(listener->fd, NULL, NULL);
+  if (fd < 0 || !set_nonblocking(fd)) {
+    if (fd >= 0)
+      (void)close(fd);
+    return NULL;
+  }
+  YamConnection *connection = calloc(1, sizeof(*connection));
+  if (!connection) {
+    (void)close(fd);
+    return NULL;
+  }
+  connection->fd = fd;
+  return connection;
+}
+
+YamConnection *yam_connection_connect(const char *path) {
+  struct sockaddr_un address;
+  socklen_t length;
+  if (!address_for_path(path, &address, &length))
+    return NULL;
+  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0)
+    return NULL;
+  if (connect(fd, (const struct sockaddr *)&address, length) != 0 ||
+      !set_nonblocking(fd)) {
+    (void)close(fd);
+    return NULL;
+  }
+  YamConnection *connection = calloc(1, sizeof(*connection));
+  if (!connection) {
+    (void)close(fd);
+    return NULL;
+  }
+  connection->fd = fd;
+  return connection;
+}
+
+int yam_connection_fd(const YamConnection *connection) {
+  return connection ? connection->fd : -1;
+}
+
+void yam_connection_destroy(YamConnection *connection) {
+  if (!connection)
+    return;
+  if (connection->fd >= 0)
+    (void)close(connection->fd);
+  free(connection);
+}
+
+void yam_listener_destroy(YamListener *listener) {
+  if (!listener)
+    return;
+  if (listener->fd >= 0)
+    (void)close(listener->fd);
+  if (listener->path)
+    (void)unlink(listener->path);
+  free(listener->path);
+  free(listener);
+}

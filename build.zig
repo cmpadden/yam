@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
     });
     yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pane_bridge.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
     });
     yam.root_module.addIncludePath(b.path("src"));
     yam.root_module.addIncludePath(ghostty.path("include"));
@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) void {
     });
     frame_tests.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pane_bridge.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
     });
     frame_tests.root_module.addIncludePath(b.path("src"));
     frame_tests.root_module.addIncludePath(ghostty.path("include"));
