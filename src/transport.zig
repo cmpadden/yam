@@ -11,6 +11,32 @@ pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {
     return buffer[0..length :0];
 }
 
+pub const SessionId = struct {
+    bytes: [11]u8 = undefined,
+
+    pub fn generate() !SessionId {
+        var value: SessionId = undefined;
+        @memcpy(value.bytes[0..5], "moss-");
+        var random: [3]u8 = undefined;
+        if (!c.yam_random_bytes(&random, random.len)) return error.RandomFailed;
+        _ = try std.fmt.bufPrint(value.bytes[5..], "{x:0>2}{x:0>2}{x:0>2}", .{ random[0], random[1], random[2] });
+        return value;
+    }
+
+    pub fn slice(self: *const SessionId) []const u8 {
+        return &self.bytes;
+    }
+};
+
+/// Builds `<runtime-root>/<session-id>.<suffix>` and NUL terminates it for
+/// transport C APIs. Session IDs are deliberately opaque but path-safe.
+pub fn sessionPath(buffer: []u8, root: []const u8, id: SessionId, suffix: []const u8) ![:0]const u8 {
+    const path = try std.fmt.bufPrint(buffer, "{s}/{s}.{s}", .{ root, id.slice(), suffix });
+    if (path.len >= buffer.len) return error.PathTooLong;
+    buffer[path.len] = 0;
+    return buffer[0..path.len :0];
+}
+
 pub const Listener = struct {
     raw: *c.YamListener,
 
@@ -90,6 +116,18 @@ test "runtime root resolves beneath an owner-specific Yam directory" {
     var buffer: [108]u8 = undefined;
     const root = try runtimeRoot(&buffer);
     try std.testing.expect(std.mem.endsWith(u8, root, "/yam") or std.mem.indexOf(u8, root, "/yam-") != null);
+}
+
+test "session IDs are opaque, stable values with bounded runtime paths" {
+    const id = try SessionId.generate();
+    const other = try SessionId.generate();
+    try std.testing.expect(!std.mem.eql(u8, id.slice(), other.slice()));
+    try std.testing.expect(std.mem.startsWith(u8, id.slice(), "moss-"));
+    try std.testing.expectEqual(@as(usize, 11), id.slice().len);
+    var path: [108]u8 = undefined;
+    const socket = try sessionPath(&path, "/tmp/yam-501", id, "sock");
+    try std.testing.expect(std.mem.endsWith(u8, socket, ".sock"));
+    try std.testing.expect(std.mem.indexOfScalar(u8, socket, '/') != null);
 }
 
 test "owner-only Unix listener accepts a nonblocking local connection" {

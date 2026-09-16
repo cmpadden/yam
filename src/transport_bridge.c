@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <unistd.h>
 
 struct YamListener {
@@ -20,6 +23,48 @@ struct YamListener {
 struct YamConnection {
   int fd;
 };
+
+bool yam_random_bytes(void *destination, unsigned long length) {
+  if (!destination && length != 0)
+    return false;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+  arc4random_buf(destination, (size_t)length);
+  return true;
+#elif defined(__linux__)
+  unsigned char *bytes = destination;
+  size_t offset = 0;
+  while (offset < (size_t)length) {
+    const ssize_t count = getrandom(bytes + offset, (size_t)length - offset, 0);
+    if (count > 0) {
+      offset += (size_t)count;
+      continue;
+    }
+    if (count < 0 && errno == EINTR)
+      continue;
+    return false;
+  }
+  return true;
+#else
+  const int fd = open("/dev/urandom", O_RDONLY);
+  if (fd < 0)
+    return false;
+  unsigned char *bytes = destination;
+  size_t offset = 0;
+  while (offset < (size_t)length) {
+    const ssize_t count = read(fd, bytes + offset, (size_t)length - offset);
+    if (count > 0) {
+      offset += (size_t)count;
+      continue;
+    }
+    if (count < 0 && errno == EINTR)
+      continue;
+    (void)close(fd);
+    return false;
+  }
+  (void)close(fd);
+  return true;
+#endif
+}
 
 bool yam_runtime_root(char *destination, unsigned long capacity) {
   if (!destination || capacity == 0)
