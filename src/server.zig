@@ -372,7 +372,8 @@ pub const Server = struct {
     /// Returns the bounded polling delay for the next daemon tick. Rendering
     /// is event-driven; this is a ceiling under sustained PTY input, not an
     /// idle redraw timer.
-    pub fn pollTimeout(self: *const Server, now_ms: u64) c_int {
+    pub fn pollTimeout(self: *const Server) c_int {
+        const now_ms = monotonicMilliseconds();
         if (self.presentation.output.pending() != 0) return 25;
         if (!self.presentation.frame_dirty) return 25;
         const elapsed = now_ms -| self.last_render_ms;
@@ -380,10 +381,16 @@ pub const Server = struct {
         return @intCast(render_interval_ms - elapsed);
     }
 
-    pub fn presentationDue(self: *const Server, now_ms: u64) bool {
+    pub fn presentationDue(self: *const Server) bool {
+        const now_ms = monotonicMilliseconds();
         return self.attachment.attached() and self.presentation.frame_dirty and
             self.presentation.output.pending() == 0 and
             (self.last_render_ms == 0 or now_ms -| self.last_render_ms >= render_interval_ms);
+    }
+
+    pub fn markPresentedNow(self: *Server) void {
+        self.presentation.frame_dirty = false;
+        self.last_render_ms = monotonicMilliseconds();
     }
 
     fn queueAccepted(self: *Server) !void {

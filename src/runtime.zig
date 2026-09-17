@@ -17,7 +17,6 @@ const c = @cImport({
     @cInclude("poll.h");
     @cInclude("sys/ioctl.h");
     @cInclude("termios.h");
-    @cInclude("time.h");
     @cInclude("unistd.h");
 });
 
@@ -94,7 +93,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
     try server.relayout();
     try server.render(config.pane_active_border, null, false, 0, null, true);
     server.presentation.frame_dirty = false;
-    server.last_render_ms = monotonicMilliseconds();
+    server.last_render_ms = 0;
 
     while (!server.shouldStop()) {
         server.resetPollSet();
@@ -122,7 +121,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
             }
         }
 
-        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), server.pollTimeout(monotonicMilliseconds()));
+        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), server.pollTimeout());
         if (poll_result < 0) continue;
         var redraw = false;
         var layout_changed = false;
@@ -367,7 +366,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         // present to. Discard presentation dirtiness so it cannot turn into a
         // render-interval busy loop or a stale output queue.
         server.presentation.frame_dirty = attachment.attached() and (server.presentation.frame_dirty or redraw);
-        const now = monotonicMilliseconds();
+
         // Present immediately after idle, then coalesce continuous changes into
         // at most one complete transaction per interval. This is a rate ceiling
         // under load, not a fixed-rate renderer.
@@ -375,7 +374,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         // accepted by the kernel. Keep only one complete transaction in
         // flight; while it drains, retain the newest semantic frame instead
         // of queueing stale intermediate scroll states.
-        if (server.presentationDue(now)) {
+        if (server.presentationDue()) {
             try server.render(
                 config.pane_active_border,
                 if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
@@ -384,8 +383,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                 ui.picker,
                 layout_changed or attachment.takeRedraw(),
             );
-            server.presentation.frame_dirty = false;
-            server.last_render_ms = now;
+            server.markPresentedNow();
         }
     }
     // A client detach is distinct from deletion. The current in-process
@@ -501,12 +499,6 @@ fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
     const length = @min(name.len, window.name.len - 1);
     @memcpy(window.name[0..length], name[0..length]);
     try session.record(.window_renamed, .{ .window = session.active_window }, .{ .window_name = .fromSlice(window.nameSlice()) });
-}
-
-fn monotonicMilliseconds() u64 {
-    var value: c.timespec = undefined;
-    if (c.clock_gettime(c.CLOCK_MONOTONIC, &value) != 0) return 0;
-    return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
 }
 
 fn terminalSize(fd: c_int) !Size {
