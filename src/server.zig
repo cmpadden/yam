@@ -23,7 +23,9 @@ const c = @cImport({
 
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
+const pane_label_timeout_ms: u64 = 2_000;
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
+const max_pane_labels = 36;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
@@ -101,8 +103,13 @@ pub const Presentation = struct {
 /// Transient mux UI belongs to the session server, not a terminal client.
 /// It survives a client replacement only where that is meaningful; a future
 /// attach transport may explicitly reset modal interaction state.
+pub const PaneLabel = struct { key: u8, pane: layout.PaneId };
+
 pub const UiState = struct {
     prefix_pending: bool = false,
+    pane_labels: [max_pane_labels]PaneLabel = undefined,
+    pane_label_count: usize = 0,
+    pane_labels_until_ms: ?u64 = null,
     renaming: bool = false,
     scrolling: bool = false,
     scroll_offset: u64 = 0,
@@ -115,10 +122,25 @@ pub const UiState = struct {
         self.* = undefined;
     }
 
+    pub fn labelsActive(self: *const UiState, now_ms: u64) bool {
+        return if (self.pane_labels_until_ms) |until_ms| now_ms < until_ms else false;
+    }
+
+    pub fn clearLabels(self: *UiState) void {
+        self.pane_label_count = 0;
+        self.pane_labels_until_ms = null;
+    }
+
+    pub fn labelPane(self: *const UiState, key: u8) ?layout.PaneId {
+        for (self.pane_labels[0..self.pane_label_count]) |label| if (label.key == key) return label.pane;
+        return null;
+    }
+
     pub fn resetForAttach(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
         self.picker = null;
         self.prefix_pending = false;
+        self.clearLabels();
         self.renaming = false;
         self.scrolling = false;
         self.scroll_offset = 0;
@@ -524,11 +546,39 @@ pub const Server = struct {
     /// idle redraw timer.
     pub fn pollTimeout(self: *const Server) c_int {
         const now_ms = monotonicMilliseconds();
-        if (self.presentation.output.pending() != 0) return 25;
-        if (!self.presentation.frame_dirty) return 25;
-        const elapsed = now_ms -| self.last_render_ms;
-        if (elapsed >= render_interval_ms) return 0;
-        return @intCast(render_interval_ms - elapsed);
+        var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
+        if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
+        return @intCast(timeout_ms);
+    }
+
+    /// Returns true once the timer has removed a visible overlay. The caller
+    /// schedules a render so its previous label rows are restored from panes.
+    pub fn expirePaneLabels(self: *Server, now_ms: u64) bool {
+        if (!self.ui.labelsActive(now_ms) and self.ui.pane_labels_until_ms != null) {
+            self.ui.clearLabels();
+            return true;
+        }
+        return false;
+    }
+
+    fn activatePaneLabels(self: *Server, now_ms: u64) void {
+        const window = self.session.active();
+        var ids: [max_pane_labels]layout.PaneId = undefined;
+        var count: usize = 0;
+        var iterator = window.panes.keyIterator();
+        while (iterator.next()) |id| {
+            if (count == ids.len) break;
+            // AutoHashMap order is unspecified: use ascending stable pane IDs
+            // so a visible key never changes while the tree is unchanged.
+            var position = count;
+            while (position > 0 and ids[position - 1] > id.*) : (position -= 1) ids[position] = ids[position - 1];
+            ids[position] = id.*;
+            count += 1;
+        }
+        const keys = "0123456789abcdefghijklmnopqrstuvwxyz";
+        for (ids[0..count], 0..) |id, index| self.ui.pane_labels[index] = .{ .key = keys[index], .pane = id };
+        self.ui.pane_label_count = count;
+        self.ui.pane_labels_until_ms = now_ms + pane_label_timeout_ms;
     }
 
     pub fn presentationDue(self: *const Server) bool {
@@ -567,6 +617,7 @@ pub const Server = struct {
     pub fn resize(self: *Server, size: attachment.Size) !bool {
         if (size.columns == self.size.columns and size.rows == self.size.rows) return false;
         self.size = size;
+        self.ui.clearLabels();
         try self.presentation.resize(self.allocator, size);
         try self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } });
         try self.relayout();
@@ -620,10 +671,23 @@ pub const Server = struct {
                 }
             }
         }
+        var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
+        var label_view: ?compositor.PaneLabelView = null;
+        const labels_active = self.ui.labelsActive(monotonicMilliseconds());
+        if (labels_active) {
+            const window = self.session.active();
+            var label_count: usize = 0;
+            for (self.ui.pane_labels[0..self.ui.pane_label_count]) |label| {
+                const pane = window.panes.get(label.pane) orelse continue;
+                label_items[label_count] = .{ .key = label.key, .rect = pane.rect, .focused = label.pane == window.focused_pane };
+                label_count += 1;
+            }
+            label_view = .{ .items = label_items[0..label_count] };
+        }
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, rename, scroll_status, picker_view, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, rename, scroll_status, picker_view, label_view, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
         self.presentation.render_bytes.clearRetainingCapacity();
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
@@ -641,7 +705,7 @@ pub const Server = struct {
                 compositor.renameCursorX(name.len, self.presentation.desired.width) + 1,
             });
             try self.presentation.render_bytes.appendSlice(self.allocator, bytes);
-        } else if (scrolling) {
+        } else if (scrolling or labels_active) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(&self.session, &self.presentation.render_bytes);
         // The in-process terminal attachment receives ANSI directly. Socket
@@ -726,7 +790,7 @@ pub const Server = struct {
 
             const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
             if (poll_result < 0) continue;
-            var redraw = false;
+            var redraw = self.expirePaneLabels(monotonicMilliseconds());
             var layout_changed = false;
 
             if (listener_poll_index) |index| {
@@ -779,6 +843,25 @@ pub const Server = struct {
                     while (byte_index < input.len) {
                         const byte = input[byte_index];
                         byte_index += 1;
+                        if (ui.labelsActive(monotonicMilliseconds())) {
+                            const selected = ui.labelPane(byte);
+                            ui.clearLabels();
+                            if (selected) |pane_id| {
+                                const window = session.active();
+                                if (window.panes.contains(pane_id)) {
+                                    const previous = window.focused_pane;
+                                    window.focused_pane = pane_id;
+                                    if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
+                                }
+                            } else if (byte != 0x1b) {
+                                // Match the original modal behavior: an
+                                // unbound key dismisses labels and reaches the
+                                // previously focused pane.
+                                try writeFocused(session, &.{byte});
+                            }
+                            redraw = true;
+                            continue;
+                        }
                         if (ui.picker) |*value| {
                             switch (byte) {
                                 'q', 0x1b, 0x07 => {
@@ -881,6 +964,10 @@ pub const Server = struct {
                             'w' => {
                                 ui.picker = modal.Picker.init(allocator, session);
                                 redraw = true;
+                            },
+                            'q' => {
+                                self.activatePaneLabels(monotonicMilliseconds());
+                                redraw = ui.pane_label_count != 0;
                             },
                             '[' => {
                                 const window = session.active();
@@ -993,7 +1080,10 @@ pub const Server = struct {
                 }
             }
             if (session.openCount() == 0 and !self.delete_requested) break;
-            if (layout_changed) self.notifyLifecycle();
+            if (layout_changed) {
+                ui.clearLabels();
+                self.notifyLifecycle();
+            }
 
             // Socket dimensions are authoritative attach/resize frame data.
             // A Unix socket is not a TTY, so querying it would fail and must
@@ -1125,6 +1215,24 @@ fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
     var sequence: [48]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
     try output.appendSlice(std.heap.c_allocator, bytes);
+}
+
+test "pane labels use stable keys and expire" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const window_id = try server.session.createWindow("main");
+    try server.session.selectWindow(window_id);
+    const window = server.session.active();
+    const first = window.focused_pane.?;
+    const second = try window.splitFocused(.vertical);
+
+    server.activatePaneLabels(100);
+    try std.testing.expectEqual(@as(usize, 2), server.ui.pane_label_count);
+    try std.testing.expectEqual(first, server.ui.labelPane('0').?);
+    try std.testing.expectEqual(second, server.ui.labelPane('1').?);
+    try std.testing.expect(!server.expirePaneLabels(2_099));
+    try std.testing.expect(server.expirePaneLabels(2_100));
+    try std.testing.expectEqual(@as(usize, 0), server.ui.pane_label_count);
 }
 
 test "ordinary pane input is batched up to the next prefix" {
