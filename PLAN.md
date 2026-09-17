@@ -31,7 +31,7 @@ Integrate the existing listener/protocol into the server tick:
 - send accepted/rejected/output frames with bounded backpressure handling;
 - prove socket create → attach → detach → reattach with integration tests.
 
-## 3. Independent daemon and terminal client — PENDING
+## 3. Independent daemon and terminal client — COMPLETE
 
 Split daemon ownership from terminal-client ownership:
 

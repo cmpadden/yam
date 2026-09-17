@@ -17,4 +17,5 @@ test {
     _ = @import("registry.zig");
     _ = @import("daemon.zig");
     _ = @import("runtime.zig");
+    _ = @import("client.zig");
 }
