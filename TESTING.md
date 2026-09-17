@@ -41,8 +41,12 @@ the daemon acknowledgement after the daemon is already ready. The command
 reports ns/op and ops/s, uses a monotonic clock, and prevents the optimizer
 from removing the work. It is a comparative regression tool, not a latency
 SLO: compare results on the same machine, because shared CI runners are noisy.
-For pull requests, CI checks out the base revision separately and runs both
-revisions sequentially on the same runner. The workflow summary and sticky
-`Performance benchmarks` comment show before/after ns/op and percentage change.
-Push builds show the current revision's table. Fork PRs retain the workflow
-summary but cannot receive a comment because their GitHub token is read-only.
+For pull requests, CI checks out the base revision separately, warms both
+benchmark binaries, then collects four measured runs per revision in balanced
+ABBA order on the same runner. The workflow summary and sticky `Performance
+benchmarks` comment show median [min, max] ns/op, percentage change, and whether
+the observed ranges overlap. This controls first-run cache warming and reduces
+order/thermal bias, but overlapping ranges remain inconclusive rather than a
+claimed regression or improvement. Push builds show the current revision's
+single table. Fork PRs retain the workflow summary but cannot receive a comment
+because their GitHub token is read-only.
