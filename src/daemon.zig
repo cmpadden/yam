@@ -36,6 +36,7 @@ pub const Daemon = struct {
         const durability_paths = try durability.Paths.init(id);
         var server = try server_mod.Server.initDetached(allocator, size);
         errdefer server.deinit();
+        server.setSessionId(id);
         try server.session.journal.enableDurability(durability_paths.eventsPath());
         if (name.len == 0 or name.len > 63 or std.mem.indexOfAny(u8, name, "\n\r\t") != null) return error.InvalidSessionName;
         var value: Daemon = .{

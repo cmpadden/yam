@@ -46,6 +46,8 @@ yam events --since 42 <name,id>
 ```
 
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
+Every pane process receives that stable generated ID in `$YAM_SESSION`, which
+can be used to detect Yam or correlate shell tooling with its owning session.
 
 ### Bindings
 
