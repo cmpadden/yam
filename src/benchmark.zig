@@ -48,7 +48,7 @@ fn benchmarkDaemonStartup() !void {
         thread.join();
         value.deinit();
     }
-    report("daemon startup to ready", lifecycle_iterations, total_ns);
+    report("daemon startup to ready (teardown excluded)", lifecycle_iterations, total_ns);
 }
 
 /// Measures a client socket connect, framed attach, and daemon acknowledgement
