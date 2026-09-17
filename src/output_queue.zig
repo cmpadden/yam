@@ -23,7 +23,14 @@ pub const Queue = struct {
         return self.bytes.items.len - self.start;
     }
 
+    /// Appends ordinary terminal output. The in-process terminal client keeps
+    /// the legacy queue semantics; socket transport opts into its own bound.
     pub fn append(self: *Queue, allocator: std.mem.Allocator, value: []const u8) !void {
+        try self.bytes.appendSlice(allocator, value);
+    }
+
+    /// Appends one socket-facing transaction within the daemon memory bound.
+    pub fn appendBounded(self: *Queue, allocator: std.mem.Allocator, value: []const u8) !void {
         if (value.len > max_pending_bytes -| self.pending()) return error.Backpressure;
         try self.bytes.appendSlice(allocator, value);
     }
@@ -47,7 +54,7 @@ pub const Queue = struct {
 test "queue rejects a transaction that exceeds its bounded capacity" {
     var queue = Queue{};
     defer queue.deinit(std.testing.allocator);
-    try std.testing.expectError(error.Backpressure, queue.append(std.testing.allocator, &([_]u8{0} ** (max_pending_bytes + 1))));
+    try std.testing.expectError(error.Backpressure, queue.appendBounded(std.testing.allocator, &([_]u8{0} ** (max_pending_bytes + 1))));
 }
 
 test "queue retains a partial write suffix" {

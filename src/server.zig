@@ -479,7 +479,7 @@ pub const Server = struct {
         var message: std.ArrayListUnmanaged(u8) = .empty;
         defer message.deinit(self.allocator);
         try protocol.encodeBytes(tag, payload, &message, self.allocator);
-        try self.presentation.output.append(self.allocator, message.items);
+        try self.presentation.output.appendBounded(self.allocator, message.items);
     }
 
     pub fn consumeSocketInput(self: *Server, input: []const u8) void {
@@ -906,7 +906,13 @@ pub const Server = struct {
                 size = self.size;
                 layout_changed = true;
             }
-            if (layout_changed) redraw = true;
+            // Tree mutations and window selection change retained pane
+            // rectangles even if the outer terminal did not resize. Apply
+            // them before composing this same presentation transaction.
+            if (layout_changed) {
+                try self.relayout();
+                redraw = true;
+            }
             // A detached daemon keeps draining PTYs but has no outer terminal to
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
@@ -1014,6 +1020,28 @@ fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
     var sequence: [48]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
     try output.appendSlice(std.heap.c_allocator, bytes);
+}
+
+test "server relayout applies split geometry to both pane PTYs" {
+    const shell = "/bin/sh";
+    var server = try Server.init(std.testing.allocator, .{
+        .input_fd = 0,
+        .output_fd = 1,
+        .resize_fd = 0,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    defer server.deinit();
+    const window_id = try createWindow(&server.session, shell.ptr, server.size, "main");
+    try server.session.selectWindow(window_id);
+    const window = server.session.active();
+    const new_pane = try window.splitFocused(.vertical);
+    const handle = try pane_mod.Handle.spawn(shell.ptr, 1, 1);
+    try window.attachHandle(new_pane, handle);
+
+    try server.relayout();
+    const added = window.panes.get(new_pane) orelse unreachable;
+    try std.testing.expectEqual(@as(u16, 80), added.rect.width);
+    try std.testing.expect(added.rect.height > 1);
 }
 
 test "detached server accepts its first client" {
