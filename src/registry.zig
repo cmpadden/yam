@@ -134,6 +134,22 @@ test "registry paths bind one opaque ID to socket and metadata names" {
     try std.testing.expect(std.mem.endsWith(u8, paths.metadataPath(), "/moss-7f4c91.meta"));
 }
 
+test "registry publish read and removal round-trip" {
+    const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
+    // The deterministic test ID is safe because the record is always removed;
+    // remove a stale interrupted-test artifact before publishing.
+    remove(paths.metadataPath().ptr) catch {};
+    defer remove(paths.metadataPath().ptr) catch {};
+    const record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true };
+    try publish(paths.metadataPath().ptr, record);
+    const loaded = try read(paths.metadataPath().ptr);
+    try std.testing.expectEqual(record.pid, loaded.pid);
+    try std.testing.expectEqual(record.window_count, loaded.window_count);
+    try std.testing.expect(loaded.attached);
+    try remove(paths.metadataPath().ptr);
+    try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
+}
+
 test "registry parser rejects missing and duplicate required fields" {
     try std.testing.expectError(error.InvalidRegistry, parse("version=1\nid=moss-7f4c91\n"));
     try std.testing.expectError(error.InvalidRegistry, parse("version=1\nversion=1\nid=moss-7f4c91\npid=42\ncreated_unix_seconds=1\nwindow_count=1\nattached=0\n"));
