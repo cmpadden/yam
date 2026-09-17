@@ -22,6 +22,10 @@ bool yam_registry_publish(const char *path, const char *content);
 /// Returns false for missing, oversized, partial, or unreadable records.
 bool yam_registry_read(const char *path, char *destination,
                        unsigned long capacity);
+/// List metadata file names beneath an owner-only runtime root as newline
+/// separated entries. Returns false if the result cannot fit destination.
+bool yam_registry_list(const char *root, char *destination,
+                       unsigned long capacity);
 
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);

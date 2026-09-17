@@ -128,6 +128,28 @@ pub fn read(path: [*:0]const u8) !Record {
     return parse(bytes[0..length]);
 }
 
+/// Discovers syntactically valid metadata records. It deliberately does not
+/// trust metadata as liveness proof: callers must ping the corresponding
+/// socket and validate a failed record's PID before stale cleanup.
+pub fn list(allocator: std.mem.Allocator, root: [*:0]const u8) ![]Record {
+    var names: [4096]u8 = undefined;
+    if (!c.yam_registry_list(root, &names, names.len)) return error.RegistryListFailed;
+    const length = std.mem.indexOfScalar(u8, &names, 0) orelse return error.RegistryListFailed;
+    var records: std.ArrayListUnmanaged(Record) = .empty;
+    errdefer records.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, names[0..length], '\n');
+    while (lines.next()) |name| {
+        if (name.len == 0) continue;
+        var path: [108]u8 = undefined;
+        const full = std.fmt.bufPrint(&path, "{s}/{s}", .{ std.mem.span(root), name }) catch continue;
+        if (full.len >= path.len) continue;
+        path[full.len] = 0;
+        const record = read(path[0..full.len :0].ptr) catch continue;
+        try records.append(allocator, record);
+    }
+    return records.toOwnedSlice(allocator);
+}
+
 test "registry paths bind one opaque ID to socket and metadata names" {
     const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
     try std.testing.expect(std.mem.endsWith(u8, paths.socketPath(), "/moss-7f4c91.sock"));
@@ -148,6 +170,20 @@ test "registry publish read and removal round-trip" {
     try std.testing.expect(loaded.attached);
     try remove(paths.metadataPath().ptr);
     try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
+}
+
+test "registry list discovers a published valid metadata record" {
+    const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
+    remove(paths.metadataPath().ptr) catch {};
+    defer remove(paths.metadataPath().ptr) catch {};
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 42, .created_unix_seconds = 1, .window_count = 1, .attached = false });
+    const records = try list(std.testing.allocator, paths.root[0..paths.root_len :0].ptr);
+    defer std.testing.allocator.free(records);
+    var found = false;
+    for (records) |record| {
+        if (std.mem.eql(u8, record.id.slice(), paths.id.slice())) found = true;
+    }
+    try std.testing.expect(found);
 }
 
 test "registry parser rejects missing and duplicate required fields" {

@@ -1,5 +1,6 @@
 #include "transport_bridge.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -111,11 +112,52 @@ bool yam_registry_read(const char *path, char *destination,
   const int fd = open(path, O_RDONLY | O_NOFOLLOW);
   if (fd < 0)
     return false;
+  struct stat metadata;
+  if (fstat(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+      metadata.st_uid != geteuid()) {
+    (void)close(fd);
+    return false;
+  }
   const ssize_t count = read(fd, destination, (size_t)capacity - 1);
   const bool closed = close(fd) == 0;
   if (count <= 0 || !closed || (size_t)count == (size_t)capacity - 1)
     return false;
   destination[count] = '\0';
+  return true;
+}
+
+bool yam_registry_list(const char *root, char *destination,
+                       unsigned long capacity) {
+  if (!root || !destination || capacity == 0)
+    return false;
+  DIR *directory = opendir(root);
+  if (!directory)
+    return false;
+  size_t used = 0;
+  bool ok = true;
+  struct dirent *entry;
+  while ((entry = readdir(directory))) {
+    const char *name = entry->d_name;
+    const size_t length = strlen(name);
+    if (length <= 5 || strcmp(name + length - 5, ".meta") != 0)
+      continue;
+    struct stat metadata;
+    if (fstatat(dirfd(directory), name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(metadata.st_mode) || metadata.st_uid != geteuid())
+      continue;
+    if (used + length + 1 >= (size_t)capacity) {
+      ok = false;
+      break;
+    }
+    memcpy(destination + used, name, length);
+    used += length;
+    destination[used++] = '\n';
+  }
+  if (closedir(directory) != 0)
+    ok = false;
+  if (!ok)
+    return false;
+  destination[used] = '\0';
   return true;
 }
 
