@@ -1,8 +1,8 @@
 const std = @import("std");
 
-/// Wire protocol version for local Yam daemon connections. Every connection
-/// starts with `.attach`; incompatible versions are rejected before a session
-/// is mutated.
+/// Wire protocol version for local Yam daemon connections. Interactive
+/// connections start with `.attach`; same-UID registry probes may instead send
+/// an empty `.ping` and receive `.accepted` without mutating session state.
 pub const version: u16 = 1;
 pub const max_payload_bytes: usize = 64 * 1024;
 

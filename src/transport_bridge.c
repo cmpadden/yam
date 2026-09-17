@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,16 @@ struct YamListener {
 struct YamConnection {
   int fd;
 };
+
+bool yam_process_alive(int pid) {
+  if (pid <= 0)
+    return false;
+  if (kill((pid_t)pid, 0) == 0)
+    return true;
+  // EPERM still proves a process exists, even though this caller cannot
+  // signal it. All other failures (notably ESRCH) are treated as dead.
+  return errno == EPERM;
+}
 
 bool yam_random_bytes(void *destination, unsigned long length) {
   if (!destination && length != 0)

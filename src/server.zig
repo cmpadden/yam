@@ -245,6 +245,14 @@ pub const Server = struct {
         var owned = self.pending_attachment.?;
         self.pending_attachment = null;
         defer owned.received.deinit(self.allocator);
+        if (message.tag == .ping and message.payload.len == 0) {
+            var reply: std.ArrayListUnmanaged(u8) = .empty;
+            defer reply.deinit(self.allocator);
+            try protocol.encodeBytes(.accepted, "", &reply, self.allocator);
+            _ = try owned.connection.write(reply.items);
+            owned.connection.deinit();
+            return false;
+        }
         errdefer owned.connection.deinit();
         try self.attachHandshake(owned.connection, message);
         return true;

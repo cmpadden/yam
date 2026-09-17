@@ -5,6 +5,19 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
+pub fn processAlive(pid: c_int) bool {
+    return c.yam_process_alive(pid);
+}
+
+/// A successful Unix connect verifies a live listener at this socket path.
+/// Registry validation subsequently sends a framed `.ping` when a daemon tick
+/// is available to service the accepted connection.
+pub fn reachable(path: [*:0]const u8) bool {
+    var connection = Connection.connect(path) catch return false;
+    defer connection.deinit();
+    return connection.isSameUser();
+}
+
 pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {
     if (buffer.len == 0 or !c.yam_runtime_root(buffer.ptr, buffer.len)) return error.RuntimeRootFailed;
     const length = std.mem.indexOfScalar(u8, buffer, 0) orelse return error.RuntimeRootFailed;
@@ -116,6 +129,11 @@ test "runtime root resolves beneath an owner-specific Yam directory" {
     var buffer: [108]u8 = undefined;
     const root = try runtimeRoot(&buffer);
     try std.testing.expect(std.mem.endsWith(u8, root, "/yam") or std.mem.indexOf(u8, root, "/yam-") != null);
+}
+
+test "process liveness distinguishes invalid PIDs from this process" {
+    try std.testing.expect(!processAlive(0));
+    try std.testing.expect(processAlive(c.getpid()));
 }
 
 test "session IDs are opaque, stable values with bounded runtime paths" {

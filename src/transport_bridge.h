@@ -26,6 +26,9 @@ bool yam_registry_read(const char *path, char *destination,
 /// separated entries. Returns false if the result cannot fit destination.
 bool yam_registry_list(const char *root, char *destination,
                        unsigned long capacity);
+/// True when PID still exists or access is denied; false only for a confirmed
+/// dead/nonexistent process.
+bool yam_process_alive(int pid);
 
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);

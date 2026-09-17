@@ -131,6 +131,17 @@ pub fn read(path: [*:0]const u8) !Record {
 /// Discovers syntactically valid metadata records. It deliberately does not
 /// trust metadata as liveness proof: callers must ping the corresponding
 /// socket and validate a failed record's PID before stale cleanup.
+pub const Liveness = enum { live, indeterminate, stale };
+
+/// The socket is authoritative. A record is stale only after its socket cannot
+/// be connected and its recorded process is confirmed dead. A live/foreign
+/// process with an unavailable socket remains indeterminate and is never
+/// removed automatically.
+pub fn liveness(paths: *const Paths, record: Record) Liveness {
+    if (transport.reachable(paths.socketPath().ptr)) return .live;
+    return if (transport.processAlive(record.pid)) .indeterminate else .stale;
+}
+
 pub fn list(allocator: std.mem.Allocator, root: [*:0]const u8) ![]Record {
     var names: [4096]u8 = undefined;
     if (!c.yam_registry_list(root, &names, names.len)) return error.RegistryListFailed;
@@ -170,6 +181,14 @@ test "registry publish read and removal round-trip" {
     try std.testing.expect(loaded.attached);
     try remove(paths.metadataPath().ptr);
     try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
+}
+
+test "registry liveness requires failed socket and dead PID before stale" {
+    const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
+    const dead = Record{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false };
+    try std.testing.expectEqual(Liveness.stale, liveness(&paths, dead));
+    const current = Record{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false };
+    try std.testing.expectEqual(Liveness.indeterminate, liveness(&paths, current));
 }
 
 test "registry list discovers a published valid metadata record" {
