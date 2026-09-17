@@ -48,7 +48,9 @@ pub fn appendEvent(path: [*:0]const u8, bytes: []const u8, strict: bool) !void {
     if (!c.yam_state_append(path, bytes.ptr, bytes.len, strict)) return error.JournalAppendFailed;
 }
 
-pub fn removeTestSession(events_path: [*:0]const u8) void {
+/// Removes one complete session event-state directory after normal delete or
+/// last-window shutdown. The C boundary accepts only the configured Yam root.
+pub fn removeSession(events_path: [*:0]const u8) void {
     _ = c.yam_state_remove_session(events_path);
 }
 

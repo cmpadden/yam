@@ -68,7 +68,7 @@ Implement the optional retained canonical event log used by diagnostics and
 Do not add mux checkpoints, journal compaction, `GHOSTSNP` persistence, or
 recovery readers in V1.
 
-## 6. Lifecycle hardening — PENDING
+## 6. Lifecycle hardening — COMPLETE
 
 Implement and test:
 

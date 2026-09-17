@@ -43,7 +43,7 @@ pub const Daemon = struct {
         registry.remove(self.paths.metadataPath().ptr) catch {};
         self.listener.deinit();
         self.server.deinit();
-        if (@import("builtin").is_test) durability.removeTestSession(self.durability_paths.eventsPath().ptr);
+        if (@import("builtin").is_test) durability.removeSession(self.durability_paths.eventsPath().ptr);
         self.* = undefined;
     }
 
@@ -53,6 +53,13 @@ pub const Daemon = struct {
     pub fn run(self: *Daemon, shell: [*:0]const u8) !void {
         self.server.observeLifecycle(self, publishLifecycle);
         try self.server.runWithListener(shell, .retain_session, &self.listener);
+        // A normal delete or final-window shutdown has no live session to
+        // retain. Crash paths do not execute this cleanup and leave only the
+        // persistent diagnostic record; registry discovery never calls it.
+        if (self.server.delete_requested or self.server.session.openCount() == 0) {
+            registry.remove(self.paths.metadataPath().ptr) catch {};
+            durability.removeSession(self.durability_paths.eventsPath().ptr);
+        }
     }
 
     fn publishLifecycle(context: *anyopaque, _: *const server_mod.Server) void {
@@ -260,6 +267,52 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
     thread.join();
+}
+
+test "last window shutdown removes runtime and event state" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const shell = "/bin/sh";
+    const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+    var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer client.deinit();
+    var message: std.ArrayListUnmanaged(u8) = .empty;
+    defer message.deinit(std.testing.allocator);
+    const protocol = @import("protocol.zig");
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &message, std.testing.allocator);
+    _ = try client.write(message.items);
+    try expectAccepted(&client);
+    message.clearRetainingCapacity();
+    // Ctrl-a x removes the only pane, which closes its last window and ends
+    // the daemon without an explicit delete request.
+    try protocol.encodeBytes(.input, "\x01x", &message, std.testing.allocator);
+    _ = try client.write(message.items);
+    thread.join();
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+    var events: [128]u8 = undefined;
+    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
+    daemon.deinit();
+}
+
+test "normal daemon delete removes runtime and event state" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const shell = "/bin/sh";
+    const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+    var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer client.deinit();
+    var message: std.ArrayListUnmanaged(u8) = .empty;
+    defer message.deinit(std.testing.allocator);
+    const protocol = @import("protocol.zig");
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &message, std.testing.allocator);
+    _ = try client.write(message.items);
+    try expectAccepted(&client);
+    message.clearRetainingCapacity();
+    try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
+    _ = try client.write(message.items);
+    thread.join();
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+    var events: [128]u8 = undefined;
+    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
+    daemon.deinit();
 }
 
 test "daemon publishes listener-backed session metadata" {

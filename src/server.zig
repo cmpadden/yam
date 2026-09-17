@@ -975,7 +975,7 @@ pub const Server = struct {
         // wrapper still tears down its in-memory state after returning, but it
         // must not forge a deletion event; the daemon will retain it. Explicit
         // deletion and last-window shutdown emit this event.
-        if (session.openCount() == 0) try session.record(.session_deleted, .{}, .none);
+        if (session.openCount() == 0 and !self.delete_requested) try session.record(.session_deleted, .{}, .none);
     }
 };
 

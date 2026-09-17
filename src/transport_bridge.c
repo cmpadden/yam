@@ -97,8 +97,17 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
 }
 
 bool yam_state_remove_session(const char *events_path) {
+  if (!events_path) return false;
 #if defined(YAM_TESTING)
-  if (!events_path || !strstr(events_path, ".zig-cache/yam-test-state/sessions/")) return false;
+  const char *prefix = ".zig-cache/yam-test-state/sessions/";
+#else
+  const char *home = getenv("HOME");
+  if (!home || home[0] == '\0') return false;
+  char prefix[512];
+  const int prefix_length = snprintf(prefix, sizeof(prefix), "%s/.yam/sessions/", home);
+  if (prefix_length < 0 || (size_t)prefix_length >= sizeof(prefix)) return false;
+#endif
+  if (strncmp(events_path, prefix, strlen(prefix)) != 0) return false;
   char session[512];
   const size_t length = strlen(events_path);
   if (length >= sizeof(session) || length < 12 || strcmp(events_path + length - 11, "/events.log") != 0) return false;
@@ -106,10 +115,6 @@ bool yam_state_remove_session(const char *events_path) {
   session[length - 11] = '\0';
   return (unlink(events_path) == 0 || errno == ENOENT) &&
          (rmdir(session) == 0 || errno == ENOENT);
-#else
-  (void)events_path;
-  return true;
-#endif
 }
 
 bool yam_session_id_generate(char *destination, unsigned long capacity) {
