@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/wicker-basket-yams-pixel.jpg" width="160" height="160" alt="Pixel-art wicker basket of yams">
+  <img src="assets/yam-logo.png" width="160" height="160" alt="Pixel-art wicker basket of yams">
   <p align="center"><em>yam - yet another multiplexer</em></p>
 </p>
 
