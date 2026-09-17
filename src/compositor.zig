@@ -6,7 +6,7 @@ const window_mod = @import("window.zig");
 
 /// Compose the active window into a terminal-sized semantic frame. Inactive
 /// windows are drained by the runtime but never enter this path.
-pub fn compose(allocator: std.mem.Allocator, window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, desired: *frame.Frame) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, desired: *frame.Frame) !void {
     desired.clear();
 
     var iterator = window.panes.valueIterator();
@@ -15,7 +15,7 @@ pub fn compose(allocator: std.mem.Allocator, window: *window_mod.Window, separat
         const handle = pane.handle orelse continue;
         const rect = pane.rect;
         const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
-        _ = try snapshot.captureDirtyInto(allocator, handle.terminal(), handle.renderCache(), pane_frame);
+        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, &pane.snapshot_scratch);
         try desired.blit(.{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height }, pane_frame, .{ .x = 0, .y = 0, .width = rect.width, .height = rect.height });
     }
 

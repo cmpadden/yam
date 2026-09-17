@@ -7,6 +7,9 @@ These documents record the initial design before implementation creates constrai
 | [01-architecture.md](01-architecture.md) | Runtime components, ownership boundaries, and data flow. |
 | [02-decisions.md](02-decisions.md) | Decisions made now, assumptions, and questions to validate. |
 | [03-prototype-design.md](03-prototype-design.md) | Narrow MVP, milestones, interfaces, and acceptance criteria. |
+| [04-renderer-roadmap.md](04-renderer-roadmap.md) | Renderer correctness and optimization stages. |
+| [durable-sessions-daemon-plan.md](durable-sessions-daemon-plan.md) | Durable daemon/client architecture plan. |
+| [05-performance-evaluation.md](05-performance-evaluation.md) | Measured bottlenecks, architecture findings, and optimization roadmap. |
 
 ## Scope of this research
 

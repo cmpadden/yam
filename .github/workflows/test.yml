@@ -27,6 +27,14 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Check out benchmark baseline
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .benchmark-base
+          submodules: recursive
+
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
@@ -41,8 +49,21 @@ jobs:
       - name: Run complete test suite
         run: zig build test --summary all
 
+      - name: Run baseline common-path benchmarks
+        if: github.event_name == 'pull_request'
+        working-directory: .benchmark-base
+        run: zig build benchmark 2>&1 | tee ../benchmark-before.md
+
       - name: Run common-path benchmarks
-        run: zig build benchmark 2>&1 | tee benchmark.md
+        run: zig build benchmark 2>&1 | tee benchmark-after.md
+
+      - name: Build before-and-after benchmark table
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/compare-benchmarks.py benchmark-before.md benchmark-after.md > benchmark.md
+
+      - name: Build benchmark table
+        if: github.event_name != 'pull_request'
+        run: cp benchmark-after.md benchmark.md
 
       - name: Publish benchmark table to job summary
         run: cat benchmark.md >> "$GITHUB_STEP_SUMMARY"

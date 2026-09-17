@@ -41,7 +41,8 @@ the daemon acknowledgement after the daemon is already ready. The command
 reports ns/op and ops/s, uses a monotonic clock, and prevents the optimizer
 from removing the work. It is a comparative regression tool, not a latency
 SLO: compare results on the same machine, because shared CI runners are noisy.
-CI writes the table to the workflow summary and maintains one sticky
-`Performance benchmarks` PR comment, updating it on each commit. Fork PRs
-retain the workflow summary but cannot receive a comment because their GitHub
-token is read-only.
+For pull requests, CI checks out the base revision separately and runs both
+revisions sequentially on the same runner. The workflow summary and sticky
+`Performance benchmarks` comment show before/after ns/op and percentage change.
+Push builds show the current revision's table. Fork PRs retain the workflow
+summary but cannot receive a comment because their GitHub token is read-only.

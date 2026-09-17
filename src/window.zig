@@ -2,6 +2,7 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const pane_bridge = @import("pane.zig");
 const frame = @import("frame.zig");
+const snapshot = @import("snapshot.zig");
 
 pub const PaneId = layout.PaneId;
 
@@ -12,6 +13,9 @@ pub const Pane = struct {
     handle: ?pane_bridge.Handle = null,
     /// Cached pane-local semantic image. libghostty updates only dirty rows.
     render_frame: ?frame.Frame = null,
+    /// Reused C-bridge extraction buffers. Their capacity tracks the largest
+    /// geometry/grapheme snapshot seen by this pane.
+    snapshot_scratch: snapshot.Scratch = .{},
     /// Bytes accepted from outer-terminal input but not yet accepted by this
     /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
     pending_input: std.ArrayListUnmanaged(u8) = .empty,
@@ -22,6 +26,7 @@ pub const Pane = struct {
     pub fn deinit(self: *Pane) void {
         if (self.handle) |*handle| handle.deinit();
         if (self.render_frame) |*render_frame| render_frame.deinit();
+        self.snapshot_scratch.deinit(std.heap.c_allocator);
         self.pending_input.deinit(std.heap.c_allocator);
         self.* = .{};
     }

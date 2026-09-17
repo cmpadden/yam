@@ -34,16 +34,21 @@ pub fn main() !void {
 /// Measures create-to-ready: registry/state setup, listener creation, initial
 /// PTY/libghostty startup, and a successful authoritative ping response.
 fn benchmarkDaemonStartup() !void {
-    const started = monotonicNanoseconds();
+    var total_ns: u64 = 0;
     for (0..lifecycle_iterations) |_| {
+        // Construction creates the listener and publishes metadata, so it is
+        // part of startup. Teardown is deliberately outside the timed region.
+        const started = monotonicNanoseconds();
         var value = try daemon.Daemon.create(std.heap.page_allocator, .{ .columns = 80, .rows = 24 });
         const thread = try std.Thread.spawn(.{}, runDaemon, .{&value});
         try waitUntilReady(&value);
+        total_ns += monotonicNanoseconds() - started;
+
         try deleteDaemon(&value);
         thread.join();
         value.deinit();
     }
-    report("daemon startup to ready", lifecycle_iterations, monotonicNanoseconds() - started);
+    report("daemon startup to ready (teardown excluded)", lifecycle_iterations, total_ns);
 }
 
 /// Measures a client socket connect, framed attach, and daemon acknowledgement
