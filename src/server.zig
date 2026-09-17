@@ -197,6 +197,18 @@ pub const Server = struct {
         try self.session.record(.client_detached, .{}, .none);
     }
 
+    /// Applies the transport policy at a client boundary. A daemon preserves
+    /// session/PTY state on disconnect; the legacy in-process wrapper stops
+    /// only its own loop after the detach event has been recorded.
+    pub fn clientDisconnected(self: *Server, retain_session: bool) !void {
+        if (retain_session) {
+            try self.detach();
+        } else {
+            if (self.attachment.attached()) try self.session.record(.client_detached, .{}, .none);
+            self.stop();
+        }
+    }
+
     /// Takes ownership of an accepted Unix connection after its attach
     /// handshake has been validated by the transport dispatcher.
     pub fn attachSocket(self: *Server, connection: transport.Connection, size: attachment.Size) !void {

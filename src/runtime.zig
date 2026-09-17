@@ -138,11 +138,8 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                 const client = attachment.value orelse unreachable;
                 const count = c.read(client.input_fd, &input, input.len);
                 if (count <= 0) {
-                    if (io.disconnect_policy == .stop_session) {
-                        try session.record(.client_detached, .{}, .none);
-                        break;
-                    }
-                    try server.detach();
+                    try server.clientDisconnected(io.disconnect_policy == .retain_session);
+                    if (server.shouldStop()) break;
                     continue;
                 }
                 for (input[0..@intCast(count)]) |byte| {
@@ -217,12 +214,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                         try writeFocused(session, &.{byte});
                     } else switch (byte) {
                         'd' => {
-                            if (io.disconnect_policy == .stop_session) {
-                                try session.record(.client_detached, .{}, .none);
-                                server.stop();
-                            } else {
-                                try server.detach();
-                            }
+                            try server.clientDisconnected(io.disconnect_policy == .retain_session);
                         },
                         'c' => {
                             var name: [32]u8 = undefined;
