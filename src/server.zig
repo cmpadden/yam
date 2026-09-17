@@ -2,10 +2,12 @@ const std = @import("std");
 const attachment = @import("attachment.zig");
 const ansi = @import("ansi.zig");
 const compositor = @import("compositor.zig");
+const config_mod = @import("config.zig");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
+const pane_mod = @import("pane.zig");
 const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 const transport = @import("transport.zig");
@@ -14,6 +16,8 @@ const window_mod = @import("window.zig");
 
 const c = @cImport({
     @cInclude("poll.h");
+    @cInclude("sys/ioctl.h");
+    @cInclude("unistd.h");
     @cInclude("time.h");
 });
 
@@ -23,10 +27,13 @@ const render_interval_ms: u64 = 8;
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
 
+/// Selects whether an in-process terminal disconnect tears down this server
+/// or merely removes its attachment. Socket daemon clients always retain it.
+pub const DisconnectPolicy = enum { stop_session, retain_session };
+
 /// The durable side of the daemon/client boundary. A Server owns session state
-/// and the currently attached client slot independently. The runtime renderer
-/// is intentionally still separate while its stack-local state is migrated
-/// here; no caller may own a Session and attachment independently.
+/// and the currently attached client slot independently. No caller may own a
+/// Session and attachment independently; terminal setup remains in runtime.
 pub const Presentation = struct {
     desired: frame.Frame,
     presented: frame.Frame,
@@ -499,7 +506,352 @@ pub const Server = struct {
         }
         std.mem.swap(frame.Frame, &self.presentation.desired, &self.presentation.presented);
     }
+
+    /// Runs all live mux work for this server. Terminal setup and restoration
+    /// are deliberately outside this loop in the attaching runtime/client.
+    pub fn run(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy) !void {
+        const allocator = self.allocator;
+        const config = config_mod.load();
+        const session = &self.session;
+        const attachment_slot = &self.attachment;
+        const ui = &self.ui;
+        var size = self.size;
+        const first_window = try createWindow(session, shell, size, "main");
+        try session.selectWindow(first_window);
+        try session.record(.client_attached, .{}, .none);
+
+        try self.relayout();
+        try self.render(config.pane_active_border, null, false, 0, null, true);
+        self.presentation.frame_dirty = false;
+        self.last_render_ms = 0;
+
+        while (!self.shouldStop()) {
+            self.resetPollSet();
+            const poll_fds = &self.poll_fds;
+            const targets = &self.poll_targets;
+            const input_poll_index: ?usize = if (attachment_slot.value) |client| index: {
+                try poll_fds.append(allocator, .{ .fd = client.input_fd, .events = c.POLLIN, .revents = 0 });
+                try targets.append(allocator, null);
+                break :index poll_fds.items.len - 1;
+            } else null;
+            const stdout_poll_index: ?usize = if (attachment_slot.value != null and self.presentation.output.pending() != 0) index: {
+                try poll_fds.append(allocator, .{ .fd = attachment_slot.value.?.output_fd, .events = c.POLLOUT, .revents = 0 });
+                try targets.append(allocator, null);
+                break :index poll_fds.items.len - 1;
+            } else null;
+            for (&session.windows, 0..) |*maybe_window, window_index| {
+                if (maybe_window.*) |*window| {
+                    var iterator = window.panes.iterator();
+                    while (iterator.next()) |entry| {
+                        const handle = entry.value_ptr.handle orelse continue;
+                        const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
+                        try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = events, .revents = 0 });
+                        try targets.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                    }
+                }
+            }
+
+            const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
+            if (poll_result < 0) continue;
+            var redraw = false;
+            var layout_changed = false;
+
+            if (stdout_poll_index) |index| {
+                if (attachment_slot.value) |client| {
+                    if ((poll_fds.items[index].revents & c.POLLOUT) != 0) _ = self.presentation.output.flush(allocator, client.output_fd) catch {};
+                }
+            }
+
+            if (input_poll_index) |input_index| {
+                if ((poll_fds.items[input_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                    var input: [4096]u8 = undefined;
+                    const client = attachment_slot.value orelse unreachable;
+                    const count = c.read(client.input_fd, &input, input.len);
+                    if (count <= 0) {
+                        try self.clientDisconnected(disconnect_policy == .retain_session);
+                        if (self.shouldStop()) break;
+                        continue;
+                    }
+                    for (input[0..@intCast(count)]) |byte| {
+                        if (ui.picker) |*value| {
+                            switch (byte) {
+                                'q', 0x1b, 0x07 => {
+                                    value.deinit();
+                                    ui.picker = null;
+                                },
+                                '\r', '\n' => if (value.selectedId()) |id| {
+                                    try session.selectWindow(id);
+                                    value.deinit();
+                                    ui.picker = null;
+                                    layout_changed = true;
+                                },
+                                0x7f, 0x08 => value.backspace(session),
+                                0x0e => value.move(1), // Ctrl-n
+                                0x10 => value.move(-1), // Ctrl-p
+                                else => if (byte >= 0x20 and byte < 0x7f) value.append(byte, session) catch {},
+                            }
+                            redraw = true;
+                            continue;
+                        }
+                        if (ui.renaming) {
+                            if (byte == '\r' or byte == '\n') {
+                                try setWindowName(session, ui.rename_buffer[0..ui.rename_length]);
+                                ui.renaming = false;
+                            } else if (byte == 0x1b or byte == 0x03) {
+                                // Escape and Ctrl-c cancel rename mode without changing
+                                // the existing window name.
+                                ui.renaming = false;
+                            } else if ((byte == 0x7f or byte == 0x08) and ui.rename_length > 0) {
+                                ui.rename_length -= 1;
+                            } else if (byte >= 0x20 and byte < 0x7f and ui.rename_length < ui.rename_buffer.len - 1) {
+                                ui.rename_buffer[ui.rename_length] = byte;
+                                ui.rename_length += 1;
+                            }
+                            redraw = true;
+                            continue;
+                        }
+                        if (ui.scrolling) {
+                            const window = session.active();
+                            const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
+                            const handle = pane.handle orelse continue;
+                            const previous_offset = ui.scroll_offset;
+                            switch (byte) {
+                                0x15 => ui.scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2)))), // Ctrl-u
+                                0x04 => ui.scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2))), // Ctrl-d
+                                'k' => ui.scroll_offset = handle.scroll(-1),
+                                'j' => ui.scroll_offset = handle.scroll(1),
+                                'q', 0x1b, '\r', '\n' => {
+                                    handle.scrollBottom();
+                                    ui.scroll_offset = 0;
+                                    ui.scrolling = false;
+                                },
+                                else => {},
+                            }
+                            if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
+                            redraw = true;
+                            continue;
+                        }
+                        if (!ui.prefix_pending) {
+                            if (byte == config.prefix) {
+                                ui.prefix_pending = true;
+                            } else {
+                                try writeFocused(session, &.{byte});
+                            }
+                            continue;
+                        }
+                        ui.prefix_pending = false;
+                        if (byte == config.prefix) {
+                            try writeFocused(session, &.{byte});
+                        } else switch (byte) {
+                            'd' => {
+                                try self.clientDisconnected(disconnect_policy == .retain_session);
+                            },
+                            'c' => {
+                                var name: [32]u8 = undefined;
+                                const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
+                                const id = createWindow(session, shell, size, value) catch continue;
+                                try session.selectWindow(id);
+                                layout_changed = true;
+                            },
+                            'n' => {
+                                try session.nextWindow(1);
+                                layout_changed = true;
+                            },
+                            'p' => {
+                                try session.nextWindow(-1);
+                                layout_changed = true;
+                            },
+                            ',' => {
+                                ui.renaming = true;
+                                ui.rename_length = 0;
+                                redraw = true;
+                            },
+                            'w' => {
+                                ui.picker = modal.Picker.init(allocator, session);
+                                redraw = true;
+                            },
+                            '[' => {
+                                const window = session.active();
+                                const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
+                                const handle = pane.handle orelse continue;
+                                ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
+                                ui.scrolling = true;
+                                redraw = true;
+                            },
+                            'v', 's' => {
+                                const window = session.active();
+                                const pane = window.splitFocused(if (byte == 'v') .vertical else .horizontal) catch continue;
+                                const handle = pane_mod.Handle.spawn(shell, 1, 1) catch {
+                                    _ = window.removePane(pane);
+                                    continue;
+                                };
+                                window.attachHandle(pane, handle) catch {
+                                    var owned = handle;
+                                    owned.deinit();
+                                    _ = window.removePane(pane);
+                                    continue;
+                                };
+                                try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (byte == 'v') .vertical else .horizontal });
+                                layout_changed = true;
+                            },
+                            'o' => {
+                                const window = session.active();
+                                const previous = window.focused_pane;
+                                window.focusNext();
+                                if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                                redraw = true;
+                            },
+                            'h', 'j', 'k', 'l' => {
+                                const window = session.active();
+                                const previous = window.focused_pane;
+                                const direction: window_mod.Direction = switch (byte) {
+                                    'h' => .left,
+                                    'j' => .down,
+                                    'k' => .up,
+                                    'l' => .right,
+                                    else => unreachable,
+                                };
+                                window.focusDirection(direction);
+                                if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                                redraw = true;
+                            },
+                            'x' => {
+                                const window = session.active();
+                                if (window.focused_pane) |pane| {
+                                    if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
+                                }
+                                layout_changed = true;
+                            },
+                            else => {},
+                        }
+                        if (self.shouldStop() or !attachment_slot.attached()) break;
+                    }
+                }
+            }
+
+            // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
+            // stay readable and are picked up by the next poll turn.
+            var drain_budget: usize = 256 * 1024;
+            for (poll_fds.items, targets.items) |poll_fd, maybe_target| {
+                if (poll_fd.revents == 0 or drain_budget == 0) continue;
+                const target: PollTarget = maybe_target orelse continue;
+                const window = &(session.windows[target.window] orelse continue);
+                const pane = window.panes.getPtr(target.pane) orelse continue;
+                const handle = pane.handle orelse continue;
+                if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch {};
+                // One bounded VT write per pane per poll turn gives stdin and
+                // other panes a scheduling point even while a command floods us.
+                switch (handle.drain()) {
+                    .bytes => |count| {
+                        drain_budget -= @min(count, drain_budget);
+                        if (target.window == session.active_window) redraw = true;
+                    },
+                    .would_block, .eof, .failed => {},
+                }
+            }
+
+            self.resetClosedPanes();
+            const closed = &self.closed_panes;
+            for (&session.windows, 0..) |*maybe_window, window_index| {
+                if (maybe_window.*) |*window| {
+                    var iterator = window.panes.iterator();
+                    while (iterator.next()) |entry| {
+                        if (entry.value_ptr.handle) |handle| {
+                            if (handle.exited()) try closed.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                        }
+                    }
+                }
+            }
+            for (closed.items) |target| {
+                const window = &(session.windows[target.window] orelse continue);
+                if (ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane) ui.scrolling = false;
+                if (window.removePane(target.pane)) {
+                    try session.record(.pane_process_exited, .{ .window = target.window, .pane = target.pane }, .none);
+                    try session.record(.pane_closed, .{ .window = target.window, .pane = target.pane }, .none);
+                }
+                layout_changed = true;
+            }
+            for (&session.windows, 0..) |*maybe_window, index| {
+                if (maybe_window.*) |*window| {
+                    if (window.paneCount() == 0) try session.closeWindow(@intCast(index));
+                }
+            }
+            if (session.openCount() == 0) break;
+
+            const new_size = if (attachment_slot.value) |client| terminalSize(client.resize_fd) catch size else size;
+            if (try self.resize(new_size)) {
+                size = self.size;
+                layout_changed = true;
+            }
+            if (layout_changed) redraw = true;
+            // A detached daemon keeps draining PTYs but has no outer terminal to
+            // present to. Discard presentation dirtiness so it cannot turn into a
+            // render-interval busy loop or a stale output queue.
+            self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or redraw);
+
+            // Present immediately after idle, then coalesce continuous changes into
+            // at most one complete transaction per interval. This is a rate ceiling
+            // under load, not a fixed-rate renderer.
+            // The terminal stream is ordered and cannot retract bytes already
+            // accepted by the kernel. Keep only one complete transaction in
+            // flight; while it drains, retain the newest semantic frame instead
+            // of queueing stale intermediate scroll states.
+            if (self.presentationDue()) {
+                try self.render(
+                    config.pane_active_border,
+                    if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
+                    ui.scrolling,
+                    ui.scroll_offset,
+                    ui.picker,
+                    layout_changed or attachment_slot.takeRedraw(),
+                );
+                self.markPresentedNow();
+            }
+        }
+        // A client detach is distinct from deletion. The current in-process
+        // wrapper still tears down its in-memory state after returning, but it
+        // must not forge a deletion event; the daemon will retain it. Explicit
+        // deletion and last-window shutdown emit this event.
+        if (session.openCount() == 0) try session.record(.session_deleted, .{}, .none);
+    }
 };
+
+fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, size: attachment.Size, name: []const u8) !session_mod.WindowId {
+    const id = try session.createWindow(name);
+    errdefer session.closeWindow(id) catch {};
+    const window = &(session.windows[id].?);
+    const pane = window.focused_pane.?;
+    const handle = try pane_mod.Handle.spawn(shell, size.columns, size.rows);
+    errdefer {
+        var owned = handle;
+        owned.deinit();
+    }
+    try window.attachHandle(pane, handle);
+    return id;
+}
+
+fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
+    const window = session.active();
+    const pane_id = window.focused_pane orelse return;
+    const pane = window.panes.getPtr(pane_id) orelse return;
+    try pane.queueInput(bytes);
+    try session.record(.pane_input_accepted, .{ .window = session.active_window, .pane = pane_id }, .{ .bytes = bytes.len });
+    _ = try pane.flushInput();
+}
+
+fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
+    const window = session.active();
+    @memset(&window.name, 0);
+    const length = @min(name.len, window.name.len - 1);
+    @memcpy(window.name[0..length], name[0..length]);
+    try session.record(.window_renamed, .{ .window = session.active_window }, .{ .window_name = .fromSlice(window.nameSlice()) });
+}
+
+fn terminalSize(fd: c_int) !attachment.Size {
+    var value: c.winsize = undefined;
+    if (c.ioctl(fd, c.TIOCGWINSZ, &value) == -1 or value.ws_col < 3 or value.ws_row < 1) return error.InvalidTerminalSize;
+    return .{ .columns = value.ws_col, .rows = value.ws_row };
+}
 
 fn monotonicMilliseconds() u64 {
     var value: c.timespec = undefined;

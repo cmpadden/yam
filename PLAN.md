@@ -4,7 +4,7 @@ This plan is completed strictly in order. A step is marked **COMPLETE** only
 when its implementation is integrated, tested, committed, and pushed to the
 PR branch. Do not start the next step while the current step is incomplete.
 
-## 1. Server event-loop ownership — IN PROGRESS
+## 1. Server event-loop ownership — COMPLETE
 
 Move all remaining live-loop state and behavior from `runtime.runSession` to
 `server.Server`:
