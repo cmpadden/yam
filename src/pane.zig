@@ -127,11 +127,11 @@ test "pane child receives its Yam session ID" {
     defer pane_frame.deinit();
     var scratch: snapshot.Scratch = .{};
     defer scratch.deinit(std.testing.allocator);
-    _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, &scratch);
+    _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, &scratch, null, 0);
 
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
-    for (pane_frame.cells) |cell| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell));
+    for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
     try std.testing.expect(std.mem.indexOf(u8, text.items, "<" ++ session_id ++ ">") != null);
 }
 

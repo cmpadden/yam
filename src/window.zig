@@ -20,6 +20,8 @@ pub const Pane = struct {
     /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
     pending_input: std.ArrayListUnmanaged(u8) = .empty,
     input_start: usize = 0,
+    applied_columns: u16 = 0,
+    applied_rows: u16 = 0,
     open: bool = false,
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 
@@ -29,6 +31,14 @@ pub const Pane = struct {
         self.snapshot_scratch.deinit(std.heap.c_allocator);
         self.pending_input.deinit(std.heap.c_allocator);
         self.* = .{};
+    }
+
+    pub fn resizeHandle(self: *Pane, columns: u16, rows: u16) !void {
+        if (self.applied_columns == columns and self.applied_rows == rows) return;
+        const handle = self.handle orelse return;
+        try handle.resize(columns, rows);
+        self.applied_columns = columns;
+        self.applied_rows = rows;
     }
 
     pub fn ensureRenderFrame(self: *Pane, columns: usize, rows: usize) !*frame.Frame {

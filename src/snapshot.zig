@@ -24,7 +24,7 @@ pub const Scratch = struct {
 /// Update a persistent pane-local frame from libghostty's dirty viewport rows.
 /// The C cache owns the stateful libghostty render objects; all graphemes are
 /// copied into the pane frame before the bridge buffers are reused.
-pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *frame.Frame, scratch: *Scratch) !bool {
+pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *frame.Frame, scratch: *Scratch, damage: ?*frame.Damage, destination_y: usize) !bool {
     const allocator = pane_frame.allocator;
     if (pane_frame.width == 0 or pane_frame.height == 0) return false;
     if (pane_frame.width > std.math.maxInt(u16) or pane_frame.height > std.math.maxInt(u16)) return error.PaneTooLarge;
@@ -52,6 +52,8 @@ pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *fr
     for (0..pane_frame.height) |y| {
         if (scratch.dirty_rows.items[y] == 0) continue;
         changed = true;
+        pane_frame.clearRow(y);
+        if (damage) |dirty| dirty.mark(destination_y + y);
         for (0..pane_frame.width) |x| {
             const source = scratch.cells.items[y * pane_frame.width + x];
             const start: usize = source.grapheme_offset;
@@ -70,9 +72,6 @@ pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *fr
             });
         }
     }
-    // Incremental row replacement appends into the owned grapheme arena.
-    // Compact periodically so a busy long-lived pane stays memory-bounded.
-    if (pane_frame.grapheme_bytes.items.len > cell_count * 32) try pane_frame.compact();
     return changed;
 }
 

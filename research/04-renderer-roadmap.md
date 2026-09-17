@@ -30,37 +30,38 @@ newer than it is.
 - [x] Define a C-compatible semantic cell snapshot boundary.
 - [ ] Test extraction against text, styled blanks, palette/RGB colors, wide
   characters, and combining graphemes.
-- [ ] Preserve whole UTF-8 grapheme clusters in owned memory; the current
-  bridge intentionally records only the base codepoint.
+- [x] Preserve whole UTF-8 grapheme clusters in owned row-local memory.
 
 ### R2 — compose a desired outer frame
 
 - [x] Define an owned Zig `Frame`, semantic `Color`, `Style`, default blank,
   and wide-tail model.
 - [x] Define clipped pane-to-outer-frame blitting and changed spans.
-- [ ] Give every live pane a snapshot/frame and map only dirty libghostty rows
+- [x] Give every live pane a snapshot/frame and map only dirty libghostty rows
   into an outer `desired_frame`.
-- [ ] Compose separators, labels, exit status, and cursor into that same frame.
-- [ ] Invalidate exact UI rectangles when overlays appear/disappear.
+- [x] Compose separators and overlays into that same frame, with cursor state
+  serialized after cell presentation.
+- [x] Invalidate overlay rows when overlays appear/disappear.
 
 ### R3 — serialize a diff, not terminal state
 
-- [ ] Turn changed cells into style-compatible spans.
-- [ ] Emit only necessary cursor movement and SGR transitions.
-- [ ] Preserve default, ANSI 16, indexed 256, and RGB colors without early
+- [x] Turn changed cells into style-compatible spans on damaged rows.
+- [x] Retain SGR state across changed spans and avoid redundant default resets.
+- [x] Preserve default, ANSI 16, indexed 256, and RGB colors without early
   palette resolution.
-- [ ] Correctly serialize styled blank cells and reset stale attributes.
-- [ ] Treat a wide glyph plus its tail as one atomic output unit.
-- [ ] Serialize complete UTF-8 grapheme clusters.
-- [ ] Place/show/hide the physical cursor after all cells and overlays.
+- [x] Correctly serialize styled blank cells and reset stale attributes.
+- [x] Treat a wide glyph plus its tail as one atomic output unit.
+- [x] Serialize complete UTF-8 grapheme clusters.
+- [x] Place/show/hide the physical cursor after all cells and overlays.
 
 ### R4 — reliable outer-terminal I/O
 
-- [ ] Make stdout nonblocking.
-- [ ] Maintain a bounded byte queue with explicit partial-write offsets.
-- [ ] Poll stdin, pane PTYs, and outer stdout writability in one event loop.
-- [ ] Coalesce an obsolete pending diff into the newest desired frame.
-- [ ] Keep `presented_frame` synchronized with only fully emitted spans.
+- [x] Make stdout nonblocking.
+- [x] Maintain a bounded byte queue with explicit partial-write offsets.
+- [x] Poll stdin, pane PTYs, and outer stdout writability in one event loop.
+- [x] Coalesce an obsolete pending diff into the newest desired frame.
+- [x] Keep only one queued presentation transaction and detach on failed
+  delivery, forcing a full redraw for the next attachment.
 - [ ] Use synchronized updates when available, with a conservative fallback.
 
 ### R5 — capabilities and policy
@@ -73,7 +74,7 @@ newer than it is.
 
 ### R6 — regressions and measurement
 
-- [ ] Unit-test frame composition, span segmentation, color serialization,
+- [x] Unit-test frame composition, span segmentation, color serialization,
   styled blank replacement, wide cells, and overlay restoration.
 - [ ] PTY integration tests: child exit, resize, focus, label selection, close.
 - [ ] Record bytes written and render latency per event-loop turn.
@@ -83,7 +84,10 @@ newer than it is.
 
 ## Current state
 
-The prototype has libghostty per pane, semantic indexed color emission, dirty
-row repainting, synchronized-update sequences, and child lifecycle handling.
-It still directly emits ANSI while walking libghostty render state. That means
-R2–R4 remain the essential architectural replacement, not optional polish.
+The renderer now retains pane-local semantic frames, propagates libghostty
+row damage through incremental outer-frame composition, stores graphemes in
+replaceable row-local arenas, and scans only damaged rows during ANSI output.
+A correctness-first full redraw remains available for attach, resize, and
+layout changes. Remaining work is primarily terminal capability policy,
+synchronized-update support, broader PTY/visual regressions, and end-to-end
+latency instrumentation.

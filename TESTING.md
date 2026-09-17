@@ -31,9 +31,11 @@ The PR gate runs formatting, a Debug build, and this full target on Linux.
 
 ## Performance benchmarks
 
-Run `zig build benchmark` to measure the common hot paths in `ReleaseFast`:
-protocol resize framing, in-memory journal append, an eight-pane relayout, and
-a single-cell ANSI diff on a 120×40 frame. It also measures two end-to-end
+Run `zig build benchmark` measures common hot paths in `ReleaseFast`: protocol
+resize framing, in-memory journal append, an eight-pane relayout, a full-frame
+single-cell ANSI scan, the same diff constrained to one dirty row, and the
+incremental row compose/diff/commit pipeline on a 120×40 frame. It also
+measures two end-to-end
 daemon lifecycle paths: **startup to ready** covers daemon construction,
 listener/metadata setup, first PTY/libghostty startup, and an authoritative
 ping; **attach handshake** covers a socket connection, valid attach frame, and

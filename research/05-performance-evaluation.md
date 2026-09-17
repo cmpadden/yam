@@ -6,8 +6,8 @@ Yam's ownership model is sound: one durable server owns PTYs and terminal
 state, one compositor owns the outer terminal, socket clients are replaceable,
 and bounded output prevents a slow client from growing daemon memory without
 limit. The unacceptable performance is not caused by the daemon/client split
-itself. It comes from doing fine-grained durable work on input and discarding
-dirty-region information before presentation.
+itself. The initial unacceptable behavior came from doing fine-grained durable
+work on input and discarding dirty-region information before presentation.
 
 Two immediate hot-path problems were addressed with this evaluation:
 
@@ -19,10 +19,11 @@ Two immediate hot-path problems were addressed with this evaluation:
    every rendered pane allocated and freed a full cell array, grapheme buffer,
    and dirty-row array on every frame.
 
-These changes remove pathological constant factors, but the renderer remains
-O(terminal cells) for every presentation. The next architectural milestone
-should be an incremental dirty-region compositor, followed by a persistent or
-batched journal writer.
+Those changes removed pathological constant factors. A subsequent renderer
+pass now propagates row damage through composition and ANSI serialization,
+uses row-local grapheme arenas, and retains a full-frame correctness fallback.
+Persistent or batched journal writing remains the next unrelated hot-path
+architecture milestone.
 
 ## Measurements
 
@@ -43,11 +44,18 @@ single CI sample is insufficient. The startup benchmark was corrected so
 teardown is no longer charged to startup.
 
 The table is also evidence of a measurement gap: protocol and layout are not
-current bottlenecks. The ANSI result scans all 4,800 cells to find one change,
-but the benchmark does not include libghostty extraction, pane-to-outer frame
+current bottlenecks. The original ANSI result scanned all 4,800 cells to find
+one change, but did not include libghostty extraction, pane-to-outer frame
 composition, socket framing, kernel writes, terminal parsing, or durable
-journaling. The reported 86 ns journal number measures only an in-memory
-append, whereas production events perform filesystem I/O.
+journaling. The reported journal number measures only an in-memory append,
+whereas production events perform filesystem I/O.
+
+After row-damage propagation, a local 120×40 ReleaseFast comparison measured
+approximately 17.7 us for the retained full-scan reference, 0.51 us for the
+same one-cell diff constrained to its dirty row, and 1.3 us for row
+composition, diff serialization, and presented-frame commit together. These
+remain machine-local comparative figures; extraction and transport phases are
+still absent.
 
 ## Hot-path analysis
 
@@ -91,36 +99,22 @@ libghostty types inside this adapter.
 
 ### Composition and ANSI generation
 
-Dirty rows are captured into persistent pane frames, but that information is
-then discarded. Every render currently:
+At the time of the initial evaluation, dirty rows were captured into persistent
+pane frames and then discarded: every render cleared and rebuilt the desired
+frame, scanned every outer cell, and recopied all graphemes.
 
-1. clears the complete desired outer frame;
-2. blits every cell of every visible pane;
-3. redraws all separators and overlays;
-4. scans every outer cell against the presented frame;
-5. copies all current graphemes into a new frame arena;
-6. emits the title even when it did not change.
+The implemented design now carries a row-damage map from snapshot extraction
+through base restoration, overlay composition, ANSI comparison, and presented
+frame commit. Graphemes live in replaceable row-local arenas; previous overlay
+rows are restored before current overlays are applied; title output is tracked
+independently; and adjacent changed spans retain ANSI style state. Attach,
+resize, and layout changes still use the full-frame fallback.
 
-This is O(width × height) CPU and memory traffic for a one-cell cursor or prompt
-change. At 120×40 the diff scan alone is about 20 us; larger terminals and
-multiple high-refresh panes magnify extraction and composition costs.
-
-Recommended design:
-
-- Propagate pane dirty row spans through composition into outer dirty spans.
-- Recompose only affected pane rows, plus overlay intersections.
-- Track overlay damage explicitly: removing or moving an overlay dirties both
-  its old and new rectangles.
-- Compare and serialize only dirty outer spans.
-- Track cursor and title as independent presentation state.
-- Preserve a full-frame fallback for attach, resize, uncertain VT state, and
-  recovery.
-- Coalesce adjacent runs with the same style and avoid unconditional SGR reset
-  where terminal state is known.
-
-A practical intermediate step is row-level damage rather than arbitrary
-rectangles. Terminal updates and libghostty's API are naturally row-oriented,
-and a row bitset is cheap and straightforward to test.
+The granularity deliberately remains whole rows. This matches libghostty's
+native dirty reporting, makes overlay restoration explicit, and avoids the
+complexity of arbitrary rectangle normalization. Finer cell spans would save
+some composition work but should be attempted only if row-level measurements
+show a meaningful remaining cost.
 
 ### Event loop and scaling
 
@@ -202,10 +196,11 @@ against those SLOs rather than isolated ns/op figures.
 - Reuse per-pane snapshot extraction buffers.
 - Correct startup benchmark timing.
 
-### P1 — next
+### P1 — in progress
 
-- Add end-to-end input and render-pipeline benchmarks.
-- Carry dirty-row information from snapshot through compositor and ANSI output.
+- [x] Add full-scan, dirty-row, and incremental semantic render-pipeline benchmarks.
+- [x] Carry dirty-row information from snapshot through compositor and ANSI output.
+- [ ] Add PTY/libghostty extraction and socket-client phases to the render benchmark.
 - Make durable logging persistent/buffered and remove input telemetry from the
   reconstructive event stream.
 - Add partial-write queues and cursor-based protocol receive buffers.
@@ -214,10 +209,11 @@ against those SLOs rather than isolated ns/op figures.
 ### P2
 
 - One-pass C snapshot extraction with adapter-owned buffers.
-- Row-oriented frame storage/arenas so replacing a row does not append forever
-  or require whole-frame compaction.
+- [x] Row-oriented frame storage/arenas so replacing a row does not append
+  forever or require whole-frame compaction.
 - Geometry-aware output chunking and negotiated transport limits.
-- Profile-guided ANSI style transition optimization.
+- [x] Retain ANSI style state across changed spans; continue optimizing only
+  when profiles justify more complex transition generation.
 
 ### P3 — only after measurement
 

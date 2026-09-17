@@ -64,26 +64,38 @@ pub const Frame = struct {
     width: usize,
     height: usize,
     cells: []Cell,
-    grapheme_bytes: std.ArrayListUnmanaged(u8) = .empty,
+    /// Row-local arenas make replacement proportional to dirty rows without
+    /// increasing the per-cell representation. Callers resolve a grapheme with
+    /// the cell's row, which is already known while composing or serializing.
+    grapheme_rows: []std.ArrayListUnmanaged(u8),
 
     pub fn init(allocator: std.mem.Allocator, width: usize, height: usize) !Frame {
+        if (height > std.math.maxInt(u32)) return error.FrameTooTall;
         const cells = try allocator.alloc(Cell, width * height);
+        errdefer allocator.free(cells);
         @memset(cells, Cell{});
-        return .{ .allocator = allocator, .width = width, .height = height, .cells = cells };
+        const grapheme_rows = try allocator.alloc(std.ArrayListUnmanaged(u8), height);
+        @memset(grapheme_rows, .empty);
+        return .{ .allocator = allocator, .width = width, .height = height, .cells = cells, .grapheme_rows = grapheme_rows };
     }
 
     pub fn deinit(self: *Frame) void {
         self.allocator.free(self.cells);
-        self.grapheme_bytes.deinit(self.allocator);
+        for (self.grapheme_rows) |*row| row.deinit(self.allocator);
+        self.allocator.free(self.grapheme_rows);
         self.* = undefined;
     }
 
-    /// Reset presentation cells and reclaim all old grapheme storage. This is
-    /// appropriate when rebuilding a complete desired frame; incremental
-    /// composition should preserve unchanged cells and append only new text.
     pub fn clear(self: *Frame) void {
         @memset(self.cells, Cell{});
-        self.grapheme_bytes.clearRetainingCapacity();
+        for (self.grapheme_rows) |*row| row.clearRetainingCapacity();
+    }
+
+    /// Replace one semantic row while retaining its storage capacity.
+    pub fn clearRow(self: *Frame, y: usize) void {
+        std.debug.assert(y < self.height);
+        @memset(self.cells[y * self.width .. (y + 1) * self.width], Cell{});
+        self.grapheme_rows[y].clearRetainingCapacity();
     }
 
     pub fn cell(self: *const Frame, x: usize, y: usize) *const Cell {
@@ -91,11 +103,12 @@ pub const Frame = struct {
         return &self.cells[y * self.width + x];
     }
 
-    pub fn grapheme(self: *const Frame, value: Cell) []const u8 {
+    pub fn grapheme(self: *const Frame, value: Cell, y: usize) []const u8 {
+        if (value.grapheme.len == 0) return "";
         const start: usize = value.grapheme.offset;
         const end = start + value.grapheme.len;
-        std.debug.assert(end <= self.grapheme_bytes.items.len);
-        return self.grapheme_bytes.items[start..end];
+        std.debug.assert(y < self.grapheme_rows.len and end <= self.grapheme_rows[y].items.len);
+        return self.grapheme_rows[y].items[start..end];
     }
 
     /// Set a cell from a caller-owned UTF-8 grapheme. It is copied into this
@@ -103,11 +116,14 @@ pub const Frame = struct {
     /// libghostty extraction boundary.
     pub fn set(self: *Frame, x: usize, y: usize, grapheme_bytes: []const u8, kind: CellKind, style: Style) !void {
         std.debug.assert(x < self.width and y < self.height);
-        if (grapheme_bytes.len > std.math.maxInt(u32) or self.grapheme_bytes.items.len > std.math.maxInt(u32)) {
+        const row = &self.grapheme_rows[y];
+        if (grapheme_bytes.len > std.math.maxInt(u32) or row.items.len > std.math.maxInt(u32) or
+            grapheme_bytes.len > std.math.maxInt(u32) - row.items.len)
+        {
             return error.GraphemeArenaTooLarge;
         }
-        const offset: u32 = @intCast(self.grapheme_bytes.items.len);
-        try self.grapheme_bytes.appendSlice(self.allocator, grapheme_bytes);
+        const offset: u32 = @intCast(row.items.len);
+        try row.appendSlice(self.allocator, grapheme_bytes);
         self.cells[y * self.width + x] = .{
             .grapheme = .{ .offset = offset, .len = @intCast(grapheme_bytes.len) },
             .kind = kind,
@@ -115,30 +131,14 @@ pub const Frame = struct {
         };
     }
 
-    /// Reclaim superseded incremental graphemes while preserving every current
-    /// cell. This keeps long-lived dirty-row pane frames memory-bounded.
-    pub fn compact(self: *Frame) !void {
-        var bytes: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer bytes.deinit(self.allocator);
-        for (self.cells) |*current| {
-            const text = self.grapheme(current.*);
-            if (bytes.items.len > std.math.maxInt(u32) or text.len > std.math.maxInt(u32)) return error.GraphemeArenaTooLarge;
-            const offset: u32 = @intCast(bytes.items.len);
-            try bytes.appendSlice(self.allocator, text);
-            current.grapheme = .{ .offset = offset, .len = @intCast(text.len) };
-        }
-        self.grapheme_bytes.deinit(self.allocator);
-        self.grapheme_bytes = bytes;
-    }
-
     pub fn setBlank(self: *Frame, x: usize, y: usize, style: Style) void {
         std.debug.assert(x < self.width and y < self.height);
         self.cells[y * self.width + x] = .{ .style = style };
     }
 
-    pub fn cellEql(self: *const Frame, other: *const Frame, a: Cell, b: Cell) bool {
+    pub fn cellEql(self: *const Frame, other: *const Frame, a: Cell, b: Cell, y: usize) bool {
         return a.kind == b.kind and std.meta.eql(a.style, b.style) and
-            std.mem.eql(u8, self.grapheme(a), other.grapheme(b));
+            std.mem.eql(u8, self.grapheme(a, y), other.grapheme(b, y));
     }
 
     /// Copy pane-local source cells into the outer frame. Graphemes are copied
@@ -146,15 +146,68 @@ pub const Frame = struct {
     /// composition boundary.
     pub fn blit(self: *Frame, destination: Rect, source: *const Frame, source_rect: Rect) !void {
         const rows = @min(destination.height, source_rect.height);
-        const columns = @min(destination.width, source_rect.width);
-        for (0..rows) |row| {
-            if (destination.y + row >= self.height or source_rect.y + row >= source.height) break;
-            for (0..columns) |column| {
-                if (destination.x + column >= self.width or source_rect.x + column >= source.width) break;
-                const source_cell = source.cell(source_rect.x + column, source_rect.y + row).*;
-                try self.set(destination.x + column, destination.y + row, source.grapheme(source_cell), source_cell.kind, source_cell.style);
-            }
+        for (0..rows) |row| try self.blitRow(destination, source, source_rect, row);
+    }
+
+    pub fn copyDamagedFrom(self: *Frame, source: *const Frame, damage: *const Damage) !void {
+        std.debug.assert(self.width == source.width and self.height == source.height and self.height == damage.rows.len);
+        const bounds = Rect{ .x = 0, .y = 0, .width = self.width, .height = self.height };
+        for (damage.rows, 0..) |dirty, y| {
+            if (dirty == 0) continue;
+            self.clearRow(y);
+            try self.blitRow(bounds, source, bounds, y);
         }
+    }
+
+    pub fn blitRow(self: *Frame, destination: Rect, source: *const Frame, source_rect: Rect, row: usize) !void {
+        if (row >= destination.height or row >= source_rect.height or destination.y + row >= self.height or source_rect.y + row >= source.height) return;
+        const columns = @min(destination.width, source_rect.width);
+        for (0..columns) |column| {
+            if (destination.x + column >= self.width or source_rect.x + column >= source.width) break;
+            const source_cell = source.cell(source_rect.x + column, source_rect.y + row).*;
+            try self.set(destination.x + column, destination.y + row, source.grapheme(source_cell, source_rect.y + row), source_cell.kind, source_cell.style);
+        }
+    }
+};
+
+/// Row-oriented presentation damage. Terminal extraction is row-oriented too,
+/// and a byte per row keeps merging and iteration cheaper than general region
+/// normalization while supporting exact overlay restoration.
+pub const Damage = struct {
+    allocator: std.mem.Allocator,
+    rows: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, height: usize) !Damage {
+        const rows = try allocator.alloc(u8, height);
+        @memset(rows, 0);
+        return .{ .allocator = allocator, .rows = rows };
+    }
+
+    pub fn deinit(self: *Damage) void {
+        self.allocator.free(self.rows);
+        self.* = undefined;
+    }
+
+    pub fn clear(self: *Damage) void {
+        @memset(self.rows, 0);
+    }
+
+    pub fn mark(self: *Damage, y: usize) void {
+        if (y < self.rows.len) self.rows[y] = 1;
+    }
+
+    pub fn markRange(self: *Damage, y: usize, height: usize) void {
+        const end = @min(self.rows.len, y +| height);
+        if (y < end) @memset(self.rows[y..end], 1);
+    }
+
+    pub fn markAll(self: *Damage) void {
+        @memset(self.rows, 1);
+    }
+
+    pub fn merge(self: *Damage, other: *const Damage) void {
+        std.debug.assert(self.rows.len == other.rows.len);
+        for (self.rows, other.rows) |*destination, source| destination.* |= source;
     }
 };
 
@@ -169,13 +222,13 @@ pub fn changedSpans(previous: *const Frame, next: *const Frame, dirty: Rect, con
     for (dirty.y..max_y) |y| {
         var x = dirty.x;
         while (x < max_x) {
-            if (previous.cellEql(next, previous.cell(x, y).*, next.cell(x, y).*)) {
+            if (previous.cellEql(next, previous.cell(x, y).*, next.cell(x, y).*, y)) {
                 x += 1;
                 continue;
             }
             const start = x;
             x += 1;
-            while (x < max_x and !previous.cellEql(next, previous.cell(x, y).*, next.cell(x, y).*)) : (x += 1) {}
+            while (x < max_x and !previous.cellEql(next, previous.cell(x, y).*, next.cell(x, y).*, y)) : (x += 1) {}
             emit(context, .{ .x = start, .y = y, .width = x - start });
         }
     }
@@ -191,8 +244,38 @@ test "arbitrary UTF-8 grapheme survives composition" {
     try pane.set(0, 0, grapheme, .text, .{ .foreground = .{ .indexed = 238 } });
     try outer.blit(.{ .x = 2, .y = 0, .width = 2, .height = 1 }, &pane, .{ .x = 0, .y = 0, .width = 2, .height = 1 });
 
-    try std.testing.expectEqualStrings(grapheme, outer.grapheme(outer.cell(2, 0).*));
+    try std.testing.expectEqualStrings(grapheme, outer.grapheme(outer.cell(2, 0).*, 0));
     try std.testing.expectEqual(Color{ .indexed = 238 }, outer.cell(2, 0).style.foreground);
+}
+
+test "clearing one row preserves other row graphemes" {
+    var value = try Frame.init(std.testing.allocator, 2, 2);
+    defer value.deinit();
+    try value.set(0, 0, "top", .text, .{});
+    try value.set(0, 1, "bottom", .text, .{});
+    value.clearRow(0);
+
+    try std.testing.expectEqualStrings("", value.grapheme(value.cell(0, 0).*, 0));
+    try std.testing.expectEqualStrings("bottom", value.grapheme(value.cell(0, 1).*, 1));
+    try std.testing.expectEqual(@as(usize, 0), value.grapheme_rows[0].items.len);
+}
+
+test "copying damage replaces only marked rows" {
+    var source = try Frame.init(std.testing.allocator, 1, 2);
+    defer source.deinit();
+    var destination = try Frame.init(std.testing.allocator, 1, 2);
+    defer destination.deinit();
+    try source.set(0, 0, "new-top", .text, .{});
+    try source.set(0, 1, "new-bottom", .text, .{});
+    try destination.set(0, 0, "old-top", .text, .{});
+    try destination.set(0, 1, "old-bottom", .text, .{});
+    var damage = try Damage.init(std.testing.allocator, 2);
+    defer damage.deinit();
+    damage.mark(1);
+
+    try destination.copyDamagedFrom(&source, &damage);
+    try std.testing.expectEqualStrings("old-top", destination.grapheme(destination.cell(0, 0).*, 0));
+    try std.testing.expectEqualStrings("new-bottom", destination.grapheme(destination.cell(0, 1).*, 1));
 }
 
 test "styled blank is a changed cell" {
