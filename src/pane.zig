@@ -1,14 +1,21 @@
 const std = @import("std");
+const frame = @import("frame.zig");
+const snapshot = @import("snapshot.zig");
 
 const c = @cImport({
     @cInclude("pane_bridge.h");
+    @cInclude("unistd.h");
 });
 
 pub const Handle = struct {
     raw: *c.YamPane,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
-        return .{ .raw = c.yam_pane_create(shell, columns, rows) orelse return error.SpawnFailed };
+        return spawnInSession(shell, columns, rows, null);
+    }
+
+    pub fn spawnInSession(shell: [*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
+        return .{ .raw = c.yam_pane_create(shell, columns, rows, session_id) orelse return error.SpawnFailed };
     }
 
     pub fn deinit(self: *Handle) void {
@@ -102,6 +109,31 @@ pub const DrainResult = union(enum) {
     eof,
     failed,
 };
+
+test "pane child receives its Yam session ID" {
+    const shell = "/bin/sh";
+    const session_id = "test-session-id";
+    var handle = try Handle.spawnInSession(shell, 80, 24, session_id);
+    defer handle.deinit();
+    const command = "printf '<%s>\\n' \"$YAM_SESSION\"\n";
+    try std.testing.expectEqual(command.len, try handle.write(command));
+
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+
+    var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
+    defer pane_frame.deinit();
+    var scratch: snapshot.Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, &scratch);
+
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (pane_frame.cells) |cell| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell));
+    try std.testing.expect(std.mem.indexOf(u8, text.items, "<" ++ session_id ++ ">") != null);
+}
 
 test "pane snapshot is a complete Ghostty snapshot stream" {
     const shell = "/bin/sh";

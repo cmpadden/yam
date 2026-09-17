@@ -7,6 +7,7 @@
 #include <ghostty/vt/modes.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -24,6 +25,52 @@ struct YamPane {
   GhosttyTerminal terminal;
   YamVtRenderCache *render_cache;
 };
+
+typedef struct {
+  char **values;
+  char *session;
+} YamChildEnvironment;
+
+extern char **environ;
+
+static void child_environment_free(YamChildEnvironment *environment) {
+  if (!environment) return;
+  free(environment->session);
+  free(environment->values);
+  *environment = (YamChildEnvironment){0};
+}
+
+// Build the complete child environment before forkpty. The child can then use
+// only async-signal-safe execve instead of mutating libc environment state
+// between fork and exec.
+static bool child_environment_create(const char *session_id,
+                                     YamChildEnvironment *result) {
+  if (!result) return false;
+  *result = (YamChildEnvironment){0};
+  size_t inherited = 0;
+  while (environ && environ[inherited]) inherited++;
+  result->values = calloc(inherited + (session_id ? 2 : 1), sizeof(char *));
+  if (!result->values) return false;
+
+  size_t output = 0;
+  for (size_t index = 0; index < inherited; index++) {
+    if (strncmp(environ[index], "YAM_SESSION=", 12) != 0)
+      result->values[output++] = environ[index];
+  }
+  if (session_id) {
+    const size_t length = strlen(session_id);
+    result->session = malloc(12 + length + 1);
+    if (!result->session) {
+      child_environment_free(result);
+      return false;
+    }
+    memcpy(result->session, "YAM_SESSION=", 12);
+    memcpy(result->session + 12, session_id, length + 1);
+    result->values[output++] = result->session;
+  }
+  result->values[output] = NULL;
+  return true;
+}
 
 ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length) {
   for (;;) {
@@ -87,24 +134,33 @@ static void terminate_and_reap(YamPane *pane) {
   pane->child = 0;
 }
 
-YamPane *yam_pane_create(const char *shell, uint16_t columns, uint16_t rows) {
+YamPane *yam_pane_create(const char *shell, uint16_t columns, uint16_t rows,
+                         const char *session_id) {
   if (!shell || columns == 0 || rows == 0)
     return NULL;
-  YamPane *pane = calloc(1, sizeof(*pane));
-  if (!pane)
+  YamChildEnvironment environment = {0};
+  if (!child_environment_create(session_id, &environment))
     return NULL;
+  YamPane *pane = calloc(1, sizeof(*pane));
+  if (!pane) {
+    child_environment_free(&environment);
+    return NULL;
+  }
   pane->pty_master = -1;
 
   const struct winsize size = {.ws_col = columns, .ws_row = rows};
   pane->child = forkpty(&pane->pty_master, NULL, NULL, &size);
   if (pane->child == -1) {
+    child_environment_free(&environment);
     free(pane);
     return NULL;
   }
   if (pane->child == 0) {
-    execl(shell, shell, "-i", (char *)NULL);
+    char *const arguments[] = {(char *)shell, (char *)"-i", NULL};
+    execve(shell, arguments, environment.values);
     _exit(127);
   }
+  child_environment_free(&environment);
 
   const int flags = fcntl(pane->pty_master, F_GETFL);
   if (flags < 0 ||

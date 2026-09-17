@@ -150,6 +150,10 @@ pub const Server = struct {
     /// updates it before the runtime recomputes pane rectangles and emits its
     /// mandatory full redraw.
     size: attachment.Size,
+    /// Stable durable identity exported to every pane process as YAM_SESSION.
+    /// In-process sessions leave this null and explicitly clear any inherited
+    /// value in the child.
+    session_id: ?[transport.SessionId.length + 1]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, initial_attachment: attachment.Attachment) !Server {
         var value = try initDetached(allocator, initial_attachment.size);
@@ -171,6 +175,18 @@ pub const Server = struct {
         };
         errdefer value.session.deinit();
         return value;
+    }
+
+    pub fn setSessionId(self: *Server, id: transport.SessionId) void {
+        var value: [transport.SessionId.length + 1]u8 = undefined;
+        @memcpy(value[0..transport.SessionId.length], id.slice());
+        value[transport.SessionId.length] = 0;
+        self.session_id = value;
+    }
+
+    fn sessionId(self: *const Server) ?[*:0]const u8 {
+        if (self.session_id) |*value| return value[0..transport.SessionId.length :0].ptr;
+        return null;
     }
 
     pub fn deinit(self: *Server) void {
@@ -612,7 +628,7 @@ pub const Server = struct {
         const ui = &self.ui;
         var size = self.size;
         if (session.openCount() == 0) {
-            const first_window = try createWindow(session, shell, size, "main");
+            const first_window = try createWindow(session, shell, size, "main", self.sessionId());
             try session.selectWindow(first_window);
             self.notifyLifecycle();
         }
@@ -800,7 +816,7 @@ pub const Server = struct {
                             'c' => {
                                 var name: [32]u8 = undefined;
                                 const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
-                                const id = createWindow(session, shell, size, value) catch continue;
+                                const id = createWindow(session, shell, size, value, self.sessionId()) catch continue;
                                 try session.selectWindow(id);
                                 layout_changed = true;
                             },
@@ -832,7 +848,7 @@ pub const Server = struct {
                             'v', 's' => {
                                 const window = session.active();
                                 const pane = window.splitFocused(if (byte == 'v') .vertical else .horizontal) catch continue;
-                                const handle = pane_mod.Handle.spawn(shell, 1, 1) catch {
+                                const handle = pane_mod.Handle.spawnInSession(shell, 1, 1, self.sessionId()) catch {
                                     _ = window.removePane(pane);
                                     continue;
                                 };
@@ -988,12 +1004,12 @@ pub const Server = struct {
     }
 };
 
-fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, size: attachment.Size, name: []const u8) !session_mod.WindowId {
+fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, size: attachment.Size, name: []const u8, session_id: ?[*:0]const u8) !session_mod.WindowId {
     const id = try session.createWindow(name);
     errdefer session.closeWindow(id) catch {};
     const window = &(session.windows[id].?);
     const pane = window.focused_pane.?;
-    const handle = try pane_mod.Handle.spawn(shell, size.columns, size.rows);
+    const handle = try pane_mod.Handle.spawnInSession(shell, size.columns, size.rows, session_id);
     errdefer {
         var owned = handle;
         owned.deinit();
@@ -1081,7 +1097,7 @@ test "server relayout applies split geometry to both pane PTYs" {
         .size = .{ .columns = 80, .rows = 24 },
     });
     defer server.deinit();
-    const window_id = try createWindow(&server.session, shell.ptr, server.size, "main");
+    const window_id = try createWindow(&server.session, shell.ptr, server.size, "main", null);
     try server.session.selectWindow(window_id);
     const window = server.session.active();
     const new_pane = try window.splitFocused(.vertical);
