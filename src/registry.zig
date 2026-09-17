@@ -58,6 +58,18 @@ pub const Record = struct {
     created_unix_seconds: i64,
     window_count: usize,
     attached: bool,
+    name: [63]u8 = [_]u8{0} ** 63,
+    name_len: u8 = 0,
+
+    pub fn setName(self: *Record, value: []const u8) !void {
+        if (value.len == 0 or value.len > self.name.len or std.mem.indexOfAny(u8, value, "\n\r\t") != null) return error.InvalidSessionName;
+        @memcpy(self.name[0..value.len], value);
+        self.name_len = @intCast(value.len);
+    }
+
+    pub fn nameSlice(self: *const Record) []const u8 {
+        return self.name[0..self.name_len];
+    }
 
     pub fn current(id: transport.SessionId, window_count: usize, attached: bool) Record {
         return .{
@@ -70,7 +82,7 @@ pub const Record = struct {
     }
 
     pub fn format(self: Record, destination: []u8) ![]const u8 {
-        return std.fmt.bufPrint(destination, "version=1\nid={s}\npid={d}\ncreated_unix_seconds={d}\nwindow_count={d}\nattached={d}\n", .{ self.id.slice(), self.pid, self.created_unix_seconds, self.window_count, @intFromBool(self.attached) });
+        return std.fmt.bufPrint(destination, "version=1\nid={s}\nname={s}\npid={d}\ncreated_unix_seconds={d}\nwindow_count={d}\nattached={d}\n", .{ self.id.slice(), self.nameSlice(), self.pid, self.created_unix_seconds, self.window_count, @intFromBool(self.attached) });
     }
 };
 
@@ -94,6 +106,7 @@ pub fn parse(bytes: []const u8) !Record {
     var created: ?i64 = null;
     var windows: ?usize = null;
     var attached: ?bool = null;
+    var name: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -108,6 +121,9 @@ pub fn parse(bytes: []const u8) !Record {
             var parsed: transport.SessionId = undefined;
             @memcpy(&parsed.bytes, value);
             id = parsed;
+        } else if (std.mem.eql(u8, key, "name")) {
+            if (name != null) return error.InvalidRegistry;
+            name = value;
         } else if (std.mem.eql(u8, key, "pid")) {
             if (pid != null) return error.InvalidRegistry;
             pid = std.fmt.parseInt(c_int, value, 10) catch return error.InvalidRegistry;
@@ -122,8 +138,10 @@ pub fn parse(bytes: []const u8) !Record {
             attached = if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidRegistry;
         }
     }
-    if (version != 1 or id == null or pid == null or created == null or windows == null or attached == null) return error.InvalidRegistry;
-    return .{ .id = id.?, .pid = pid.?, .created_unix_seconds = created.?, .window_count = windows.?, .attached = attached.? };
+    if (version != 1 or id == null or name == null or pid == null or created == null or windows == null or attached == null) return error.InvalidRegistry;
+    var record = Record{ .id = id.?, .pid = pid.?, .created_unix_seconds = created.?, .window_count = windows.?, .attached = attached.? };
+    try record.setName(name.?);
+    return record;
 }
 
 pub fn read(path: [*:0]const u8) !Record {
@@ -206,7 +224,7 @@ test "registry publish read and removal round-trip" {
     // remove a stale interrupted-test artifact before publishing.
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    const record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true };
+    const record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
     try publish(paths.metadataPath().ptr, record);
     const loaded = try read(paths.metadataPath().ptr);
     try std.testing.expectEqual(record.pid, loaded.pid);
@@ -218,9 +236,9 @@ test "registry publish read and removal round-trip" {
 
 test "registry liveness requires failed socket and dead PID before stale" {
     const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
-    const dead = Record{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false };
+    const dead = Record{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
     try std.testing.expectEqual(Liveness.stale, liveness(&paths, dead));
-    const current = Record{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false };
+    const current = Record{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
     try std.testing.expectEqual(Liveness.indeterminate, liveness(&paths, current));
 }
 
@@ -228,7 +246,7 @@ test "registry list discovers a published valid metadata record" {
     const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 42, .created_unix_seconds = 1, .window_count = 1, .attached = false });
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 42, .created_unix_seconds = 1, .window_count = 1, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
     const records = try list(std.testing.allocator, paths.root[0..paths.root_len :0].ptr);
     defer std.testing.allocator.free(records);
     var found = false;
@@ -242,7 +260,7 @@ test "registry discovery removes only a confirmed stale record" {
     const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false });
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
     const records = try discover(std.testing.allocator);
     defer std.testing.allocator.free(records);
     try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
@@ -252,7 +270,7 @@ test "registry discovery preserves an indeterminate record" {
     const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false });
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
     const records = try discover(std.testing.allocator);
     defer std.testing.allocator.free(records);
     try std.testing.expect((try read(paths.metadataPath().ptr)).pid == currentPid());
@@ -267,16 +285,16 @@ test "registry discovery preserves an indeterminate record" {
 
 test "registry parser rejects missing and duplicate required fields" {
     try std.testing.expectError(error.InvalidRegistry, parse("version=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\n"));
-    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nversion=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\npid=42\ncreated_unix_seconds=1\nwindow_count=1\nattached=0\n"));
+    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nversion=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\nname=test\npid=42\ncreated_unix_seconds=1\nwindow_count=1\nattached=0\n"));
 }
 
 test "registry records are small versioned line-oriented metadata" {
     const id = transport.SessionId{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* };
-    const record = Record{ .id = id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true };
+    const record = Record{ .id = id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
     var bytes: [256]u8 = undefined;
     const rendered = try record.format(&bytes);
     try std.testing.expectEqualStrings(
-        "version=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\npid=42\ncreated_unix_seconds=1700000000\nwindow_count=2\nattached=1\n",
+        "version=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\nname=test\npid=42\ncreated_unix_seconds=1700000000\nwindow_count=2\nattached=1\n",
         rendered,
     );
     const parsed = try parse(rendered);

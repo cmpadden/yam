@@ -52,6 +52,13 @@ pub const SessionId = struct {
         return value;
     }
 
+    pub fn parse(value: []const u8) !SessionId {
+        if (!valid(value)) return error.InvalidSessionId;
+        var id: SessionId = undefined;
+        @memcpy(&id.bytes, value);
+        return id;
+    }
+
     pub fn valid(value: []const u8) bool {
         if (value.len != length) return false;
         const punctuation = [_]usize{ 4, 7, 10, 13, 16, 19, 23, 24, 33, 38, 43, 48 };

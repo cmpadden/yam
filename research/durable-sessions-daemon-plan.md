@@ -81,7 +81,7 @@ Implement and test:
   failed authoritative probe and confirmed dead PID; the crashed session is
   not advertised as recoverable.
 
-## 7. Public CLI and event stream — PENDING
+## 7. Public CLI and event stream — IN PROGRESS
 
 Implement:
 

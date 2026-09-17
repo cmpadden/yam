@@ -50,6 +50,20 @@ const InputFilter = struct {
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
 /// exclusively in the daemon.
+pub fn requestDelete(socket_path: [*:0]const u8) !void {
+    var connection = try transport.Connection.connect(socket_path);
+    defer connection.deinit();
+    if (!connection.isSameUser()) return error.ForeignSession;
+    // Delete is an authenticated command on the same attach transport. It has
+    // no terminal presentation requirement, so a tiny valid geometry suffices.
+    try sendAttach(&connection, .{ .columns = 3, .rows = 1 });
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(std.heap.c_allocator);
+    try awaitAccepted(&connection, &received);
+    try send(&connection, .delete, "");
+    try awaitAccepted(&connection, &received);
+}
+
 pub fn run(socket_path: [*:0]const u8) !void {
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();

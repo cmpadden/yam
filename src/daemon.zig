@@ -17,10 +17,19 @@ pub const Daemon = struct {
     listener: transport.Listener,
     server: server_mod.Server,
     created_unix_seconds: i64,
+    name: [63]u8 = [_]u8{0} ** 63,
+    name_len: u8 = 0,
     durability_paths: durability.Paths,
 
     pub fn create(allocator: std.mem.Allocator, size: attachment.Size) !Daemon {
-        const id = try transport.SessionId.generate();
+        return createNamed(allocator, size, "session");
+    }
+
+    pub fn createNamed(allocator: std.mem.Allocator, size: attachment.Size, name: []const u8) !Daemon {
+        return createWithId(allocator, size, try transport.SessionId.generate(), name);
+    }
+
+    pub fn createWithId(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
         const paths = try registry.Paths.init(id);
         var listener = try transport.Listener.create(paths.socketPath().ptr);
         errdefer listener.deinit();
@@ -28,15 +37,23 @@ pub const Daemon = struct {
         var server = try server_mod.Server.initDetached(allocator, size);
         errdefer server.deinit();
         try server.session.journal.enableDurability(durability_paths.eventsPath());
-        const value: Daemon = .{
+        if (name.len == 0 or name.len > 63 or std.mem.indexOfAny(u8, name, "\n\r\t") != null) return error.InvalidSessionName;
+        var value: Daemon = .{
             .paths = paths,
             .listener = listener,
             .server = server,
             .created_unix_seconds = registry.nowUnixSeconds(),
             .durability_paths = durability_paths,
         };
-        try value.publish();
+        @memcpy(value.name[0..name.len], name);
+        value.name_len = @intCast(name.len);
+        const publish_value = value;
+        try publish_value.publish();
         return value;
+    }
+
+    pub fn nameSlice(self: *const Daemon) []const u8 {
+        return self.name[0..self.name_len];
     }
 
     pub fn deinit(self: *Daemon) void {
@@ -96,6 +113,8 @@ pub const Daemon = struct {
             .created_unix_seconds = self.created_unix_seconds,
             .window_count = self.server.session.openCount(),
             .attached = self.server.attachment.attached(),
+            .name = self.name,
+            .name_len = self.name_len,
         });
     }
 };

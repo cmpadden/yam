@@ -30,6 +30,48 @@ zig build run
 
 Run `zig build run` from a real terminal (not redirected or piped). Yam starts one interactive `$SHELL` in a full-screen pane.
 
+### Sessions and events
+
+Yam runs each session in an independent daemon. `Ctrl-a d` detaches the
+terminal client while panes continue running; a later invocation can attach to
+the retained session.
+
+```sh
+# Create and attach a generated-name session, or give it a human-readable name.
+yam session create
+yam session create work
+
+# Show: name, generated durable ID, window count, and attachment state.
+yam sessions list
+
+# Attach or delete by a unique human-readable name, or by the generated ID.
+yam session attach work
+yam session delete work
+
+# Replay the retained canonical event journal.
+yam events <name-or-id>
+yam events --since 42 <name-or-id>
+```
+
+Bare `yam` creates a session when none exist and attaches the only live
+session automatically. When more than one live session exists, use `yam
+sessions list` and `yam session attach <name-or-id>`; the interactive chooser
+is still in progress. Session names must be nonempty, at most 63 bytes, and
+must not contain tabs or newlines. Names need not be unique; use the generated
+ID shown by `yam sessions list` to disambiguate duplicates.
+
+Events are retained under `~/.yam/sessions/<generated-id>/events.log`. They
+record Yam operations and compact non-sensitive details (such as resize
+geometry and accepted input byte counts), never raw terminal input or PTY
+output. `yam events --follow` is planned but not implemented yet.
+
+When invoking through Zig, put Yam arguments after `--`:
+
+```sh
+zig build run -- sessions list
+zig build run -- session create work
+```
+
 ### Current bindings
 
 | Binding | Behavior |
