@@ -4,10 +4,12 @@ const layout = @import("layout.zig");
 const snapshot = @import("snapshot.zig");
 const window_mod = @import("window.zig");
 
-/// Compose the active window into a terminal-sized semantic frame. Inactive
-/// windows are drained by the runtime but never enter this path.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, desired: *frame.Frame) !void {
-    desired.clear();
+/// Incrementally compose the active window. `damage` initially contains rows
+/// occupied by the previous overlay; terminal extraction adds pane rows. Base
+/// content is restored for exactly those rows before the current overlay is
+/// applied and recorded in `overlay_damage` for the next transaction.
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
+    if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
     while (iterator.next()) |pane| {
@@ -15,25 +17,43 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         const handle = pane.handle orelse continue;
         const rect = pane.rect;
         const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
-        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, &pane.snapshot_scratch);
-        try desired.blit(.{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height }, pane_frame, .{ .x = 0, .y = 0, .width = rect.width, .height = rect.height });
+        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, &pane.snapshot_scratch, damage, rect.y);
     }
 
-    const style = frame.Style{ .foreground = .{ .indexed = separator_color } };
+    // Restore damaged rows from pane-local caches. This also removes any old
+    // overlay before the current overlay is painted below.
+    for (damage.rows, 0..) |dirty, y| {
+        if (dirty == 0) continue;
+        desired.clearRow(y);
+        var panes = window.panes.valueIterator();
+        while (panes.next()) |pane| {
+            if (!pane.open or y < pane.rect.y or y >= pane.rect.bottom()) continue;
+            const pane_frame = &(pane.render_frame orelse continue);
+            const destination = frame.Rect{ .x = pane.rect.x, .y = pane.rect.y, .width = pane.rect.width, .height = pane.rect.height };
+            try desired.blitRow(destination, pane_frame, .{ .x = 0, .y = 0, .width = pane.rect.width, .height = pane.rect.height }, y - pane.rect.y);
+        }
+    }
+
+    const separator_style = frame.Style{ .foreground = .{ .indexed = separator_color } };
     for (separators) |separator| {
         const glyph = if (separator.direction == .vertical) "─" else "│";
         for (separator.rect.y..separator.rect.bottom()) |y| {
-            for (separator.rect.x..separator.rect.right()) |x| {
-                try desired.set(x, y, glyph, .text, style);
-            }
+            if (damage.rows[y] == 0) continue;
+            for (separator.rect.x..separator.rect.right()) |x| try desired.set(x, y, glyph, .text, separator_style);
         }
     }
 
     if (rename) |name| {
+        if (desired.height != 0) overlay_damage.mark(desired.height - 1);
+        damage.merge(overlay_damage);
         try composeRename(name, desired);
     } else if (scroll) |status| {
+        if (desired.height != 0) overlay_damage.mark(desired.height - 1);
+        damage.merge(overlay_damage);
         try composeScroll(status, desired);
     } else if (picker) |view| {
+        if (pickerRect(view, desired)) |rect| overlay_damage.markRange(rect.y, rect.height);
+        damage.merge(overlay_damage);
         try composePicker(view, desired);
     }
 }
@@ -76,12 +96,19 @@ pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
     }
 }
 
-fn composePicker(view: PickerView, desired: *frame.Frame) !void {
-    if (desired.width < 12 or desired.height < 5) return;
+fn pickerRect(view: PickerView, desired: *const frame.Frame) ?frame.Rect {
+    if (desired.width < 12 or desired.height < 5) return null;
     const width = @min(desired.width - 4, @max(@as(usize, 30), desired.width * 7 / 10));
     const height = @min(desired.height - 2, @max(@as(usize, 4), view.items.len + 3));
-    const x0 = (desired.width - width) / 2;
-    const y0 = (desired.height - height) / 2;
+    return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
+}
+
+fn composePicker(view: PickerView, desired: *frame.Frame) !void {
+    const rect = pickerRect(view, desired) orelse return;
+    const width = rect.width;
+    const height = rect.height;
+    const x0 = rect.x;
+    const y0 = rect.y;
     // Do not paint an opaque palette background: it conflicts with terminal
     // themes and can expose stale popup geometry during a resize. Text uses
     // the outer terminal's default foreground; only the border is subdued.
@@ -130,6 +157,31 @@ pub fn renameCursorX(name_length: usize, width: usize) usize {
     return @min(rename_label.len + name_length, width - 1);
 }
 
+test "incremental composition restores rows occupied by a removed overlay" {
+    var window = window_mod.Window.init(std.testing.allocator, "main");
+    defer window.deinit();
+    const pane_id = try window.createInitialPane();
+    var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
+    defer separators.deinit(std.testing.allocator);
+    try window.computeRects(.{ .x = 0, .y = 0, .width = 20, .height = 5 }, &separators);
+    const pane = window.panes.getPtr(pane_id).?;
+    pane.render_frame = try frame.Frame.init(std.testing.allocator, 20, 5);
+    try pane.render_frame.?.set(0, 4, "base", .text, .{});
+
+    var desired = try frame.Frame.init(std.testing.allocator, 20, 5);
+    defer desired.deinit();
+    try desired.set(0, 4, "overlay", .text, .{ .inverse = true });
+    var damage = try frame.Damage.init(std.testing.allocator, 5);
+    defer damage.deinit();
+    damage.mark(4);
+    var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
+    defer overlay_damage.deinit();
+
+    try compose(&window, separators.items, 238, null, null, null, &desired, &damage, &overlay_damage, false);
+    try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
+    try std.testing.expect(!desired.cell(0, 4).style.inverse);
+}
+
 test "rename cursor stays within the terminal width" {
     try std.testing.expectEqual(@as(usize, 0), renameCursorX(4, 0));
     try std.testing.expectEqual(@as(usize, 0), renameCursorX(4, 1));
@@ -143,9 +195,9 @@ test "scroll overlay replaces only the bottom row" {
     try desired.set(0, 0, "preserved", .text, .{});
     try composeScroll(.{ .offset = 3, .maximum = 12 }, &desired);
 
-    try std.testing.expectEqualStrings("preserved", desired.grapheme(desired.cell(0, 0).*));
+    try std.testing.expectEqualStrings("preserved", desired.grapheme(desired.cell(0, 0).*, 0));
     try std.testing.expect(desired.cell(0, 2).*.style.inverse);
-    try std.testing.expectEqualStrings("s", desired.grapheme(desired.cell(0, 2).*));
+    try std.testing.expectEqualStrings("s", desired.grapheme(desired.cell(0, 2).*, 2));
 }
 
 test "picker leaves frames smaller than its minimum untouched" {
@@ -153,6 +205,6 @@ test "picker leaves frames smaller than its minimum untouched" {
     defer desired.deinit();
     try desired.set(0, 0, "x", .text, .{});
     try composePicker(.{ .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired);
-    try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(0, 0).*));
-    try std.testing.expectEqual(@as(usize, 1), desired.grapheme_bytes.items.len);
+    try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(0, 0).*, 0));
+    try std.testing.expectEqual(@as(usize, 1), desired.grapheme_rows[0].items.len);
 }

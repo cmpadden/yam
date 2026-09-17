@@ -15,12 +15,13 @@ const c = @cImport({
 });
 
 const hot_path_iterations: u64 = 100_000;
+const render_iterations: u64 = 20_000;
 const lifecycle_iterations: u64 = 20;
 const shell = "/bin/sh";
 
 pub fn main() !void {
     std.debug.print("## Yam performance benchmarks\n\n", .{});
-    std.debug.print("ReleaseFast · {d} hot-path / {d} lifecycle iterations · comparative results only (not a shared-CI latency SLO).\n\n", .{ hot_path_iterations, lifecycle_iterations });
+    std.debug.print("ReleaseFast · {d} hot-path / {d} render-pipeline / {d} lifecycle iterations · comparative results only (not a shared-CI latency SLO).\n\n", .{ hot_path_iterations, render_iterations, lifecycle_iterations });
     std.debug.print("| Benchmark | ns/op | ops/s |\n| --- | ---: | ---: |\n", .{});
 
     try benchmarkDaemonStartup();
@@ -29,6 +30,8 @@ pub fn main() !void {
     try benchmarkJournal();
     try benchmarkRelayout();
     try benchmarkAnsiDiff();
+    try benchmarkAnsiDirtyRow();
+    try benchmarkIncrementalRender();
 }
 
 /// Measures create-to-ready: registry/state setup, listener creation, initial
@@ -138,6 +141,58 @@ fn benchmarkAnsiDiff() !void {
         std.mem.doNotOptimizeAway(output.items.len);
     }
     report("120x40 ANSI single-cell diff", hot_path_iterations, monotonicNanoseconds() - started);
+}
+
+fn benchmarkAnsiDirtyRow() !void {
+    var previous = try frame.Frame.init(std.heap.page_allocator, 120, 40);
+    defer previous.deinit();
+    var next = try frame.Frame.init(std.heap.page_allocator, 120, 40);
+    defer next.deinit();
+    try next.set(60, 20, "x", .text, .{ .foreground = .{ .indexed = 14 } });
+    var damage = try frame.Damage.init(std.heap.page_allocator, 40);
+    defer damage.deinit();
+    damage.mark(20);
+    var output: ansi.Buffer = .empty;
+    defer output.deinit(std.heap.page_allocator);
+
+    const started = monotonicNanoseconds();
+    for (0..hot_path_iterations) |_| {
+        output.clearRetainingCapacity();
+        try ansi.presentDamaged(std.heap.page_allocator, &previous, &next, &damage, &output);
+        std.mem.doNotOptimizeAway(output.items.len);
+    }
+    report("120x40 ANSI single-cell dirty row", hot_path_iterations, monotonicNanoseconds() - started);
+}
+
+/// Measures the incremental semantic path after extraction: replace one pane
+/// row, compose it into the desired frame, diff that row, and commit it to the
+/// presented frame. Alternating content prevents an unchanged fast path.
+fn benchmarkIncrementalRender() !void {
+    const bounds = frame.Rect{ .x = 0, .y = 0, .width = 120, .height = 40 };
+    var pane = try frame.Frame.init(std.heap.page_allocator, 120, 40);
+    defer pane.deinit();
+    var desired = try frame.Frame.init(std.heap.page_allocator, 120, 40);
+    defer desired.deinit();
+    var presented = try frame.Frame.init(std.heap.page_allocator, 120, 40);
+    defer presented.deinit();
+    var damage = try frame.Damage.init(std.heap.page_allocator, 40);
+    defer damage.deinit();
+    damage.mark(20);
+    var output: ansi.Buffer = .empty;
+    defer output.deinit(std.heap.page_allocator);
+
+    const started = monotonicNanoseconds();
+    for (0..render_iterations) |index| {
+        pane.clearRow(20);
+        try pane.set(60, 20, if (index % 2 == 0) "x" else "y", .text, .{ .foreground = .{ .indexed = 14 } });
+        desired.clearRow(20);
+        try desired.blitRow(bounds, &pane, bounds, 20);
+        output.clearRetainingCapacity();
+        try ansi.presentDamaged(std.heap.page_allocator, &presented, &desired, &damage, &output);
+        try presented.copyDamagedFrom(&desired, &damage);
+        std.mem.doNotOptimizeAway(output.items.len);
+    }
+    report("120x40 incremental row compose/present", render_iterations, monotonicNanoseconds() - started);
 }
 
 fn runDaemon(value: *daemon.Daemon) void {

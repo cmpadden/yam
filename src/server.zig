@@ -41,13 +41,26 @@ pub const Presentation = struct {
     separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
     render_bytes: ansi.Buffer = .empty,
     output: output_queue.Queue = .{},
+    damage: frame.Damage,
+    overlay_damage: frame.Damage,
+    title: [window_mod.NameMax]u8 = [_]u8{0} ** window_mod.NameMax,
+    title_len: usize = 0,
+    title_valid: bool = false,
     frame_dirty: bool = false,
     last_render_ms: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, size: attachment.Size) !Presentation {
+        var desired = try frame.Frame.init(allocator, size.columns, size.rows);
+        errdefer desired.deinit();
+        var presented = try frame.Frame.init(allocator, size.columns, size.rows);
+        errdefer presented.deinit();
+        var damage = try frame.Damage.init(allocator, size.rows);
+        errdefer damage.deinit();
         return .{
-            .desired = try frame.Frame.init(allocator, size.columns, size.rows),
-            .presented = try frame.Frame.init(allocator, size.columns, size.rows),
+            .desired = desired,
+            .presented = presented,
+            .damage = damage,
+            .overlay_damage = try frame.Damage.init(allocator, size.rows),
         };
     }
 
@@ -57,15 +70,30 @@ pub const Presentation = struct {
         self.separators.deinit(allocator);
         self.render_bytes.deinit(allocator);
         self.output.deinit(allocator);
+        self.damage.deinit();
+        self.overlay_damage.deinit();
         self.* = undefined;
     }
 
     pub fn resize(self: *Presentation, allocator: std.mem.Allocator, size: attachment.Size) !void {
+        var desired = try frame.Frame.init(allocator, size.columns, size.rows);
+        errdefer desired.deinit();
+        var presented = try frame.Frame.init(allocator, size.columns, size.rows);
+        errdefer presented.deinit();
+        var damage = try frame.Damage.init(allocator, size.rows);
+        errdefer damage.deinit();
+        var overlay_damage = try frame.Damage.init(allocator, size.rows);
+        errdefer overlay_damage.deinit();
+
         self.desired.deinit();
         self.presented.deinit();
-        self.desired = try frame.Frame.init(allocator, size.columns, size.rows);
-        errdefer self.desired.deinit();
-        self.presented = try frame.Frame.init(allocator, size.columns, size.rows);
+        self.damage.deinit();
+        self.overlay_damage.deinit();
+        self.desired = desired;
+        self.presented = presented;
+        self.damage = damage;
+        self.overlay_damage = overlay_damage;
+        self.title_valid = false;
         self.frame_dirty = true;
     }
 };
@@ -556,9 +584,7 @@ pub const Server = struct {
                 const separators = if (index == self.session.active_window) &self.presentation.separators else &scratch;
                 try window.computeRects(.{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, separators);
                 var iterator = window.panes.valueIterator();
-                while (iterator.next()) |pane| {
-                    if (pane.handle) |handle| try handle.resize(pane.rect.width, pane.rect.height);
-                }
+                while (iterator.next()) |pane| try pane.resizeHandle(pane.rect.width, pane.rect.height);
             }
         }
     }
@@ -574,21 +600,32 @@ pub const Server = struct {
             }
             picker_view = .{ .query = value.query.items, .items = picker_items[0..value.match_count] };
         }
-        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, rename, null, picker_view, &self.presentation.desired);
+        var scroll_status: ?compositor.ScrollStatus = null;
         if (scrolling) {
             const window = self.session.active();
             if (window.panes.get(window.focused_pane orelse return)) |pane| {
                 if (pane.handle) |handle| {
-                    if (handle.scrollbar()) |scrollbar| try compositor.composeScroll(.{
+                    if (handle.scrollbar()) |scrollbar| scroll_status = .{
                         .offset = scroll_offset,
                         .maximum = scrollbar.total -| scrollbar.visible_rows,
-                    }, &self.presentation.desired);
+                    };
                 }
             }
         }
+        self.presentation.damage.clear();
+        self.presentation.damage.merge(&self.presentation.overlay_damage);
+        self.presentation.overlay_damage.clear();
+        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, rename, scroll_status, picker_view, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
         self.presentation.render_bytes.clearRetainingCapacity();
-        if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.present(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.render_bytes);
-        try queueTitle(self.session.active(), &self.presentation.render_bytes);
+        if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
+        const active_title = self.session.active().nameSlice();
+        if (!self.presentation.title_valid or !std.mem.eql(u8, self.presentation.title[0..self.presentation.title_len], active_title)) {
+            try queueTitle(self.session.active(), &self.presentation.render_bytes);
+            @memset(&self.presentation.title, 0);
+            @memcpy(self.presentation.title[0..active_title.len], active_title);
+            self.presentation.title_len = active_title.len;
+            self.presentation.title_valid = true;
+        }
         if (rename) |name| {
             var sequence: [48]u8 = undefined;
             const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{
@@ -608,7 +645,7 @@ pub const Server = struct {
         } else {
             try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
         }
-        std.mem.swap(frame.Frame, &self.presentation.desired, &self.presentation.presented);
+        try self.presentation.presented.copyDamagedFrom(&self.presentation.desired, &self.presentation.damage);
     }
 
     /// Runs all live mux work for an in-process attachment. Terminal setup and
