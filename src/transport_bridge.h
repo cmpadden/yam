@@ -18,6 +18,10 @@ bool yam_random_bytes(void *destination, unsigned long length);
 /// Atomically publish an owner-only metadata record at `path`; passing NULL
 /// content removes the record. The caller supplies already-serialized text.
 bool yam_registry_publish(const char *path, const char *content);
+/// Read a small registry record into destination and NUL terminate it.
+/// Returns false for missing, oversized, partial, or unreadable records.
+bool yam_registry_read(const char *path, char *destination,
+                       unsigned long capacity);
 
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);

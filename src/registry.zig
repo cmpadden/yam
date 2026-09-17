@@ -82,10 +82,61 @@ pub fn remove(path: [*:0]const u8) !void {
     if (!c.yam_registry_publish(path, null)) return error.RegistryRemoveFailed;
 }
 
+pub fn parse(bytes: []const u8) !Record {
+    var version: ?u8 = null;
+    var id: ?transport.SessionId = null;
+    var pid: ?c_int = null;
+    var created: ?i64 = null;
+    var windows: ?usize = null;
+    var attached: ?bool = null;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const equals = std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidRegistry;
+        const key = line[0..equals];
+        const value = line[equals + 1 ..];
+        if (std.mem.eql(u8, key, "version")) {
+            if (version != null) return error.InvalidRegistry;
+            version = std.fmt.parseInt(u8, value, 10) catch return error.InvalidRegistry;
+        } else if (std.mem.eql(u8, key, "id")) {
+            if (id != null or value.len != 11 or !std.mem.startsWith(u8, value, "moss-")) return error.InvalidRegistry;
+            var parsed: transport.SessionId = undefined;
+            @memcpy(&parsed.bytes, value);
+            id = parsed;
+        } else if (std.mem.eql(u8, key, "pid")) {
+            if (pid != null) return error.InvalidRegistry;
+            pid = std.fmt.parseInt(c_int, value, 10) catch return error.InvalidRegistry;
+        } else if (std.mem.eql(u8, key, "created_unix_seconds")) {
+            if (created != null) return error.InvalidRegistry;
+            created = std.fmt.parseInt(i64, value, 10) catch return error.InvalidRegistry;
+        } else if (std.mem.eql(u8, key, "window_count")) {
+            if (windows != null) return error.InvalidRegistry;
+            windows = std.fmt.parseInt(usize, value, 10) catch return error.InvalidRegistry;
+        } else if (std.mem.eql(u8, key, "attached")) {
+            if (attached != null) return error.InvalidRegistry;
+            attached = if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidRegistry;
+        }
+    }
+    if (version != 1 or id == null or pid == null or created == null or windows == null or attached == null) return error.InvalidRegistry;
+    return .{ .id = id.?, .pid = pid.?, .created_unix_seconds = created.?, .window_count = windows.?, .attached = attached.? };
+}
+
+pub fn read(path: [*:0]const u8) !Record {
+    var bytes: [512]u8 = undefined;
+    if (!c.yam_registry_read(path, &bytes, bytes.len)) return error.RegistryReadFailed;
+    const length = std.mem.indexOfScalar(u8, &bytes, 0) orelse return error.RegistryReadFailed;
+    return parse(bytes[0..length]);
+}
+
 test "registry paths bind one opaque ID to socket and metadata names" {
     const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
     try std.testing.expect(std.mem.endsWith(u8, paths.socketPath(), "/moss-7f4c91.sock"));
     try std.testing.expect(std.mem.endsWith(u8, paths.metadataPath(), "/moss-7f4c91.meta"));
+}
+
+test "registry parser rejects missing and duplicate required fields" {
+    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nid=moss-7f4c91\n"));
+    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nversion=1\nid=moss-7f4c91\npid=42\ncreated_unix_seconds=1\nwindow_count=1\nattached=0\n"));
 }
 
 test "registry records are small versioned line-oriented metadata" {
@@ -97,4 +148,7 @@ test "registry records are small versioned line-oriented metadata" {
         "version=1\nid=moss-7f4c91\npid=42\ncreated_unix_seconds=1700000000\nwindow_count=2\nattached=1\n",
         rendered,
     );
+    const parsed = try parse(rendered);
+    try std.testing.expectEqual(record.pid, parsed.pid);
+    try std.testing.expect(parsed.attached);
 }

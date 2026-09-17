@@ -104,6 +104,21 @@ bool yam_registry_publish(const char *path, const char *content) {
   return chmod(path, S_IRUSR | S_IWUSR) == 0;
 }
 
+bool yam_registry_read(const char *path, char *destination,
+                       unsigned long capacity) {
+  if (!path || !destination || capacity < 2)
+    return false;
+  const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0)
+    return false;
+  const ssize_t count = read(fd, destination, (size_t)capacity - 1);
+  const bool closed = close(fd) == 0;
+  if (count <= 0 || !closed || (size_t)count == (size_t)capacity - 1)
+    return false;
+  destination[count] = '\0';
+  return true;
+}
+
 bool yam_runtime_root(char *destination, unsigned long capacity) {
   if (!destination || capacity == 0)
     return false;
