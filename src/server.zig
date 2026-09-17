@@ -239,9 +239,17 @@ pub const Server = struct {
         self.attachment.attach(client, &self.presentation.output);
         self.ui.resetForAttach();
         self.size = client.size;
-        try self.presentation.resize(self.allocator, client.size);
-        try self.relayout();
-        if (size_changed) try self.session.record(.resized, .{}, .{ .resize = .{ .columns = self.size.columns, .rows = self.size.rows } });
+        if (size_changed) {
+            try self.presentation.resize(self.allocator, client.size);
+            try self.relayout();
+            try self.session.record(.resized, .{}, .{ .resize = .{ .columns = self.size.columns, .rows = self.size.rows } });
+        } else {
+            // The retained frames and pane geometry already have this size.
+            // Attachment requests a full redraw independently, so rebuilding
+            // all frame/row storage here only adds handshake latency.
+            self.presentation.title_valid = false;
+            self.presentation.frame_dirty = true;
+        }
         try self.session.record(.client_attached, .{}, .none);
         self.notifyLifecycle();
     }
@@ -1162,6 +1170,21 @@ test "detached server accepts its first client" {
     try std.testing.expect(server.attachment.takeRedraw());
     try std.testing.expectEqual(journal.Kind.resized, server.session.journal.events.items[1].kind);
     try std.testing.expectEqual(journal.Kind.client_attached, server.session.journal.events.items[2].kind);
+}
+
+test "same-size attach retains presentation storage and requests redraw" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const desired_cells = server.presentation.desired.cells.ptr;
+    try server.attach(.{
+        .input_fd = 3,
+        .output_fd = 4,
+        .resize_fd = 3,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+
+    try std.testing.expectEqual(desired_cells, server.presentation.desired.cells.ptr);
+    try std.testing.expect(server.attachment.takeRedraw());
 }
 
 test "server accepts only one pending socket handshake" {
