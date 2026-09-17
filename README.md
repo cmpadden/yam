@@ -12,11 +12,17 @@
 Requires Zig 0.16.0 or newer:
 
 ```sh
-zig build
+# interactive
 zig build run
-```
 
-Run `zig build run` from a real terminal (not redirected or piped). Yam starts one interactive `$SHELL` in a full-screen pane.
+# development
+zig build
+zig build test
+zig build benchmark
+
+# release
+zig build -Doptimize=ReleaseFast --prefix ~/.local
+```
 
 ### Sessions
 
