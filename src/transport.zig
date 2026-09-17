@@ -38,16 +38,39 @@ pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {
     return buffer[0..length :0];
 }
 
+/// Sortable UTC timestamp plus UUIDv7-style random identifier:
+/// `YYYY-MM-DDTHH-MM-SS-mmmZ_xxxxxxxx-xxxx-7xxx-8xxx-xxxxxxxxxxxx`.
 pub const SessionId = struct {
-    bytes: [11]u8 = undefined,
+    pub const length = 61;
+    bytes: [length]u8 = undefined,
 
     pub fn generate() !SessionId {
         var value: SessionId = undefined;
-        @memcpy(value.bytes[0..5], "moss-");
-        var random: [3]u8 = undefined;
-        if (!c.yam_random_bytes(&random, random.len)) return error.RandomFailed;
-        _ = try std.fmt.bufPrint(value.bytes[5..], "{x:0>2}{x:0>2}{x:0>2}", .{ random[0], random[1], random[2] });
+        var terminated: [length + 1]u8 = undefined;
+        if (!c.yam_session_id_generate(&terminated, terminated.len)) return error.RandomFailed;
+        @memcpy(&value.bytes, terminated[0..length]);
         return value;
+    }
+
+    pub fn valid(value: []const u8) bool {
+        if (value.len != length) return false;
+        const punctuation = [_]usize{ 4, 7, 10, 13, 16, 19, 23, 24, 33, 38, 43, 48 };
+        for (punctuation) |index| {
+            const expected: u8 = switch (index) {
+                10 => 'T',
+                23 => 'Z',
+                24 => '_',
+                else => '-',
+            };
+            if (value[index] != expected) return false;
+        }
+        for (value, 0..) |byte, index| {
+            if (std.mem.indexOfScalar(usize, &punctuation, index) != null) continue;
+            if (index < 23) {
+                if (!std.ascii.isDigit(byte)) return false;
+            } else if (!std.ascii.isHex(byte)) return false;
+        }
+        return value[39] == '7' and (value[44] == '8' or value[44] == '9' or value[44] == 'a' or value[44] == 'b');
     }
 
     pub fn slice(self: *const SessionId) []const u8 {
@@ -56,7 +79,7 @@ pub const SessionId = struct {
 };
 
 /// Builds `<runtime-root>/<session-id>.<suffix>` and NUL terminates it for
-/// transport C APIs. Session IDs are deliberately opaque but path-safe.
+/// metadata and other non-socket transport C APIs.
 pub fn sessionPath(buffer: []u8, root: []const u8, id: SessionId, suffix: []const u8) ![:0]const u8 {
     const path = try std.fmt.bufPrint(buffer, "{s}/{s}.{s}", .{ root, id.slice(), suffix });
     if (path.len >= buffer.len) return error.PathTooLong;
@@ -154,9 +177,9 @@ test "session IDs are opaque, stable values with bounded runtime paths" {
     const id = try SessionId.generate();
     const other = try SessionId.generate();
     try std.testing.expect(!std.mem.eql(u8, id.slice(), other.slice()));
-    try std.testing.expect(std.mem.startsWith(u8, id.slice(), "moss-"));
-    try std.testing.expectEqual(@as(usize, 11), id.slice().len);
-    var path: [108]u8 = undefined;
+    try std.testing.expect(SessionId.valid(id.slice()));
+    try std.testing.expectEqual(@as(usize, SessionId.length), id.slice().len);
+    var path: [512]u8 = undefined;
     const socket = try sessionPath(&path, "/tmp/yam-501", id, "sock");
     try std.testing.expect(std.mem.endsWith(u8, socket, ".sock"));
     try std.testing.expect(std.mem.indexOfScalar(u8, socket, '/') != null);

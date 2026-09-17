@@ -14,6 +14,8 @@ bool yam_runtime_root(char *destination, unsigned long capacity);
 
 /// Fill bytes from the operating system's cryptographic random source.
 bool yam_random_bytes(void *destination, unsigned long length);
+/// Generates a UTC timestamp plus UUIDv7-style, time-sortable session ID.
+bool yam_session_id_generate(char *destination, unsigned long capacity);
 
 /// Atomically publish an owner-only metadata record at `path`; passing NULL
 /// content removes the record. The caller supplies already-serialized text.
@@ -29,6 +31,18 @@ bool yam_registry_list(const char *root, char *destination,
 /// True when PID still exists or access is denied; false only for a confirmed
 /// dead/nonexistent process.
 bool yam_process_alive(int pid);
+
+/// Creates owner-only XDG_STATE_HOME/yam/sessions/<id> paths and writes each
+/// NUL-terminated result into caller-provided buffers.
+bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
+                     char *session, unsigned long session_capacity,
+                     char *events, unsigned long events_capacity,
+                     char *checkpoint, unsigned long checkpoint_capacity);
+/// Appends a complete record to an owner-only journal, optionally fsyncing it.
+bool yam_state_append(const char *path, const void *bytes, unsigned long length,
+                      bool strict);
+/// Removes one test-only session directory; production callers never use it.
+bool yam_state_remove_session(const char *path);
 
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);

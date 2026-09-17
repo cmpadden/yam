@@ -37,6 +37,94 @@ bool yam_process_alive(int pid) {
   return errno == EPERM;
 }
 
+static bool ensure_private_directory(const char *path) {
+  if (mkdir(path, S_IRWXU) != 0 && errno != EEXIST)
+    return false;
+  struct stat value;
+  return stat(path, &value) == 0 && S_ISDIR(value.st_mode) &&
+         value.st_uid == geteuid() && chmod(path, S_IRWXU) == 0;
+}
+
+bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
+                     char *session, unsigned long session_capacity,
+                     char *events, unsigned long events_capacity,
+                     char *checkpoint, unsigned long checkpoint_capacity) {
+  if (!id || !root || !session || !events || !checkpoint ||
+      strlen(id) == 0 || strchr(id, '/'))
+    return false;
+#if defined(YAM_TESTING)
+  // Tests must never touch a developer's persistent state. The build target
+  // supplies no production path override, so keep all test artifacts under
+  // Zig's cache, which `zig build` may purge wholesale.
+  const char *base = ".zig-cache/yam-test-state";
+  if (!ensure_private_directory(base)) return false;
+  const int root_length = snprintf(root, (size_t)root_capacity, "%s/sessions", base);
+#else
+  const char *home = getenv("HOME");
+  if (!home || home[0] == '\0') return false;
+  const int root_length = snprintf(root, (size_t)root_capacity, "%s/.yam/sessions", home);
+  char yam[sizeof(((struct sockaddr_un *)0)->sun_path)];
+  const int yam_length = snprintf(yam, sizeof(yam), "%s/.yam", home);
+  if (yam_length < 0 || (size_t)yam_length >= sizeof(yam) ||
+      !ensure_private_directory(yam)) return false;
+#endif
+  if (root_length < 0 || (size_t)root_length >= (size_t)root_capacity || !ensure_private_directory(root)) return false;
+  const int session_length = snprintf(session, (size_t)session_capacity, "%s/%s", root, id);
+  if (session_length < 0 || (size_t)session_length >= (size_t)session_capacity || !ensure_private_directory(session)) return false;
+  const int events_length = snprintf(events, (size_t)events_capacity, "%s/events.log", session);
+  const int checkpoint_length = snprintf(checkpoint, (size_t)checkpoint_capacity, "%s/checkpoint", session);
+  return events_length >= 0 && (size_t)events_length < (size_t)events_capacity &&
+         checkpoint_length >= 0 && (size_t)checkpoint_length < (size_t)checkpoint_capacity;
+}
+
+bool yam_state_append(const char *path, const void *bytes, unsigned long length,
+                      bool strict) {
+  if (!path || (!bytes && length != 0)) return false;
+  const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW,
+                      S_IRUSR | S_IWUSR);
+  if (fd < 0) return false;
+  const unsigned char *source = bytes;
+  size_t offset = 0;
+  while (offset < (size_t)length) {
+    const ssize_t count = write(fd, source + offset, (size_t)length - offset);
+    if (count > 0) { offset += (size_t)count; continue; }
+    if (count < 0 && errno == EINTR) continue;
+    (void)close(fd);
+    return false;
+  }
+  const bool ok = !strict || fsync(fd) == 0;
+  return close(fd) == 0 && ok;
+}
+
+bool yam_session_id_generate(char *destination, unsigned long capacity) {
+  if (!destination || capacity < 62) return false;
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
+  struct tm utc;
+  if (!gmtime_r(&now.tv_sec, &utc)) return false;
+  unsigned char random[16];
+  if (!yam_random_bytes(random, sizeof(random))) return false;
+  // UUIDv7: 48-bit Unix milliseconds, v7 nibble, RFC 4122 variant, then
+  // random payload. The timestamp prefix makes names lexicographically useful.
+  const uint64_t milliseconds = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+  random[0] = (unsigned char)(milliseconds >> 40);
+  random[1] = (unsigned char)(milliseconds >> 32);
+  random[2] = (unsigned char)(milliseconds >> 24);
+  random[3] = (unsigned char)(milliseconds >> 16);
+  random[4] = (unsigned char)(milliseconds >> 8);
+  random[5] = (unsigned char)milliseconds;
+  random[6] = (unsigned char)((random[6] & 0x0f) | 0x70);
+  random[8] = (unsigned char)((random[8] & 0x3f) | 0x80);
+  const int length = snprintf(destination, (size_t)capacity,
+      "%04d-%02d-%02dT%02d-%02d-%02d-%03ldZ_%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+      utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+      utc.tm_sec, now.tv_nsec / 1000000,
+      random[0], random[1], random[2], random[3], random[4], random[5],
+      random[6], random[7], random[8], random[9], random[10], random[11],
+      random[12], random[13], random[14], random[15]);
+  return length == 61;
+}
+
 bool yam_random_bytes(void *destination, unsigned long length) {
   if (!destination && length != 0)
     return false;
@@ -84,7 +172,7 @@ bool yam_registry_publish(const char *path, const char *content) {
     return false;
   if (!content)
     return unlink(path) == 0 || errno == ENOENT;
-  char temporary[sizeof(((struct sockaddr_un *)0)->sun_path) + 32];
+  char temporary[512];
   const int name_length = snprintf(temporary, sizeof(temporary), "%s.tmp.%lu",
                                    path, (unsigned long)getpid());
   if (name_length < 0 || (size_t)name_length >= sizeof(temporary))

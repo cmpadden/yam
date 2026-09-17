@@ -10,6 +10,7 @@ test {
     _ = @import("output_queue.zig");
     _ = @import("modal.zig");
     _ = @import("journal.zig");
+    _ = @import("durability.zig");
     _ = @import("attachment.zig");
     _ = @import("server.zig");
     _ = @import("protocol.zig");

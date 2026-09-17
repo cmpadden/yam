@@ -1,4 +1,5 @@
 const std = @import("std");
+const durability = @import("durability.zig");
 const c = @cImport({
     @cInclude("time.h");
 });
@@ -78,6 +79,8 @@ pub const Log = struct {
     allocator: std.mem.Allocator,
     events: std.ArrayListUnmanaged(Event) = .empty,
     next_sequence: u64 = 1,
+    durable_events_path: [512]u8 = undefined,
+    durable_events_path_len: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Log {
         return .{ .allocator = allocator };
@@ -88,18 +91,38 @@ pub const Log = struct {
         self.* = undefined;
     }
 
+    pub fn enableDurability(self: *Log, path: [:0]const u8) !void {
+        if (path.len >= self.durable_events_path.len) return error.JournalPathTooLong;
+        @memcpy(self.durable_events_path[0..path.len], path);
+        self.durable_events_path[path.len] = 0;
+        self.durable_events_path_len = path.len;
+        for (self.events.items) |event| try self.appendDurable(event);
+    }
+
+    fn appendDurable(self: *const Log, event: Event) !void {
+        const length = self.durable_events_path_len orelse return;
+        const path = self.durable_events_path[0..length :0];
+        var bytes: [512]u8 = undefined;
+        const line = try std.fmt.bufPrint(&bytes, "{d}\t{d}\t{d}\t{d}\t{s}\t{?}\t{?}\n", .{ event.sequence, event.schema, event.monotonic_ns, event.wall_seconds, @tagName(event.kind), event.target.window, event.target.pane });
+        try durability.appendEvent(path.ptr, line, false);
+    }
+
     /// Appends exactly one event and returns its assigned sequence number.
     /// Sequence zero is reserved as an invalid/unrecorded value.
     pub fn append(self: *Log, kind: Kind, target: Target, detail: Event.Detail) !u64 {
         const sequence = self.next_sequence;
-        try self.events.append(self.allocator, .{
+        const event = Event{
             .sequence = sequence,
             .monotonic_ns = monotonicNanoseconds(),
             .wall_seconds = c.time(null),
             .kind = kind,
             .target = target,
             .detail = detail,
-        });
+        };
+        // The durable record precedes the in-memory publication and any
+        // caller acknowledgement, preserving one canonical mutation order.
+        try self.appendDurable(event);
+        try self.events.append(self.allocator, event);
         self.next_sequence += 1;
         return sequence;
     }

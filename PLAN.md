@@ -51,7 +51,7 @@ Finish registry lifecycle integration:
 - preserve indeterminate records;
 - expose discoverable live sessions to the CLI.
 
-## 5. Persistent journal and checkpoints — PENDING
+## 5. Persistent journal and checkpoints — IN PROGRESS
 
 Implement durable state under `$XDG_STATE_HOME/yam/sessions/<id>/`:
 

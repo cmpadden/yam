@@ -1,6 +1,7 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
 const registry = @import("registry.zig");
+const durability = @import("durability.zig");
 const server_mod = @import("server.zig");
 const transport = @import("transport.zig");
 
@@ -16,19 +17,23 @@ pub const Daemon = struct {
     listener: transport.Listener,
     server: server_mod.Server,
     created_unix_seconds: i64,
+    durability_paths: durability.Paths,
 
     pub fn create(allocator: std.mem.Allocator, size: attachment.Size) !Daemon {
         const id = try transport.SessionId.generate();
         const paths = try registry.Paths.init(id);
         var listener = try transport.Listener.create(paths.socketPath().ptr);
         errdefer listener.deinit();
+        const durability_paths = try durability.Paths.init(id);
         var server = try server_mod.Server.initDetached(allocator, size);
         errdefer server.deinit();
+        try server.session.journal.enableDurability(durability_paths.eventsPath());
         const value: Daemon = .{
             .paths = paths,
             .listener = listener,
             .server = server,
             .created_unix_seconds = registry.nowUnixSeconds(),
+            .durability_paths = durability_paths,
         };
         try value.publish();
         return value;
@@ -114,6 +119,18 @@ fn expectAccepted(connection: *transport.Connection) !void {
         _ = c.usleep(1_000);
     }
     return error.TestExpectedAccepted;
+}
+
+test "daemon persists canonical events before exposing its server" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    var bytes: [4096]u8 = undefined;
+    const initial = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, &bytes);
+    try std.testing.expect(std.mem.indexOf(u8, initial, "\tsession_created\t") != null);
+
+    try daemon.server.session.record(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } });
+    const updated = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, &bytes);
+    try std.testing.expect(std.mem.indexOf(u8, updated, "\tresized\t") != null);
 }
 
 test "daemon promotes a listener client and refreshes attached metadata" {

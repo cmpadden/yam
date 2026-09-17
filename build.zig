@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
     frame_tests.root_module.addIncludePath(b.path("src"));
     frame_tests.root_module.addIncludePath(ghostty.path("include"));
     frame_tests.root_module.addCMacro("GHOSTTY_STATIC", "");
+    frame_tests.root_module.addCMacro("YAM_TESTING", "1");
     frame_tests.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
