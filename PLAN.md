@@ -1,6 +1,9 @@
 # Durable sessions daemon plan
 
-This plan is completed strictly in order. A step is marked **COMPLETE** only
+V1 durability means that a session survives terminal-client detach and
+reattach while its daemon remains alive. A daemon crash ends its session; V1
+does not attempt process restoration, checkpoint recovery, or Ghostty snapshot
+restore. This plan is completed strictly in order. A step is marked **COMPLETE** only
 when its implementation is integrated, tested, committed, and pushed to the
 PR branch. Do not start the next step while the current step is incomplete.
 
@@ -51,25 +54,32 @@ Finish registry lifecycle integration:
 - preserve indeterminate records;
 - expose discoverable live sessions to the CLI.
 
-## 5. Persistent journal and checkpoints — IN PROGRESS
+## 5. Persistent event journal — COMPLETE
 
-Implement durable state under `$XDG_STATE_HOME/yam/sessions/<id>/`:
+Implement the optional retained canonical event log used by diagnostics and
+`yam events`; it is not a crash-recovery mechanism:
 
-- append-only canonical event journal, appended before acknowledgement;
-- atomic mux-state checkpoints and per-pane `GHOSTSNP` snapshots;
-- permissions, checkpoint cadence, degraded/strict durability policy, and
-  journal compaction after verified checkpoints.
+- append-only journal under `~/.yam/sessions/<id>/events.log`, owner-only;
+- append a canonical event before acknowledgement or in-memory publication;
+- retain enough structured event detail for useful replay and diagnostics;
+- define normal delete/last-window retention cleanup and an optional strict
+  fsync policy without making per-keystroke fsync the default.
 
-## 6. Recovery and lifecycle hardening — PENDING
+Do not add mux checkpoints, journal compaction, `GHOSTSNP` persistence, or
+recovery readers in V1.
+
+## 6. Lifecycle hardening — PENDING
 
 Implement and test:
 
-- checkpoint plus journal-tail recovery and snapshot version validation;
-- known limits after a daemon crash when pane processes are gone;
-- delete process-group termination;
-- last-window socket/registry/state cleanup;
+- delete process-group termination and final socket/registry/event-state
+  cleanup;
+- last-window socket/registry/event-state cleanup;
 - listener error paths, bounded queues, resize/disconnect behavior, and full
-  real PTY/socket acceptance coverage.
+  real PTY/socket acceptance coverage;
+- explicit crash behavior: stale runtime metadata is cleaned only after a
+  failed authoritative probe and confirmed dead PID; the crashed session is
+  not advertised as recoverable.
 
 ## 7. Public CLI and event stream — PENDING
 
@@ -90,3 +100,11 @@ Bare `yam` creates/attaches when none exist, auto-attaches one session, and
 shows a chooser for multiple sessions. `yam events` replays retained events,
 then follows new events without a replay/subscribe race. Initial list/event
 output remains tabular/text; no JSON contract is introduced yet.
+
+## Deferred beyond V1: crash recovery
+
+A future milestone may add atomic mux checkpoints, version-validated per-pane
+`GHOSTSNP` snapshots, journal compaction, and checkpoint-plus-journal-tail
+recovery. It must explicitly distinguish restored mux metadata from the
+non-recoverable original pane processes; V1 makes no claim to restore shells,
+editors, SSH sessions, or other child programs after daemon failure.

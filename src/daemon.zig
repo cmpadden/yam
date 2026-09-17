@@ -43,6 +43,7 @@ pub const Daemon = struct {
         registry.remove(self.paths.metadataPath().ptr) catch {};
         self.listener.deinit();
         self.server.deinit();
+        if (@import("builtin").is_test) durability.removeTestSession(self.durability_paths.eventsPath().ptr);
         self.* = undefined;
     }
 
@@ -131,6 +132,7 @@ test "daemon persists canonical events before exposing its server" {
     try daemon.server.session.record(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } });
     const updated = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, &bytes);
     try std.testing.expect(std.mem.indexOf(u8, updated, "\tresized\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, updated, "\tresize:120x40\n") != null);
 }
 
 test "daemon promotes a listener client and refreshes attached metadata" {

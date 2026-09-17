@@ -102,8 +102,10 @@ pub const Log = struct {
     fn appendDurable(self: *const Log, event: Event) !void {
         const length = self.durable_events_path_len orelse return;
         const path = self.durable_events_path[0..length :0];
+        var detail: [128]u8 = undefined;
+        const detail_text = try formatDetail(event.detail, &detail);
         var bytes: [512]u8 = undefined;
-        const line = try std.fmt.bufPrint(&bytes, "{d}\t{d}\t{d}\t{d}\t{s}\t{?}\t{?}\n", .{ event.sequence, event.schema, event.monotonic_ns, event.wall_seconds, @tagName(event.kind), event.target.window, event.target.pane });
+        const line = try std.fmt.bufPrint(&bytes, "{d}\t{d}\t{d}\t{d}\t{s}\t{?}\t{?}\t{s}\n", .{ event.sequence, event.schema, event.monotonic_ns, event.wall_seconds, @tagName(event.kind), event.target.window, event.target.pane, detail_text });
         try durability.appendEvent(path.ptr, line, false);
     }
 
@@ -145,6 +147,17 @@ pub const Log = struct {
         return self.events.items[@intCast(sequence - self.earliestSequence())..];
     }
 };
+
+fn formatDetail(detail: Event.Detail, destination: []u8) ![]const u8 {
+    return switch (detail) {
+        .none => "-",
+        .resize => |value| std.fmt.bufPrint(destination, "resize:{d}x{d}", .{ value.columns, value.rows }),
+        .window_name => |value| std.fmt.bufPrint(destination, "name:{s}", .{value.bytes[0..value.length]}),
+        .split => |value| std.fmt.bufPrint(destination, "split:{s}", .{@tagName(value)}),
+        .scroll_offset => |value| std.fmt.bufPrint(destination, "scroll:{d}", .{value}),
+        .bytes => |value| std.fmt.bufPrint(destination, "bytes:{d}", .{value}),
+    };
+}
 
 fn monotonicNanoseconds() i128 {
     var value: c.timespec = undefined;

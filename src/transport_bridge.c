@@ -96,6 +96,22 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
   return close(fd) == 0 && ok;
 }
 
+bool yam_state_remove_session(const char *events_path) {
+#if defined(YAM_TESTING)
+  if (!events_path || !strstr(events_path, ".zig-cache/yam-test-state/sessions/")) return false;
+  char session[512];
+  const size_t length = strlen(events_path);
+  if (length >= sizeof(session) || length < 12 || strcmp(events_path + length - 11, "/events.log") != 0) return false;
+  memcpy(session, events_path, length - 11);
+  session[length - 11] = '\0';
+  return (unlink(events_path) == 0 || errno == ENOENT) &&
+         (rmdir(session) == 0 || errno == ENOENT);
+#else
+  (void)events_path;
+  return true;
+#endif
+}
+
 bool yam_session_id_generate(char *destination, unsigned long capacity) {
   if (!destination || capacity < 62) return false;
   struct timespec now;

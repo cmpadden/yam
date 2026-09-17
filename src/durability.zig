@@ -48,6 +48,10 @@ pub fn appendEvent(path: [*:0]const u8, bytes: []const u8, strict: bool) !void {
     if (!c.yam_state_append(path, bytes.ptr, bytes.len, strict)) return error.JournalAppendFailed;
 }
 
+pub fn removeTestSession(events_path: [*:0]const u8) void {
+    _ = c.yam_state_remove_session(events_path);
+}
+
 pub fn readEvents(path: [*:0]const u8, destination: []u8) ![]const u8 {
     const fd = c.open(path, c.O_RDONLY);
     if (fd < 0) return error.JournalReadFailed;
