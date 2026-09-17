@@ -129,3 +129,30 @@ pub fn renameCursorX(name_length: usize, width: usize) usize {
     if (width == 0) return 0;
     return @min(rename_label.len + name_length, width - 1);
 }
+
+test "rename cursor stays within the terminal width" {
+    try std.testing.expectEqual(@as(usize, 0), renameCursorX(4, 0));
+    try std.testing.expectEqual(@as(usize, 0), renameCursorX(4, 1));
+    try std.testing.expectEqual(rename_label.len + 4, renameCursorX(4, 80));
+    try std.testing.expectEqual(@as(usize, 9), renameCursorX(99, 10));
+}
+
+test "scroll overlay replaces only the bottom row" {
+    var desired = try frame.Frame.init(std.testing.allocator, 32, 3);
+    defer desired.deinit();
+    try desired.set(0, 0, "preserved", .text, .{});
+    try composeScroll(.{ .offset = 3, .maximum = 12 }, &desired);
+
+    try std.testing.expectEqualStrings("preserved", desired.grapheme(desired.cell(0, 0).*));
+    try std.testing.expect(desired.cell(0, 2).*.style.inverse);
+    try std.testing.expectEqualStrings("s", desired.grapheme(desired.cell(0, 2).*));
+}
+
+test "picker leaves frames smaller than its minimum untouched" {
+    var desired = try frame.Frame.init(std.testing.allocator, 11, 5);
+    defer desired.deinit();
+    try desired.set(0, 0, "x", .text, .{});
+    try composePicker(.{ .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired);
+    try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(0, 0).*));
+    try std.testing.expectEqual(@as(usize, 1), desired.grapheme_bytes.items.len);
+}

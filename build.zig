@@ -30,6 +30,29 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run yam");
     run_step.dependOn(&run.step);
 
+    // Benchmarks intentionally use ReleaseFast regardless of the selected
+    // development build mode, so measurements represent the shipped hot path.
+    const benchmark = b.addExecutable(.{
+        .name = "yam-benchmark",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/benchmark.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    benchmark.root_module.addCSourceFiles(.{
+        .root = b.path("src"),
+        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
+    });
+    benchmark.root_module.addIncludePath(b.path("src"));
+    benchmark.root_module.addIncludePath(ghostty.path("include"));
+    benchmark.root_module.addCMacro("GHOSTTY_STATIC", "");
+    benchmark.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    const run_benchmark = b.addRunArtifact(benchmark);
+    const benchmark_step = b.step("benchmark", "Run common-path performance benchmarks");
+    benchmark_step.dependOn(&run_benchmark.step);
+
     const frame_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
