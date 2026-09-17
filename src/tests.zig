@@ -5,6 +5,7 @@ test {
     _ = @import("session.zig");
     _ = @import("snapshot.zig");
     _ = @import("compositor.zig");
+    _ = @import("pane.zig");
     _ = @import("ansi.zig");
     _ = @import("config.zig");
     _ = @import("output_queue.zig");
@@ -19,4 +20,5 @@ test {
     _ = @import("daemon.zig");
     _ = @import("runtime.zig");
     _ = @import("client.zig");
+    _ = @import("main.zig");
 }

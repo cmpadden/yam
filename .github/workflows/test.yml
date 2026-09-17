@@ -1,0 +1,58 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Zig ${{ matrix.zig }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zig: [0.16.0]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ matrix.zig }}
+
+      - name: Check formatting
+        run: zig fmt --check build.zig src/*.zig
+
+      - name: Build
+        run: zig build
+
+      - name: Run complete test suite
+        run: zig build test --summary all
+
+      - name: Run common-path benchmarks
+        run: zig build benchmark 2>&1 | tee benchmark.md
+
+      - name: Publish benchmark table to job summary
+        run: cat benchmark.md >> "$GITHUB_STEP_SUMMARY"
+
+      # This action identifies its prior comment by `header` and edits it,
+      # so one PR has one current benchmark report rather than comment spam.
+      # Fork PR tokens are read-only; their results remain in the job summary.
+      - name: Update PR benchmark comment
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: performance-benchmarks
+          path: benchmark.md

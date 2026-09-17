@@ -180,3 +180,29 @@ test "journal preserves append order and operation detail" {
     try std.testing.expectEqual(@as(usize, 1), log.eventsSince(2).len);
     try std.testing.expectEqual(@as(usize, 0), log.eventsSince(3).len);
 }
+
+test "journal replay includes its lower bound and excludes its next sequence" {
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    _ = try log.append(.session_created, .{}, .none);
+    _ = try log.append(.window_created, .{ .window = 1 }, .{ .window_name = .fromSlice("main") });
+    _ = try log.append(.pane_input_accepted, .{ .window = 1, .pane = 2 }, .{ .bytes = 42 });
+
+    const all = log.eventsSince(0);
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+    const replay = log.eventsSince(2);
+    try std.testing.expectEqual(@as(usize, 2), replay.len);
+    try std.testing.expectEqual(@as(u64, 2), replay[0].sequence);
+    try std.testing.expectEqual(@as(u64, 3), replay[1].sequence);
+    try std.testing.expectEqual(@as(usize, 0), log.eventsSince(4).len);
+}
+
+test "journal detail formatting is bounded and preserves each event shape" {
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("-", try formatDetail(.none, &buffer));
+    try std.testing.expectEqualStrings("resize:80x24", try formatDetail(.{ .resize = .{ .columns = 80, .rows = 24 } }, &buffer));
+    try std.testing.expectEqualStrings("name:window", try formatDetail(.{ .window_name = .fromSlice("window") }, &buffer));
+    try std.testing.expectEqualStrings("split:vertical", try formatDetail(.{ .split = .vertical }, &buffer));
+    try std.testing.expectEqualStrings("scroll:12", try formatDetail(.{ .scroll_offset = 12 }, &buffer));
+    try std.testing.expectEqualStrings("bytes:42", try formatDetail(.{ .bytes = 42 }, &buffer));
+}

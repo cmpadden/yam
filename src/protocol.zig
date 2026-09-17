@@ -122,11 +122,34 @@ test "protocol retains partial envelope and decodes attach" {
     try std.testing.expectEqual(@as(usize, 0), bytes.items.len);
 }
 
-test "protocol rejects oversized and reserved envelopes" {
+test "protocol rejects oversized, reserved, and unknown envelopes" {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
     try std.testing.expectError(error.MessageTooLarge, encodeBytes(.input, &[_]u8{0} ** (max_payload_bytes + 1), &bytes, std.testing.allocator));
     const invalid = Header{ .tag = .ping, .reserved = 1, .length_le = 0 };
     try appendHeader(invalid, &bytes, std.testing.allocator);
     try std.testing.expectError(error.InvalidMessage, decode(&bytes));
+    bytes.clearRetainingCapacity();
+    try bytes.appendSlice(std.testing.allocator, &.{ 255, 0, 0, 0, 0, 0 });
+    try std.testing.expectError(error.InvalidMessage, decode(&bytes));
+}
+
+test "protocol consumes one message at a time from a coalesced stream" {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try encodeBytes(.ping, "", &bytes, std.testing.allocator);
+    try encodeFixed(Resize, .resize, .{ .columns_le = 120, .rows_le = 40 }, &bytes, std.testing.allocator);
+
+    const ping = (try decode(&bytes)).?;
+    try std.testing.expectEqual(Tag.ping, ping.tag);
+    try std.testing.expectEqual(@as(usize, 0), ping.payload.len);
+    consume(&bytes, ping);
+
+    const resize_message = (try decode(&bytes)).?;
+    try std.testing.expectEqual(Tag.resize, resize_message.tag);
+    const resize = std.mem.bytesAsValue(Resize, resize_message.payload).*;
+    try std.testing.expect(resize.valid());
+    try std.testing.expectEqual(@as(u16, 120), resize.columns_le);
+    consume(&bytes, resize_message);
+    try std.testing.expectEqual(@as(usize, 0), bytes.items.len);
 }
