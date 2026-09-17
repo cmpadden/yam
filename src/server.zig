@@ -123,6 +123,10 @@ pub const Server = struct {
     delete_requested: bool = false,
     presentation: Presentation,
     ui: UiState = .{},
+    /// The daemon loop's lifecycle and render cadence survive attachment
+    /// replacement. Runtime supplies terminal setup only.
+    running: bool = true,
+    last_render_ms: u64 = 0,
     /// Reused each server tick. Poll ownership belongs to the durable server,
     /// even though socket-listener registration is added in the next slice.
     poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty,
@@ -357,7 +361,11 @@ pub const Server = struct {
     }
 
     pub fn shouldStop(self: *const Server) bool {
-        return self.delete_requested or self.session.openCount() == 0;
+        return !self.running or self.delete_requested or self.session.openCount() == 0;
+    }
+
+    pub fn stop(self: *Server) void {
+        self.running = false;
     }
 
     fn queueAccepted(self: *Server) !void {

@@ -94,11 +94,10 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
 
     try server.relayout();
     try server.render(config.pane_active_border, null, false, 0, null, true);
-    var frame_dirty = false;
-    var last_render_ms = monotonicMilliseconds();
+    server.presentation.frame_dirty = false;
+    server.last_render_ms = monotonicMilliseconds();
 
-    var running = true;
-    while (running and session.openCount() != 0) {
+    while (!server.shouldStop()) {
         server.resetPollSet();
         const poll_fds = &server.poll_fds;
         const targets = &server.poll_targets;
@@ -124,7 +123,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
             }
         }
 
-        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), pollTimeout(frame_dirty, server.presentation.output.pending(), last_render_ms));
+        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), pollTimeout(server.presentation.frame_dirty, server.presentation.output.pending(), server.last_render_ms));
         if (poll_result < 0) continue;
         var redraw = false;
         var layout_changed = false;
@@ -222,7 +221,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                         'd' => {
                             if (io.disconnect_policy == .stop_session) {
                                 try session.record(.client_detached, .{}, .none);
-                                running = false;
+                                server.stop();
                             } else {
                                 try server.detach();
                             }
@@ -305,7 +304,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                         },
                         else => {},
                     }
-                    if (!running or !attachment.attached()) break;
+                    if (server.shouldStop() or !attachment.attached()) break;
                 }
             }
         }
@@ -368,7 +367,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         // A detached daemon keeps draining PTYs but has no outer terminal to
         // present to. Discard presentation dirtiness so it cannot turn into a
         // render-interval busy loop or a stale output queue.
-        frame_dirty = attachment.attached() and (frame_dirty or redraw);
+        server.presentation.frame_dirty = attachment.attached() and (server.presentation.frame_dirty or redraw);
         const now = monotonicMilliseconds();
         // Present immediately after idle, then coalesce continuous changes into
         // at most one complete transaction per interval. This is a rate ceiling
@@ -377,8 +376,8 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         // accepted by the kernel. Keep only one complete transaction in
         // flight; while it drains, retain the newest semantic frame instead
         // of queueing stale intermediate scroll states.
-        if (attachment.attached() and frame_dirty and server.presentation.output.pending() == 0 and
-            (last_render_ms == 0 or now -| last_render_ms >= render_interval_ms))
+        if (attachment.attached() and server.presentation.frame_dirty and server.presentation.output.pending() == 0 and
+            (server.last_render_ms == 0 or now -| server.last_render_ms >= render_interval_ms))
         {
             try server.render(
                 config.pane_active_border,
@@ -388,8 +387,8 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
                 ui.picker,
                 layout_changed or attachment.takeRedraw(),
             );
-            frame_dirty = false;
-            last_render_ms = now;
+            server.presentation.frame_dirty = false;
+            server.last_render_ms = now;
         }
     }
     // A client detach is distinct from deletion. The current in-process
