@@ -5,10 +5,27 @@ const c = @cImport({
     @cInclude("vt_snapshot.h");
 });
 
+/// Reusable extraction storage owned by a pane. Snapshotting is on the render
+/// hot path, so allocating three buffers for every pane on every frame creates
+/// avoidable allocator traffic even when only one terminal row is dirty.
+pub const Scratch = struct {
+    cells: std.ArrayListUnmanaged(c.YamCell) = .empty,
+    graphemes: std.ArrayListUnmanaged(u8) = .empty,
+    dirty_rows: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *Scratch, allocator: std.mem.Allocator) void {
+        self.cells.deinit(allocator);
+        self.graphemes.deinit(allocator);
+        self.dirty_rows.deinit(allocator);
+        self.* = .{};
+    }
+};
+
 /// Update a persistent pane-local frame from libghostty's dirty viewport rows.
 /// The C cache owns the stateful libghostty render objects; all graphemes are
-/// copied into the pane frame before the bridge buffers are released.
-pub fn captureDirtyInto(allocator: std.mem.Allocator, terminal: *anyopaque, cache: *anyopaque, pane_frame: *frame.Frame) !bool {
+/// copied into the pane frame before the bridge buffers are reused.
+pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *frame.Frame, scratch: *Scratch) !bool {
+    const allocator = pane_frame.allocator;
     if (pane_frame.width == 0 or pane_frame.height == 0) return false;
     if (pane_frame.width > std.math.maxInt(u16) or pane_frame.height > std.math.maxInt(u16)) return error.PaneTooLarge;
     const columns: u16 = @intCast(pane_frame.width);
@@ -17,33 +34,30 @@ pub fn captureDirtyInto(allocator: std.mem.Allocator, terminal: *anyopaque, cach
     const byte_count = c.yam_vt_snapshot_dirty_grapheme_bytes(@ptrCast(cache), terminal, columns, rows);
     if (byte_count == std.math.maxInt(usize)) return error.SnapshotFailed;
 
-    const cells = try allocator.alloc(c.YamCell, cell_count);
-    defer allocator.free(cells);
-    const graphemes = try allocator.alloc(u8, byte_count);
-    defer allocator.free(graphemes);
-    const dirty_rows = try allocator.alloc(u8, pane_frame.height);
-    defer allocator.free(dirty_rows);
+    try scratch.cells.resize(allocator, cell_count);
+    try scratch.graphemes.resize(allocator, byte_count);
+    try scratch.dirty_rows.resize(allocator, pane_frame.height);
     var value: c.YamVtSnapshot = .{
-        .cells = cells.ptr,
-        .cell_capacity = cells.len,
-        .grapheme_bytes = if (graphemes.len == 0) null else graphemes.ptr,
-        .grapheme_capacity = graphemes.len,
+        .cells = scratch.cells.items.ptr,
+        .cell_capacity = scratch.cells.items.len,
+        .grapheme_bytes = if (scratch.graphemes.items.len == 0) null else scratch.graphemes.items.ptr,
+        .grapheme_capacity = scratch.graphemes.items.len,
         .grapheme_len = 0,
-        .dirty_rows = dirty_rows.ptr,
-        .dirty_rows_capacity = dirty_rows.len,
+        .dirty_rows = scratch.dirty_rows.items.ptr,
+        .dirty_rows_capacity = scratch.dirty_rows.items.len,
     };
     if (!c.yam_vt_snapshot_dirty(@ptrCast(cache), columns, rows, &value)) return error.SnapshotFailed;
 
     var changed = false;
     for (0..pane_frame.height) |y| {
-        if (dirty_rows[y] == 0) continue;
+        if (scratch.dirty_rows.items[y] == 0) continue;
         changed = true;
         for (0..pane_frame.width) |x| {
-            const source = cells[y * pane_frame.width + x];
+            const source = scratch.cells.items[y * pane_frame.width + x];
             const start: usize = source.grapheme_offset;
             const end = start + source.grapheme_len;
             if (end > value.grapheme_len) return error.InvalidSnapshot;
-            try pane_frame.set(x, y, graphemes[start..end], if (source.kind == c.YAM_CELL_WIDE_TAIL) .wide_tail else .text, .{
+            try pane_frame.set(x, y, scratch.graphemes.items[start..end], if (source.kind == c.YAM_CELL_WIDE_TAIL) .wide_tail else .text, .{
                 .foreground = color(source.foreground),
                 .background = color(source.background),
                 .bold = source.bold,

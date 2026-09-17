@@ -558,7 +558,7 @@ pub const Server = struct {
             }
             picker_view = .{ .query = value.query.items, .items = picker_items[0..value.match_count] };
         }
-        try compositor.compose(self.allocator, self.session.active(), self.presentation.separators.items, separator_color, rename, null, picker_view, &self.presentation.desired);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, rename, null, picker_view, &self.presentation.desired);
         if (scrolling) {
             const window = self.session.active();
             if (window.panes.get(window.focused_pane orelse return)) |pane| {
@@ -714,7 +714,10 @@ pub const Server = struct {
                         }
                         break :input raw_input[0..@intCast(count)];
                     };
-                    for (input) |byte| {
+                    var byte_index: usize = 0;
+                    while (byte_index < input.len) {
+                        const byte = input[byte_index];
+                        byte_index += 1;
                         if (ui.picker) |*value| {
                             switch (byte) {
                                 'q', 0x1b, 0x07 => {
@@ -777,7 +780,13 @@ pub const Server = struct {
                             if (byte == config.prefix) {
                                 ui.prefix_pending = true;
                             } else {
-                                try writeFocused(session, &.{byte});
+                                // Forward the longest ordinary run as one PTY
+                                // write and one accepted-input event. A paste
+                                // must not become thousands of writes, file
+                                // opens, clock reads, and journal entries.
+                                const start = byte_index - 1;
+                                byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
+                                try writeFocused(session, input[start..byte_index]);
                             }
                             continue;
                         }
@@ -993,6 +1002,10 @@ fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, size: attac
     return id;
 }
 
+fn ordinaryInputEnd(input: []const u8, start: usize, prefix: u8) usize {
+    return std.mem.indexOfScalarPos(u8, input, start, prefix) orelse input.len;
+}
+
 fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
     const window = session.active();
     const pane_id = window.focused_pane orelse return;
@@ -1051,6 +1064,12 @@ fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
     var sequence: [48]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
     try output.appendSlice(std.heap.c_allocator, bytes);
+}
+
+test "ordinary pane input is batched up to the next prefix" {
+    try std.testing.expectEqual(@as(usize, 7), ordinaryInputEnd("echo hi\x01c", 1, 0x01));
+    try std.testing.expectEqual(@as(usize, 7), ordinaryInputEnd("payload", 1, 0x01));
+    try std.testing.expectEqual(@as(usize, 1), ordinaryInputEnd("x\x01c", 1, 0x01));
 }
 
 test "server relayout applies split geometry to both pane PTYs" {
