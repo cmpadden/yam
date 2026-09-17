@@ -23,6 +23,7 @@ const c = @cImport({
 
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
+const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
@@ -237,7 +238,12 @@ pub const Server = struct {
     /// are closed immediately without disturbing the active attachment.
     pub fn acceptPending(self: *Server, listener: *transport.Listener) !bool {
         var connection = listener.accept() orelse return false;
-        if (!connection.isSameUser() or self.attachment.attached() or self.pending_attachment != null) {
+        if (!connection.isSameUser()) {
+            connection.deinit();
+            return false;
+        }
+        if (self.attachment.attached() or self.pending_attachment != null) {
+            reject(&connection, self.allocator);
             connection.deinit();
             return false;
         }
@@ -262,13 +268,24 @@ pub const Server = struct {
             self.abortPendingHandshake();
             return err;
         };
+        if (pending.received.items.len > max_buffered_frame_bytes) {
+            reject(&pending.connection, self.allocator);
+            self.abortPendingHandshake();
+            return error.MessageTooLarge;
+        }
         const message = protocol.decode(&pending.received) catch |err| {
+            reject(&pending.connection, self.allocator);
             self.abortPendingHandshake();
             return err;
         } orelse return false;
         var owned = self.pending_attachment.?;
         self.pending_attachment = null;
         defer owned.received.deinit(self.allocator);
+        if (message.tag != .ping and (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid())) {
+            reject(&owned.connection, self.allocator);
+            owned.connection.deinit();
+            return error.InvalidAttach;
+        }
         if (message.tag == .ping and message.payload.len == 0) {
             var reply: std.ArrayListUnmanaged(u8) = .empty;
             defer reply.deinit(self.allocator);
@@ -277,7 +294,11 @@ pub const Server = struct {
             owned.connection.deinit();
             return false;
         }
-        errdefer owned.connection.deinit();
+        if (message.tag == .ping) {
+            reject(&owned.connection, self.allocator);
+            owned.connection.deinit();
+            return error.InvalidMessage;
+        }
         try self.attachHandshake(owned.connection, message);
         return true;
     }
@@ -296,14 +317,25 @@ pub const Server = struct {
         return true;
     }
 
-    /// Validates the mandatory first message before taking ownership of an
-    /// accepted connection. Callers keep the connection on validation errors.
+    /// Validates the mandatory first message and consumes the connection on
+    /// every path. A failed accepted reply detaches the just-promoted client,
+    /// avoiding an active socket whose acknowledgement was never queued.
     pub fn attachHandshake(self: *Server, connection: transport.Connection, message: protocol.Decoded) !void {
-        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) return error.InvalidAttach;
+        var owned = connection;
+        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) {
+            owned.deinit();
+            return error.InvalidAttach;
+        }
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
-        if (!hello.valid()) return error.IncompatibleProtocol;
-        try self.attachSocket(connection, .{ .columns = hello.columns_le, .rows = hello.rows_le });
-        try self.queueAccepted();
+        if (!hello.valid()) {
+            owned.deinit();
+            return error.IncompatibleProtocol;
+        }
+        try self.attachSocket(owned, .{ .columns = hello.columns_le, .rows = hello.rows_le });
+        self.queueAccepted() catch |err| {
+            try self.detach();
+            return err;
+        };
     }
 
     /// Reads a prospective client's first envelope without transferring socket
@@ -332,6 +364,10 @@ pub const Server = struct {
             try self.detach();
             return null;
         };
+        if (self.active_received.items.len > max_buffered_frame_bytes) {
+            try self.detach();
+            return null;
+        }
         const message = protocol.decode(&self.active_received) catch {
             // Do not retain an active connection after malformed framing. A
             // later same-UID client can attach to the unaffected session.
@@ -341,14 +377,26 @@ pub const Server = struct {
         switch (message.tag) {
             .input => return message.payload,
             .resize => {
-                if (message.payload.len != @sizeOf(protocol.Resize)) return error.InvalidResize;
+                if (message.payload.len != @sizeOf(protocol.Resize)) {
+                    try self.detach();
+                    return null;
+                }
                 const resize_message = std.mem.bytesAsValue(protocol.Resize, message.payload).*;
-                if (!resize_message.valid()) return error.InvalidResize;
-                _ = try self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le });
+                if (!resize_message.valid()) {
+                    try self.detach();
+                    return null;
+                }
+                _ = self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le }) catch {
+                    try self.detach();
+                    return null;
+                };
                 try self.queueAccepted();
             },
             .detach => {
-                if (message.payload.len != 0) return error.InvalidMessage;
+                if (message.payload.len != 0) {
+                    try self.detach();
+                    return null;
+                }
                 protocol.consume(&self.active_received, message);
                 // Deliberately no acknowledgement: detach immediately closes
                 // the client transport after accepting the request.
@@ -356,15 +404,24 @@ pub const Server = struct {
                 return null;
             },
             .ping => {
-                if (message.payload.len != 0) return error.InvalidMessage;
+                if (message.payload.len != 0) {
+                    try self.detach();
+                    return null;
+                }
                 try self.queueAccepted();
             },
             .delete => {
-                if (message.payload.len != 0) return error.InvalidMessage;
+                if (message.payload.len != 0) {
+                    try self.detach();
+                    return null;
+                }
                 try self.requestDelete();
                 try self.queueAccepted();
             },
-            else => return error.UnexpectedMessage,
+            else => {
+                try self.detach();
+                return null;
+            },
         }
         protocol.consume(&self.active_received, message);
         return null;
@@ -413,7 +470,16 @@ pub const Server = struct {
     }
 
     fn queueAccepted(self: *Server) !void {
-        try protocol.encodeBytes(.accepted, "", &self.presentation.output.bytes, self.allocator);
+        try self.queueProtocol(.accepted, "");
+    }
+
+    /// Frames are built before they enter the bounded client queue so control
+    /// and output messages obey the same backpressure policy.
+    fn queueProtocol(self: *Server, tag: protocol.Tag, payload: []const u8) !void {
+        var message: std.ArrayListUnmanaged(u8) = .empty;
+        defer message.deinit(self.allocator);
+        try protocol.encodeBytes(tag, payload, &message, self.allocator);
+        try self.presentation.output.append(self.allocator, message.items);
     }
 
     pub fn consumeSocketInput(self: *Server, input: []const u8) void {
@@ -500,35 +566,58 @@ pub const Server = struct {
         // control messages and presentation bytes never share an ambiguous
         // stream.
         if (self.socket_client != null) {
-            try protocol.encodeBytes(.output, self.presentation.render_bytes.items, &self.presentation.output.bytes, self.allocator);
+            try self.queueProtocol(.output, self.presentation.render_bytes.items);
         } else {
             try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
         }
         std.mem.swap(frame.Frame, &self.presentation.desired, &self.presentation.presented);
     }
 
-    /// Runs all live mux work for this server. Terminal setup and restoration
-    /// are deliberately outside this loop in the attaching runtime/client.
+    /// Runs all live mux work for an in-process attachment. Terminal setup and
+    /// restoration are deliberately outside this loop in runtime.
     pub fn run(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy) !void {
+        return self.runWithListener(shell, disconnect_policy, null);
+    }
+
+    /// Runs live mux work while polling a Unix listener, pending handshake,
+    /// active client, and every pane PTY in one poll set. This is also the
+    /// daemon entry point; a null listener retains the in-process client mode.
+    pub fn runWithListener(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy, listener: ?*transport.Listener) !void {
         const allocator = self.allocator;
         const config = config_mod.load();
         const session = &self.session;
         const attachment_slot = &self.attachment;
         const ui = &self.ui;
         var size = self.size;
-        const first_window = try createWindow(session, shell, size, "main");
-        try session.selectWindow(first_window);
-        try session.record(.client_attached, .{}, .none);
-
+        if (session.openCount() == 0) {
+            const first_window = try createWindow(session, shell, size, "main");
+            try session.selectWindow(first_window);
+        }
         try self.relayout();
-        try self.render(config.pane_active_border, null, false, 0, null, true);
-        self.presentation.frame_dirty = false;
-        self.last_render_ms = 0;
+        if (attachment_slot.attached()) {
+            try session.record(.client_attached, .{}, .none);
+            try self.render(config.pane_active_border, null, false, 0, null, true);
+            self.presentation.frame_dirty = false;
+            self.last_render_ms = 0;
+        }
 
-        while (!self.shouldStop()) {
+        // A delete response is the sole terminal acknowledgement that must
+        // outlive deletion itself; keep polling until that bounded frame has
+        // been accepted by the socket kernel buffer.
+        while (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0)) {
             self.resetPollSet();
             const poll_fds = &self.poll_fds;
             const targets = &self.poll_targets;
+            const listener_poll_index: ?usize = if (listener) |value| index: {
+                try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
+                try targets.append(allocator, null);
+                break :index poll_fds.items.len - 1;
+            } else null;
+            const pending_poll_index: ?usize = if (self.pending_attachment) |pending| index: {
+                try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLIN, .revents = 0 });
+                try targets.append(allocator, null);
+                break :index poll_fds.items.len - 1;
+            } else null;
             const input_poll_index: ?usize = if (attachment_slot.value) |client| index: {
                 try poll_fds.append(allocator, .{ .fd = client.input_fd, .events = c.POLLIN, .revents = 0 });
                 try targets.append(allocator, null);
@@ -556,23 +645,53 @@ pub const Server = struct {
             var redraw = false;
             var layout_changed = false;
 
+            if (listener_poll_index) |index| {
+                if ((poll_fds.items[index].revents & c.POLLIN) != 0) {
+                    _ = self.acceptPending(listener.?) catch {};
+                }
+            }
+            if (pending_poll_index) |index| {
+                if ((poll_fds.items[index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                    _ = self.advanceHandshake() catch {};
+                }
+            }
+            _ = self.expirePendingHandshake(monotonicMilliseconds());
+
             if (stdout_poll_index) |index| {
                 if (attachment_slot.value) |client| {
-                    if ((poll_fds.items[index].revents & c.POLLOUT) != 0) _ = self.presentation.output.flush(allocator, client.output_fd) catch {};
+                    if ((poll_fds.items[index].revents & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                        try self.clientDisconnected(disconnect_policy == .retain_session);
+                    } else if ((poll_fds.items[index].revents & c.POLLOUT) != 0) {
+                        _ = self.presentation.output.flush(allocator, client.output_fd) catch {
+                            try self.clientDisconnected(disconnect_policy == .retain_session);
+                        };
+                    }
                 }
             }
 
             if (input_poll_index) |input_index| {
-                if ((poll_fds.items[input_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-                    var input: [4096]u8 = undefined;
-                    const client = attachment_slot.value orelse unreachable;
-                    const count = c.read(client.input_fd, &input, input.len);
-                    if (count <= 0) {
-                        try self.clientDisconnected(disconnect_policy == .retain_session);
-                        if (self.shouldStop()) break;
-                        continue;
-                    }
-                    for (input[0..@intCast(count)]) |byte| {
+                // A single kernel read can contain several frames. Continue
+                // dispatching a complete buffered suffix even after the peer
+                // has no further POLLIN readiness.
+                const input_ready = (poll_fds.items[input_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0 or
+                    (self.socket_client != null and self.active_received.items.len != 0);
+                if (input_ready) {
+                    var raw_input: [4096]u8 = undefined;
+                    var socket_input: ?[]const u8 = null;
+                    const input: []const u8 = if (self.socket_client != null) input: {
+                        socket_input = try self.advanceSocket();
+                        break :input socket_input orelse &.{};
+                    } else input: {
+                        const client = attachment_slot.value orelse unreachable;
+                        const count = c.read(client.input_fd, &raw_input, raw_input.len);
+                        if (count <= 0) {
+                            try self.clientDisconnected(disconnect_policy == .retain_session);
+                            if (self.shouldStop()) break;
+                            continue;
+                        }
+                        break :input raw_input[0..@intCast(count)];
+                    };
+                    for (input) |byte| {
                         if (ui.picker) |*value| {
                             switch (byte) {
                                 'q', 0x1b, 0x07 => {
@@ -726,6 +845,10 @@ pub const Server = struct {
                         }
                         if (self.shouldStop() or !attachment_slot.attached()) break;
                     }
+                    // Prefix detach clears the active receive buffer as part
+                    // of closing the socket, so only consume a still-live
+                    // input envelope.
+                    if (socket_input) |bytes| if (self.socket_client != null) self.consumeSocketInput(bytes);
                 }
             }
 
@@ -776,7 +899,7 @@ pub const Server = struct {
                     if (window.paneCount() == 0) try session.closeWindow(@intCast(index));
                 }
             }
-            if (session.openCount() == 0) break;
+            if (session.openCount() == 0 and !self.delete_requested) break;
 
             const new_size = if (attachment_slot.value) |client| terminalSize(client.resize_fd) catch size else size;
             if (try self.resize(new_size)) {
@@ -797,14 +920,17 @@ pub const Server = struct {
             // flight; while it drains, retain the newest semantic frame instead
             // of queueing stale intermediate scroll states.
             if (self.presentationDue()) {
-                try self.render(
+                self.render(
                     config.pane_active_border,
                     if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
                     ui.scrolling,
                     ui.scroll_offset,
                     ui.picker,
                     layout_changed or attachment_slot.takeRedraw(),
-                );
+                ) catch |err| switch (err) {
+                    error.Backpressure, error.MessageTooLarge => try self.detach(),
+                    else => return err,
+                };
                 self.markPresentedNow();
             }
         }
@@ -851,6 +977,15 @@ fn terminalSize(fd: c_int) !attachment.Size {
     var value: c.winsize = undefined;
     if (c.ioctl(fd, c.TIOCGWINSZ, &value) == -1 or value.ws_col < 3 or value.ws_row < 1) return error.InvalidTerminalSize;
     return .{ .columns = value.ws_col, .rows = value.ws_row };
+}
+
+/// Rejections are terminal: one bounded envelope is attempted and the socket
+/// is then closed, so a non-reading peer cannot retain server memory or work.
+fn reject(connection: *transport.Connection, allocator: std.mem.Allocator) void {
+    var message: std.ArrayListUnmanaged(u8) = .empty;
+    defer message.deinit(allocator);
+    protocol.encodeBytes(.rejected, "", &message, allocator) catch return;
+    _ = connection.write(message.items) catch {};
 }
 
 fn monotonicMilliseconds() u64 {
@@ -916,6 +1051,32 @@ test "server accepts only one pending socket handshake" {
     try std.testing.expect(accepted);
     try std.testing.expect(server.pending_attachment != null);
     try std.testing.expect(!try server.acceptPending(&listener));
+    try std.testing.expect(server.pending_attachment != null);
+}
+
+test "server rejects an excess same-user client without disturbing its attachment" {
+    const path = "/tmp/yam-server-rejected-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var first = try transport.Connection.connect(path);
+    defer first.deinit();
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    for (0..100) |_| if (try server.acceptPending(&listener)) break;
+    try std.testing.expect(server.pending_attachment != null);
+
+    var second = try transport.Connection.connect(path);
+    defer second.deinit();
+    _ = try server.acceptPending(&listener);
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(std.testing.allocator);
+    var rejection: ?protocol.Decoded = null;
+    for (0..100) |_| {
+        _ = second.readInto(&received, std.testing.allocator) catch break;
+        rejection = try protocol.decode(&received);
+        if (rejection != null) break;
+    }
+    try std.testing.expectEqual(protocol.Tag.rejected, (rejection orelse return error.TestExpectedRejection).tag);
     try std.testing.expect(server.pending_attachment != null);
 }
 

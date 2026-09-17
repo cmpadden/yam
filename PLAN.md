@@ -20,7 +20,7 @@ Move all remaining live-loop state and behavior from `runtime.runSession` to
 raw-mode and alternate-screen lifecycle, initial attachment construction, and
 calling the server loop.
 
-## 2. Live Unix-socket transport — PENDING
+## 2. Live Unix-socket transport — COMPLETE
 
 Integrate the existing listener/protocol into the server tick:
 

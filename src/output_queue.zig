@@ -4,6 +4,10 @@ const c = @cImport({
     @cInclude("pane_bridge.h");
 });
 
+/// One complete presentation transaction is the most a client may hold. A
+/// slow client is detached rather than allowing it to grow daemon memory.
+pub const max_pending_bytes: usize = 64 * 1024;
+
 /// Ordered, bounded bytes waiting for the outer terminal. Rendering may append
 /// only complete ANSI transactions; flushing never blocks PTY I/O or input.
 pub const Queue = struct {
@@ -20,6 +24,7 @@ pub const Queue = struct {
     }
 
     pub fn append(self: *Queue, allocator: std.mem.Allocator, value: []const u8) !void {
+        if (value.len > max_pending_bytes -| self.pending()) return error.Backpressure;
         try self.bytes.appendSlice(allocator, value);
     }
 
@@ -38,6 +43,12 @@ pub const Queue = struct {
         return true;
     }
 };
+
+test "queue rejects a transaction that exceeds its bounded capacity" {
+    var queue = Queue{};
+    defer queue.deinit(std.testing.allocator);
+    try std.testing.expectError(error.Backpressure, queue.append(std.testing.allocator, &([_]u8{0} ** (max_pending_bytes + 1))));
+}
 
 test "queue retains a partial write suffix" {
     var queue = Queue{};

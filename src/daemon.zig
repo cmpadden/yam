@@ -4,6 +4,10 @@ const registry = @import("registry.zig");
 const server_mod = @import("server.zig");
 const transport = @import("transport.zig");
 
+const c = @cImport({
+    @cInclude("unistd.h");
+});
+
 /// Owns the externally discoverable lifetime of one durable session server.
 /// The listener socket is authoritative; metadata is only a discoverable hint
 /// and is published atomically after the socket is listening.
@@ -35,6 +39,13 @@ pub const Daemon = struct {
         self.listener.deinit();
         self.server.deinit();
         self.* = undefined;
+    }
+
+    /// Runs the authoritative listener and mux loop together. A detached
+    /// daemon still owns and drains its panes; socket client disconnects only
+    /// remove the attachment.
+    pub fn run(self: *Daemon, shell: [*:0]const u8) !void {
+        try self.server.runWithListener(shell, .retain_session, &self.listener);
     }
 
     /// Advances listener-side lifecycle work. The later server tick will call
@@ -69,6 +80,25 @@ pub const Daemon = struct {
         });
     }
 };
+
+fn runDaemonForTest(daemon: *Daemon, shell: [*:0]const u8) void {
+    daemon.run(shell) catch |err| std.debug.panic("daemon loop failed: {t}", .{err});
+}
+
+fn expectAccepted(connection: *transport.Connection) !void {
+    const protocol = @import("protocol.zig");
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(std.testing.allocator);
+    for (0..100) |_| {
+        _ = connection.readInto(&received, std.testing.allocator) catch return error.TestPeerClosed;
+        if (try protocol.decode(&received)) |message| {
+            if (message.tag == .accepted and message.payload.len == 0) return;
+            protocol.consume(&received, message);
+        }
+        _ = c.usleep(1_000);
+    }
+    return error.TestExpectedAccepted;
+}
 
 test "daemon promotes a listener client and refreshes attached metadata" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
@@ -109,6 +139,81 @@ test "daemon refreshes attached state after socket detach" {
         if (!daemon.server.attachment.attached()) break;
     }
     try std.testing.expect(!daemon.server.attachment.attached());
+}
+
+test "daemon socket client can detach and reattach the retained session" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    _ = try daemon.server.session.createWindow("main");
+
+    var first = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer first.deinit();
+    var hello: std.ArrayListUnmanaged(u8) = .empty;
+    defer hello.deinit(std.testing.allocator);
+    const protocol = @import("protocol.zig");
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &hello, std.testing.allocator);
+    _ = try first.write(hello.items);
+    for (0..100) |_| {
+        try daemon.advanceListener(0);
+        if (daemon.server.attachment.attached()) break;
+    }
+    try std.testing.expect(daemon.server.attachment.attached());
+    try std.testing.expectEqual(@as(usize, 1), daemon.server.session.openCount());
+
+    hello.clearRetainingCapacity();
+    try protocol.encodeBytes(.detach, "", &hello, std.testing.allocator);
+    _ = try first.write(hello.items);
+    for (0..100) |_| {
+        _ = try daemon.advanceActive();
+        if (!daemon.server.attachment.attached()) break;
+    }
+    try std.testing.expect(!daemon.server.attachment.attached());
+
+    var second = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer second.deinit();
+    hello.clearRetainingCapacity();
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(120, 40), &hello, std.testing.allocator);
+    _ = try second.write(hello.items);
+    for (0..100) |_| {
+        try daemon.advanceListener(0);
+        if (daemon.server.attachment.attached()) break;
+    }
+    try std.testing.expect(daemon.server.attachment.attached());
+    try std.testing.expectEqual(@as(usize, 1), daemon.server.session.openCount());
+    try std.testing.expectEqual(@as(u16, 120), daemon.server.size.columns);
+}
+
+test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const shell = "/bin/sh";
+    const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+
+    var first = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer first.deinit();
+    var message: std.ArrayListUnmanaged(u8) = .empty;
+    defer message.deinit(std.testing.allocator);
+    const protocol = @import("protocol.zig");
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try first.write(message.items));
+    try expectAccepted(&first);
+
+    message.clearRetainingCapacity();
+    try protocol.encodeBytes(.detach, "", &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try first.write(message.items));
+    _ = c.usleep(10_000);
+
+    var second = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer second.deinit();
+    message.clearRetainingCapacity();
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(120, 40), &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try second.write(message.items));
+    try expectAccepted(&second);
+
+    message.clearRetainingCapacity();
+    try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try second.write(message.items));
+    thread.join();
 }
 
 test "daemon publishes listener-backed session metadata" {
