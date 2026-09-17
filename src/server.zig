@@ -901,7 +901,14 @@ pub const Server = struct {
             }
             if (session.openCount() == 0 and !self.delete_requested) break;
 
-            const new_size = if (attachment_slot.value) |client| terminalSize(client.resize_fd) catch size else size;
+            // Socket dimensions are authoritative attach/resize frame data.
+            // A Unix socket is not a TTY, so querying it would fail and must
+            // never overwrite the retained client geometry with the daemon's
+            // initial fallback size.
+            const new_size = if (attachment_slot.value) |client|
+                if (self.socket_client == null) terminalSize(client.resize_fd) catch self.size else self.size
+            else
+                self.size;
             if (try self.resize(new_size)) {
                 size = self.size;
                 layout_changed = true;
@@ -1159,6 +1166,28 @@ test "server promotes a complete framed socket attach" {
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
     const accepted = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqual(protocol.Tag.accepted, accepted.tag);
+}
+
+test "socket attachment retains handshake dimensions without a TTY query" {
+    const path = "/tmp/yam-server-socket-size-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| if (listener.accept()) |connection| {
+        incoming = connection;
+        break;
+    };
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 160, .rows = 48 });
+    // This is the same distinction made in runWithListener: socket geometry
+    // is retained because its descriptor has no TIOCGWINSZ state.
+    const new_size = if (server.socket_client == null) terminalSize(server.attachment.value.?.resize_fd) catch server.size else server.size;
+    _ = try server.resize(new_size);
+    try std.testing.expectEqual(@as(u16, 160), server.size.columns);
+    try std.testing.expectEqual(@as(u16, 48), server.size.rows);
 }
 
 test "server dispatches framed socket resize and detach" {
