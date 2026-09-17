@@ -41,7 +41,7 @@ Split daemon ownership from terminal-client ownership:
   forwards input/resizes, decodes framed output, and restores terminal state;
 - `Ctrl-a d` and client EOF detach only the client.
 
-## 4. Registry discovery and stale cleanup — PENDING
+## 4. Registry discovery and stale cleanup — COMPLETE
 
 Finish registry lifecycle integration:
 

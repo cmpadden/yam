@@ -45,7 +45,13 @@ pub const Daemon = struct {
     /// daemon still owns and drains its panes; socket client disconnects only
     /// remove the attachment.
     pub fn run(self: *Daemon, shell: [*:0]const u8) !void {
+        self.server.observeLifecycle(self, publishLifecycle);
         try self.server.runWithListener(shell, .retain_session, &self.listener);
+    }
+
+    fn publishLifecycle(context: *anyopaque, _: *const server_mod.Server) void {
+        const self: *Daemon = @ptrCast(@alignCast(context));
+        self.publish() catch {};
     }
 
     /// Advances listener-side lifecycle work. The later server tick will call
@@ -83,6 +89,16 @@ pub const Daemon = struct {
 
 fn runDaemonForTest(daemon: *Daemon, shell: [*:0]const u8) void {
     daemon.run(shell) catch |err| std.debug.panic("daemon loop failed: {t}", .{err});
+}
+
+fn expectMetadata(daemon: *const Daemon, attached: bool, windows: usize) !void {
+    for (0..100) |_| {
+        if (registry.read(daemon.paths.metadataPath().ptr)) |record| {
+            if (record.attached == attached and record.window_count == windows) return;
+        } else |_| {}
+        _ = c.usleep(1_000);
+    }
+    return error.TestExpectedMetadata;
 }
 
 fn expectAccepted(connection: *transport.Connection) !void {
@@ -188,6 +204,7 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     defer daemon.deinit();
     const shell = "/bin/sh";
     const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+    try std.testing.expect(transport.reachable(daemon.paths.socketPath().ptr));
 
     var first = try transport.Connection.connect(daemon.paths.socketPath().ptr);
     defer first.deinit();
@@ -197,11 +214,13 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try first.write(message.items));
     try expectAccepted(&first);
+    try expectMetadata(&daemon, true, 1);
+    try std.testing.expect(transport.reachable(daemon.paths.socketPath().ptr));
 
     message.clearRetainingCapacity();
     try protocol.encodeBytes(.detach, "", &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try first.write(message.items));
-    _ = c.usleep(10_000);
+    try expectMetadata(&daemon, false, 1);
 
     var second = try transport.Connection.connect(daemon.paths.socketPath().ptr);
     defer second.deinit();
@@ -209,6 +228,14 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(120, 40), &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
     try expectAccepted(&second);
+    try expectMetadata(&daemon, true, 1);
+
+    // Window creation is a server-owned layout mutation; its metadata must be
+    // refreshed from the daemon lifecycle observer, not from the client.
+    message.clearRetainingCapacity();
+    try protocol.encodeBytes(.input, "\x01c", &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try second.write(message.items));
+    try expectMetadata(&daemon, true, 2);
 
     message.clearRetainingCapacity();
     try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);

@@ -130,6 +130,11 @@ pub const Server = struct {
     /// loop observes this after acknowledging the request, then removes its
     /// registry/socket and exits.
     delete_requested: bool = false,
+    /// Daemon-only observer for registry metadata. The callback receives an
+    /// opaque owner pointer because Server itself must remain transport- and
+    /// registry-independent.
+    lifecycle_context: ?*anyopaque = null,
+    lifecycle_callback: ?*const fn (*anyopaque, *const Server) void = null,
     presentation: Presentation,
     ui: UiState = .{},
     /// The daemon loop's lifecycle and render cadence survive attachment
@@ -194,6 +199,7 @@ pub const Server = struct {
         try self.relayout();
         if (size_changed) try self.session.record(.resized, .{}, .{ .resize = .{ .columns = self.size.columns, .rows = self.size.rows } });
         try self.session.record(.client_attached, .{}, .none);
+        self.notifyLifecycle();
     }
 
     pub fn detach(self: *Server) !void {
@@ -203,6 +209,20 @@ pub const Server = struct {
         self.active_received.clearRetainingCapacity();
         self.attachment.detach(&self.presentation.output);
         try self.session.record(.client_detached, .{}, .none);
+        self.notifyLifecycle();
+    }
+
+    /// Installs a daemon-owned observer after Daemon has reached its stable
+    /// address. In-process runtime callers leave it unset.
+    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, *const Server) void) void {
+        self.lifecycle_context = context;
+        self.lifecycle_callback = callback;
+    }
+
+    fn notifyLifecycle(self: *const Server) void {
+        const context = self.lifecycle_context orelse return;
+        const callback = self.lifecycle_callback orelse return;
+        callback(context, self);
     }
 
     /// Applies the transport policy at a client boundary. A daemon preserves
@@ -242,7 +262,10 @@ pub const Server = struct {
             connection.deinit();
             return false;
         }
-        if (self.attachment.attached() or self.pending_attachment != null) {
+        // A live session still accepts one short pending connection so the
+        // registry can prove liveness with `.ping`; only an attach is rejected
+        // during promotion when a terminal client already owns the session.
+        if (self.pending_attachment != null) {
             reject(&connection, self.allocator);
             connection.deinit();
             return false;
@@ -254,7 +277,6 @@ pub const Server = struct {
     /// Takes ownership of one prospective connection. The listener must not
     /// call this while a client is attached or another handshake is pending.
     pub fn beginHandshake(self: *Server, connection: transport.Connection) !void {
-        if (self.attachment.attached()) return error.SessionAlreadyAttached;
         if (self.pending_attachment != null) return error.HandshakeInProgress;
         self.pending_attachment = .{ .connection = connection, .accepted_at_ms = monotonicMilliseconds() };
     }
@@ -592,6 +614,7 @@ pub const Server = struct {
         if (session.openCount() == 0) {
             const first_window = try createWindow(session, shell, size, "main");
             try session.selectWindow(first_window);
+            self.notifyLifecycle();
         }
         try self.relayout();
         if (attachment_slot.attached()) {
@@ -900,6 +923,7 @@ pub const Server = struct {
                 }
             }
             if (session.openCount() == 0 and !self.delete_requested) break;
+            if (layout_changed) self.notifyLifecycle();
 
             // Socket dimensions are authoritative attach/resize frame data.
             // A Unix socket is not a TTY, so querying it would fail and must
@@ -932,7 +956,7 @@ pub const Server = struct {
             // accepted by the kernel. Keep only one complete transaction in
             // flight; while it drains, retain the newest semantic frame instead
             // of queueing stale intermediate scroll states.
-            if (self.presentationDue()) {
+            if (session.openCount() != 0 and self.presentationDue()) {
                 self.render(
                     config.pane_active_border,
                     if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,

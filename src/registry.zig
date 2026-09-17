@@ -142,6 +142,34 @@ pub fn liveness(paths: *const Paths, record: Record) Liveness {
     return if (transport.processAlive(record.pid)) .indeterminate else .stale;
 }
 
+pub const Discovery = struct {
+    record: Record,
+    liveness: Liveness,
+};
+
+/// Reads every trusted metadata file under the runtime root, probes the
+/// authoritative socket, and removes only records whose socket is unavailable
+/// and whose recorded process is confirmed dead. A live-but-unreachable PID is
+/// intentionally returned as indeterminate for callers to surface later.
+pub fn discover(allocator: std.mem.Allocator) ![]Discovery {
+    var root_buffer: [108]u8 = undefined;
+    const root = try transport.runtimeRoot(&root_buffer);
+    const records = try list(allocator, root.ptr);
+    defer allocator.free(records);
+    var results: std.ArrayListUnmanaged(Discovery) = .empty;
+    errdefer results.deinit(allocator);
+    for (records) |record| {
+        const paths = Paths.init(record.id) catch continue;
+        const state = liveness(&paths, record);
+        if (state == .stale) {
+            remove(paths.metadataPath().ptr) catch {};
+            continue;
+        }
+        try results.append(allocator, .{ .record = record, .liveness = state });
+    }
+    return results.toOwnedSlice(allocator);
+}
+
 pub fn list(allocator: std.mem.Allocator, root: [*:0]const u8) ![]Record {
     var names: [4096]u8 = undefined;
     if (!c.yam_registry_list(root, &names, names.len)) return error.RegistryListFailed;
@@ -203,6 +231,33 @@ test "registry list discovers a published valid metadata record" {
         if (std.mem.eql(u8, record.id.slice(), paths.id.slice())) found = true;
     }
     try std.testing.expect(found);
+}
+
+test "registry discovery removes only a confirmed stale record" {
+    const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
+    remove(paths.metadataPath().ptr) catch {};
+    defer remove(paths.metadataPath().ptr) catch {};
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false });
+    const records = try discover(std.testing.allocator);
+    defer std.testing.allocator.free(records);
+    try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
+}
+
+test "registry discovery preserves an indeterminate record" {
+    const paths = try Paths.init(.{ .bytes = "moss-7f4c91".* });
+    remove(paths.metadataPath().ptr) catch {};
+    defer remove(paths.metadataPath().ptr) catch {};
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false });
+    const records = try discover(std.testing.allocator);
+    defer std.testing.allocator.free(records);
+    try std.testing.expect((try read(paths.metadataPath().ptr)).pid == currentPid());
+    for (records) |entry| {
+        if (std.mem.eql(u8, entry.record.id.slice(), paths.id.slice())) {
+            try std.testing.expectEqual(Liveness.indeterminate, entry.liveness);
+            return;
+        }
+    }
+    return error.TestExpectedIndeterminateRecord;
 }
 
 test "registry parser rejects missing and duplicate required fields" {

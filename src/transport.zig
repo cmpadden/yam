@@ -1,6 +1,8 @@
 const std = @import("std");
+const protocol = @import("protocol.zig");
 
 const c = @cImport({
+    @cInclude("poll.h");
     @cInclude("transport_bridge.h");
     @cInclude("unistd.h");
 });
@@ -9,13 +11,25 @@ pub fn processAlive(pid: c_int) bool {
     return c.yam_process_alive(pid);
 }
 
-/// A successful Unix connect verifies a live listener at this socket path.
-/// Registry validation subsequently sends a framed `.ping` when a daemon tick
-/// is available to service the accepted connection.
+/// Performs the complete same-UID registry probe. A bare successful connect
+/// is insufficient: the daemon must accept an empty `.ping` and return an
+/// empty `.accepted` frame before the bounded deadline.
 pub fn reachable(path: [*:0]const u8) bool {
     var connection = Connection.connect(path) catch return false;
     defer connection.deinit();
-    return connection.isSameUser();
+    if (!connection.isSameUser()) return false;
+    var ping: std.ArrayListUnmanaged(u8) = .empty;
+    defer ping.deinit(std.heap.c_allocator);
+    protocol.encodeBytes(.ping, "", &ping, std.heap.c_allocator) catch return false;
+    if ((connection.write(ping.items) catch return false) != ping.items.len) return false;
+
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(std.heap.c_allocator);
+    var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
+    if (c.poll(&poll_fd, 1, 250) <= 0) return false;
+    _ = connection.readInto(&received, std.heap.c_allocator) catch return false;
+    const message = (protocol.decode(&received) catch return false) orelse return false;
+    return message.tag == .accepted and message.payload.len == 0;
 }
 
 pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {

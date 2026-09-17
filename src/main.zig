@@ -1,6 +1,7 @@
 const std = @import("std");
 const client = @import("client.zig");
 const daemon = @import("daemon.zig");
+const registry = @import("registry.zig");
 
 const c = @cImport({
     @cInclude("fcntl.h");
@@ -16,6 +17,21 @@ pub fn main(init: std.process.Init) !void {
         return error.NotATerminal;
     }
     const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
+    const sessions = try registry.discover(std.heap.c_allocator);
+    defer std.heap.c_allocator.free(sessions);
+    var live: ?registry.Record = null;
+    for (sessions) |session| switch (session.liveness) {
+        .live => {
+            if (live != null) return error.MultipleSessions;
+            live = session.record;
+        },
+        .indeterminate => {},
+        .stale => unreachable,
+    };
+    if (live) |record| {
+        const paths = try registry.Paths.init(record.id);
+        return client.run(paths.socketPath().ptr);
+    }
     try createAndAttach(shell.ptr);
 }
 
