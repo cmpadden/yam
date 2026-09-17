@@ -1,9 +1,17 @@
+// `struct ucred` is a GNU Linux extension and must be enabled before every
+// system header. Keep the portability choice at this C boundary rather than
+// requiring callers or build systems to provide a feature-test macro.
+#if defined(__linux__)
+#define _GNU_SOURCE
+#endif
+
 #include "transport_bridge.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
