@@ -18,6 +18,7 @@ const c = @cImport({
 });
 
 const handshake_timeout_ms: u64 = 5_000;
+const render_interval_ms: u64 = 8;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
@@ -366,6 +367,23 @@ pub const Server = struct {
 
     pub fn stop(self: *Server) void {
         self.running = false;
+    }
+
+    /// Returns the bounded polling delay for the next daemon tick. Rendering
+    /// is event-driven; this is a ceiling under sustained PTY input, not an
+    /// idle redraw timer.
+    pub fn pollTimeout(self: *const Server, now_ms: u64) c_int {
+        if (self.presentation.output.pending() != 0) return 25;
+        if (!self.presentation.frame_dirty) return 25;
+        const elapsed = now_ms -| self.last_render_ms;
+        if (elapsed >= render_interval_ms) return 0;
+        return @intCast(render_interval_ms - elapsed);
+    }
+
+    pub fn presentationDue(self: *const Server, now_ms: u64) bool {
+        return self.attachment.attached() and self.presentation.frame_dirty and
+            self.presentation.output.pending() == 0 and
+            (self.last_render_ms == 0 or now_ms -| self.last_render_ms >= render_interval_ms);
     }
 
     fn queueAccepted(self: *Server) !void {

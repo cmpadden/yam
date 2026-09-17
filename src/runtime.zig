@@ -23,7 +23,6 @@ const c = @cImport({
 
 const stdin_fd = 0;
 const stdout_fd = 1;
-const render_interval_ms: u64 = 8; // load ceiling: 125 Hz, never an idle tick
 
 /// Geometry supplied by the terminal client at attach time. The session loop
 /// deliberately does not query the outer terminal itself.
@@ -123,7 +122,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
             }
         }
 
-        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), pollTimeout(server.presentation.frame_dirty, server.presentation.output.pending(), server.last_render_ms));
+        const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), server.pollTimeout(monotonicMilliseconds()));
         if (poll_result < 0) continue;
         var redraw = false;
         var layout_changed = false;
@@ -376,9 +375,7 @@ pub fn runSession(shell: [*:0]const u8, io: SessionIo) !void {
         // accepted by the kernel. Keep only one complete transaction in
         // flight; while it drains, retain the newest semantic frame instead
         // of queueing stale intermediate scroll states.
-        if (attachment.attached() and server.presentation.frame_dirty and server.presentation.output.pending() == 0 and
-            (server.last_render_ms == 0 or now -| server.last_render_ms >= render_interval_ms))
-        {
+        if (server.presentationDue(now)) {
             try server.render(
                 config.pane_active_border,
                 if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
@@ -510,14 +507,6 @@ fn monotonicMilliseconds() u64 {
     var value: c.timespec = undefined;
     if (c.clock_gettime(c.CLOCK_MONOTONIC, &value) != 0) return 0;
     return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
-}
-
-fn pollTimeout(frame_dirty: bool, queued_output: usize, last_render_ms: u64) c_int {
-    if (queued_output != 0) return 25; // POLLOUT normally wakes immediately.
-    if (!frame_dirty) return 25; // Resize and child-exit fallback polling.
-    const elapsed = monotonicMilliseconds() -| last_render_ms;
-    if (elapsed >= render_interval_ms) return 0;
-    return @intCast(render_interval_ms - elapsed);
 }
 
 fn terminalSize(fd: c_int) !Size {
