@@ -24,6 +24,7 @@ const c = @cImport({
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
 const pane_label_timeout_ms: u64 = 2_000;
+const pane_resize_step: u16 = 5;
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
 const max_pane_labels = 36;
 
@@ -1002,6 +1003,13 @@ pub const Server = struct {
                             window.focusDirection(direction);
                             if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
                             redraw = true;
+                        } else if (config.resize_left.matches(byte) or config.resize_down.matches(byte) or config.resize_up.matches(byte) or config.resize_right.matches(byte)) {
+                            const window = session.active();
+                            const direction: window_mod.Direction = if (config.resize_left.matches(byte)) .left else if (config.resize_down.matches(byte)) .down else if (config.resize_up.matches(byte)) .up else .right;
+                            if (window.resizeFocused(direction, .{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, pane_resize_step)) {
+                                try session.record(.pane_resized, .{ .window = session.active_window, .pane = window.focused_pane }, .none);
+                                layout_changed = true;
+                            }
                         } else if (config.close_pane.matches(byte)) {
                             const window = session.active();
                             if (window.focused_pane) |pane| {

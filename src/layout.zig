@@ -21,6 +21,7 @@ pub const Rect = struct {
 /// `vertical` creates top/bottom children and a horizontal separator. This
 /// follows tmux's `split-window -v` terminology. `horizontal` is left/right.
 pub const SplitDirection = enum { vertical, horizontal };
+pub const ResizeDirection = enum { left, right, up, down };
 
 pub const Node = union(enum) {
     pane: PaneId,
@@ -93,6 +94,14 @@ pub const Tree = struct {
         if (self.root) |root| try self.assignNode(root, bounds, pane_rects, separators);
     }
 
+    /// Move the closest split boundary bordering `pane` by `amount` cells.
+    /// A direction grows the focused pane toward that edge, matching tmux's
+    /// resize-pane semantics. Returns false when no matching boundary exists.
+    pub fn resizePane(self: *Tree, pane: PaneId, direction: ResizeDirection, bounds: Rect, amount: u16) bool {
+        const root = self.root orelse return false;
+        return self.resizeNode(root, pane, direction, bounds, @max(amount, 1)) == .resized;
+    }
+
     fn allocatePane(self: *Tree) PaneId {
         const pane = self.next_pane_id;
         self.next_pane_id += 1;
@@ -115,6 +124,59 @@ pub const Tree = struct {
             .pane => |candidate| if (candidate == pane) node_id else null,
             .split => |split| self.findPaneFrom(split.first, pane) orelse self.findPaneFrom(split.second, pane),
         };
+    }
+
+    const ResizeResult = enum { not_found, found, resized };
+
+    fn resizeNode(self: *Tree, node_id: NodeId, pane: PaneId, direction: ResizeDirection, rect: Rect, amount: u16) ResizeResult {
+        const node = self.nodes.items[node_id];
+        switch (node) {
+            .pane => |candidate| return if (candidate == pane) .found else .not_found,
+            .split => |split| {
+                const total = if (split.direction == .vertical) rect.height else rect.width;
+                if (total < 3) return .found;
+                const available = total - 1;
+                const first_size: u16 = @max(1, @min(available - 1, @as(u16, @intCast((@as(u32, available) * split.first_per_mille) / 1000))));
+                var first = rect;
+                var second = rect;
+                if (split.direction == .vertical) {
+                    first.height = first_size;
+                    second.y += first_size + 1;
+                    second.height = available - first_size;
+                } else {
+                    first.width = first_size;
+                    second.x += first_size + 1;
+                    second.width = available - first_size;
+                }
+
+                const first_result = self.resizeNode(split.first, pane, direction, first, amount);
+                const in_first = first_result != .not_found;
+                const result = if (in_first) first_result else self.resizeNode(split.second, pane, direction, second, amount);
+                if (result != .found) return result;
+
+                const grows_first = switch (direction) {
+                    .down => split.direction == .vertical and in_first,
+                    .right => split.direction == .horizontal and in_first,
+                    .up, .left => false,
+                };
+                const shrinks_first = switch (direction) {
+                    .up => split.direction == .vertical and !in_first,
+                    .left => split.direction == .horizontal and !in_first,
+                    .down, .right => false,
+                };
+                if (!grows_first and !shrinks_first) return .found;
+                const resized_first = if (grows_first)
+                    @min(available - 1, first_size +| amount)
+                else
+                    first_size -| @min(amount, first_size - 1);
+                if (resized_first == first_size) return .found;
+                // `assignNode` floors the ratio calculation. Use a ceiling
+                // here so the next layout produces the requested cell size,
+                // rather than losing one cell to ratio rounding.
+                self.nodes.items[node_id].split.first_per_mille = @intCast((@as(u32, resized_first) * 1000 + available - 1) / available);
+                return .resized;
+            },
+        }
     }
 
     const Removal = struct { node: ?NodeId, removed: bool };
@@ -192,6 +254,28 @@ test "nested splits divide only the focused leaf" {
     try std.testing.expectEqual(Rect{ .x = 0, .y = 13, .width = 40, .height = 12 }, rects.get(one).?);
     try std.testing.expectEqual(Rect{ .x = 41, .y = 13, .width = 40, .height = 12 }, rects.get(two).?);
     try std.testing.expectEqual(@as(usize, 2), separators.items.len);
+}
+
+test "directional resize moves the nearest shared separator" {
+    var tree = Tree.init(std.testing.allocator);
+    defer tree.deinit();
+    const top = try tree.createInitialPane();
+    const bottom = try tree.splitPane(top, .vertical);
+    const bounds = Rect{ .x = 0, .y = 0, .width = 80, .height = 24 };
+    var rects: std.AutoHashMapUnmanaged(PaneId, Rect) = .empty;
+    defer rects.deinit(std.testing.allocator);
+    var separators: std.ArrayListUnmanaged(Separator) = .empty;
+    defer separators.deinit(std.testing.allocator);
+
+    try std.testing.expect(tree.resizePane(top, .down, bounds, 5));
+    try tree.assignRects(bounds, &rects, &separators);
+    try std.testing.expectEqual(@as(u16, 16), rects.get(top).?.height);
+    try std.testing.expectEqual(@as(u16, 7), rects.get(bottom).?.height);
+
+    try std.testing.expect(tree.resizePane(bottom, .up, bounds, 5));
+    try tree.assignRects(bounds, &rects, &separators);
+    try std.testing.expectEqual(@as(u16, 11), rects.get(top).?.height);
+    try std.testing.expectEqual(@as(u16, 12), rects.get(bottom).?.height);
 }
 
 test "removing a pane promotes its sibling subtree" {

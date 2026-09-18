@@ -175,6 +175,18 @@ pub const Window = struct {
         self.focused_pane = candidate orelse wrapped;
     }
 
+    /// Grow the focused pane toward `direction` by `amount` cells. The tree
+    /// chooses the nearest ancestor separator bordering that direction.
+    pub fn resizeFocused(self: *Window, direction: Direction, bounds: layout.Rect, amount: u16) bool {
+        const pane = self.focused_pane orelse return false;
+        return self.tree.resizePane(pane, switch (direction) {
+            .left => .left,
+            .right => .right,
+            .up => .up,
+            .down => .down,
+        }, bounds, amount);
+    }
+
     pub fn focusDirection(self: *Window, direction: Direction) void {
         const current_id = self.focused_pane orelse return;
         const current = (self.panes.get(current_id) orelse return).rect;
