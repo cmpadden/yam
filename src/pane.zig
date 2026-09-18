@@ -55,6 +55,14 @@ pub const Handle = struct {
         return c.yam_pane_scroll(self.raw, rows);
     }
 
+    pub fn setSelection(self: Handle, anchor: Point, endpoint: Point, rectangle: bool) !void {
+        if (!c.yam_pane_selection(self.raw, anchor.x, anchor.y, endpoint.x, endpoint.y, rectangle)) return error.SelectionFailed;
+    }
+
+    pub fn clearSelection(self: Handle) void {
+        c.yam_pane_clear_selection(self.raw);
+    }
+
     pub fn scrollBottom(self: Handle) void {
         c.yam_pane_scroll_bottom(self.raw);
     }
@@ -101,6 +109,7 @@ pub const Handle = struct {
 };
 
 pub const Cursor = struct { x: u16, y: u16, visible: bool };
+pub const Point = struct { x: u16, y: u16 };
 pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
 
 pub const DrainResult = union(enum) {

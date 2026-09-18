@@ -127,6 +127,8 @@ pub const UiState = struct {
     scroll_offset: u64 = 0,
     copy_cursor_x: u16 = 0,
     copy_cursor_y: u16 = 0,
+    copy_anchor: ?pane_mod.Point = null,
+    copy_rectangle: bool = false,
     rename_buffer: [window_mod.NameMax]u8 = undefined,
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
@@ -177,6 +179,8 @@ pub const UiState = struct {
         self.scroll_offset = 0;
         self.copy_cursor_x = 0;
         self.copy_cursor_y = 0;
+        self.copy_anchor = null;
+        self.copy_rectangle = false;
         self.rename_length = 0;
     }
 };
@@ -952,7 +956,24 @@ pub const Server = struct {
                             const previous_offset = ui.scroll_offset;
                             const height = pane.rect.height;
                             const width = pane.rect.width;
-                            if (config.scroll_half_up.matches(byte)) {
+                            if (config.scroll_select.matches(byte)) {
+                                handle.clearSelection();
+                                ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+                                ui.copy_rectangle = false;
+                            } else if (config.scroll_select_line.matches(byte)) {
+                                handle.clearSelection();
+                                ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
+                                ui.copy_cursor_x = @intCast(width -| 1);
+                                ui.copy_rectangle = false;
+                            } else if (config.scroll_select_rectangle.matches(byte)) {
+                                if (ui.copy_anchor != null) {
+                                    ui.copy_rectangle = !ui.copy_rectangle;
+                                }
+                            } else if (config.scroll_clear_selection.matches(byte)) {
+                                ui.copy_anchor = null;
+                                ui.copy_rectangle = false;
+                                handle.clearSelection();
+                            } else if (config.scroll_half_up.matches(byte)) {
                                 const amount: u16 = @intCast(@max(1, height / 2));
                                 if (ui.copy_cursor_y < amount) ui.scroll_offset = handle.scroll(-@as(i64, @intCast(amount - ui.copy_cursor_y))) else ui.copy_cursor_y -= amount;
                             } else if (config.scroll_half_down.matches(byte)) {
@@ -978,9 +999,15 @@ pub const Server = struct {
                                 ui.scroll_offset = 0;
                                 ui.copy_cursor_y = @intCast(height -| 1);
                             } else if (config.scroll_cancel.matches(byte)) {
+                                handle.clearSelection();
+                                ui.copy_anchor = null;
+                                ui.copy_rectangle = false;
                                 handle.scrollBottom();
                                 ui.scroll_offset = 0;
                                 ui.scrolling = false;
+                            }
+                            if (ui.copy_anchor) |anchor| {
+                                try handle.setSelection(anchor, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, ui.copy_rectangle);
                             }
                             if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
                             redraw = true;
@@ -1044,6 +1071,9 @@ pub const Server = struct {
                             const cursor = handle.cursor();
                             ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
                             ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
+                            ui.copy_anchor = null;
+                            ui.copy_rectangle = false;
+                            handle.clearSelection();
                             ui.scrolling = true;
                             redraw = true;
                         } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {

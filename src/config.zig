@@ -71,6 +71,10 @@ pub const Config = struct {
     scroll_line_end: Binding = Binding.init(&.{'$'}),
     scroll_history_top: Binding = Binding.init(&.{'g'}),
     scroll_history_bottom: Binding = Binding.init(&.{'G'}),
+    scroll_select: Binding = Binding.init(&.{ 'v', ' ' }),
+    scroll_select_line: Binding = Binding.init(&.{'V'}),
+    scroll_select_rectangle: Binding = Binding.init(&.{0x16}),
+    scroll_clear_selection: Binding = Binding.init(&.{0x1b}),
     scroll_cancel: Binding = Binding.init(&.{ 'q', 0x1b, '\r', '\n' }),
 };
 
@@ -118,16 +122,17 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
 fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
     const binding = parseBinding(value) orelse return;
     inline for (.{
-        .{ "detach", "detach" },                       .{ "new-window", "new_window" },                 .{ "next-window", "next_window" },                     .{ "previous-window", "previous_window" },
-        .{ "rename-window", "rename_window" },         .{ "picker", "picker" },                         .{ "pane-labels", "pane_labels" },                     .{ "scroll-mode", "scroll_mode" },
-        .{ "split-vertical", "split_vertical" },       .{ "split-horizontal", "split_horizontal" },     .{ "focus-next", "focus_next" },                       .{ "focus-left", "focus_left" },
-        .{ "focus-down", "focus_down" },               .{ "focus-up", "focus_up" },                     .{ "focus-right", "focus_right" },                     .{ "close-pane", "close_pane" },
-        .{ "resize-left", "resize_left" },             .{ "resize-down", "resize_down" },               .{ "resize-up", "resize_up" },                         .{ "resize-right", "resize_right" },
-        .{ "pane-label-cancel", "pane_label_cancel" }, .{ "picker-cancel", "picker_cancel" },           .{ "picker-select", "picker_select" },                 .{ "picker-backspace", "picker_backspace" },
-        .{ "picker-next", "picker_next" },             .{ "picker-previous", "picker_previous" },       .{ "rename-accept", "rename_accept" },                 .{ "rename-cancel", "rename_cancel" },
-        .{ "rename-backspace", "rename_backspace" },   .{ "scroll-half-up", "scroll_half_up" },         .{ "scroll-half-down", "scroll_half_down" },           .{ "scroll-up", "scroll_up" },
-        .{ "scroll-down", "scroll_down" },             .{ "scroll-left", "scroll_left" },               .{ "scroll-right", "scroll_right" },                   .{ "scroll-line-start", "scroll_line_start" },
-        .{ "scroll-line-end", "scroll_line_end" },     .{ "scroll-history-top", "scroll_history_top" }, .{ "scroll-history-bottom", "scroll_history_bottom" }, .{ "scroll-cancel", "scroll_cancel" },
+        .{ "detach", "detach" },                         .{ "new-window", "new_window" },                           .{ "next-window", "next_window" },                       .{ "previous-window", "previous_window" },
+        .{ "rename-window", "rename_window" },           .{ "picker", "picker" },                                   .{ "pane-labels", "pane_labels" },                       .{ "scroll-mode", "scroll_mode" },
+        .{ "split-vertical", "split_vertical" },         .{ "split-horizontal", "split_horizontal" },               .{ "focus-next", "focus_next" },                         .{ "focus-left", "focus_left" },
+        .{ "focus-down", "focus_down" },                 .{ "focus-up", "focus_up" },                               .{ "focus-right", "focus_right" },                       .{ "close-pane", "close_pane" },
+        .{ "resize-left", "resize_left" },               .{ "resize-down", "resize_down" },                         .{ "resize-up", "resize_up" },                           .{ "resize-right", "resize_right" },
+        .{ "pane-label-cancel", "pane_label_cancel" },   .{ "picker-cancel", "picker_cancel" },                     .{ "picker-select", "picker_select" },                   .{ "picker-backspace", "picker_backspace" },
+        .{ "picker-next", "picker_next" },               .{ "picker-previous", "picker_previous" },                 .{ "rename-accept", "rename_accept" },                   .{ "rename-cancel", "rename_cancel" },
+        .{ "rename-backspace", "rename_backspace" },     .{ "scroll-half-up", "scroll_half_up" },                   .{ "scroll-half-down", "scroll_half_down" },             .{ "scroll-up", "scroll_up" },
+        .{ "scroll-down", "scroll_down" },               .{ "scroll-left", "scroll_left" },                         .{ "scroll-right", "scroll_right" },                     .{ "scroll-line-start", "scroll_line_start" },
+        .{ "scroll-line-end", "scroll_line_end" },       .{ "scroll-history-top", "scroll_history_top" },           .{ "scroll-history-bottom", "scroll_history_bottom" },   .{ "scroll-select", "scroll_select" },
+        .{ "scroll-select-line", "scroll_select_line" }, .{ "scroll-select-rectangle", "scroll_select_rectangle" }, .{ "scroll-clear-selection", "scroll_clear_selection" }, .{ "scroll-cancel", "scroll_cancel" },
     }) |entry| {
         if (std.mem.eql(u8, name, entry[0])) {
             @field(config, entry[1]) = binding;

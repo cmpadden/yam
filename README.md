@@ -74,7 +74,11 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | Copy mode: `0` / `$` | Move to the start / end of the visible row. |
 | Copy mode: `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
 | Copy mode: `g` / `G` | Move to the top / bottom of history. |
-| Copy mode: `q`, Escape, or Return | Return to the live pane viewport. |
+| Copy mode: `v` or Space | Begin a linear selection at the logical cursor. |
+| Copy mode: `V` | Select the visible row. |
+| Copy mode: `Ctrl-v` | Toggle rectangular selection. |
+| Copy mode: Escape | Clear the active selection. |
+| Copy mode: `q` or Return | Return to the live pane viewport. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
@@ -129,5 +133,9 @@ bind-scroll-line-start = 0
 bind-scroll-line-end = $
 bind-scroll-history-top = g
 bind-scroll-history-bottom = G
+bind-scroll-select = v, space
+bind-scroll-select-line = V
+bind-scroll-select-rectangle = ctrl-v
+bind-scroll-clear-selection = escape
 bind-scroll-cancel = q, escape, enter
 ```

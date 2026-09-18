@@ -66,9 +66,9 @@ pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *fr
                 .dim = source.dim,
                 .italic = source.italic,
                 .underline = if (source.underline) .single else .none,
-                .inverse = source.inverse,
                 .invisible = source.invisible,
                 .strikethrough = source.strikethrough,
+                .inverse = source.inverse != source.selected,
             });
         }
     }

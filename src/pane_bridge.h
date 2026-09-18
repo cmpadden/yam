@@ -30,6 +30,11 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
 bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
                      bool *visible);
 uint64_t yam_pane_scroll(YamPane *pane, int64_t rows);
+/// Install or clear an inclusive viewport-local selection. Coordinates outside
+/// the visible pane are rejected. Rectangle controls block selection.
+bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
+                        uint16_t cursor_x, uint16_t cursor_y, bool rectangle);
+void yam_pane_clear_selection(YamPane *pane);
 void yam_pane_scroll_bottom(YamPane *pane);
 bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
                         uint64_t *visible_rows);

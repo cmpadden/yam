@@ -122,9 +122,12 @@ bool yam_vt_snapshot_dirty(YamVtRenderCache *cache, uint16_t columns,
       cell->bold = style.bold; cell->dim = style.faint; cell->italic = style.italic;
       cell->underline = style.underline != 0; cell->inverse = style.inverse;
       cell->invisible = style.invisible; cell->strikethrough = style.strikethrough;
+      cell->selected = false;
 
       GhosttyCellContentTag content_tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
       (void)ghostty_cell_get(raw, GHOSTTY_CELL_DATA_CONTENT_TAG, &content_tag);
+      (void)ghostty_render_state_row_cells_get(cache->cells,
+          GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED, &cell->selected);
       if (content_tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
         GhosttyColorPaletteIndex index = 0;
         (void)ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_PALETTE, &index);
