@@ -64,6 +64,9 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a s` | Split the focused pane left/right (`tmux split-window -h`). |
 | `Ctrl-a h` / `Ctrl-a l` | Focus the nearest pane to the left / right. |
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
+| `Ctrl-a H` / `Ctrl-a L` | Move the nearest vertical separator left / right by five cells. |
+| `Ctrl-a J` / `Ctrl-a K` | Move the nearest horizontal separator down / up by five cells. |
+| Resize repeat | `H`/`J`/`K`/`L` repeat without the prefix for 500 ms after a resize; holding Shift repeats naturally. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter scroll mode for the focused pane. |
@@ -99,6 +102,10 @@ bind-focus-down = j
 bind-focus-up = k
 bind-focus-right = l
 bind-close-pane = x
+bind-resize-left = H
+bind-resize-down = J
+bind-resize-up = K
+bind-resize-right = L
 
 # Modal bindings
 bind-pane-label-cancel = escape

@@ -47,6 +47,10 @@ pub const Config = struct {
     focus_up: Binding = Binding.init(&.{'k'}),
     focus_right: Binding = Binding.init(&.{'l'}),
     close_pane: Binding = Binding.init(&.{'x'}),
+    resize_left: Binding = Binding.init(&.{'H'}),
+    resize_down: Binding = Binding.init(&.{'J'}),
+    resize_up: Binding = Binding.init(&.{'K'}),
+    resize_right: Binding = Binding.init(&.{'L'}),
 
     pane_label_cancel: Binding = Binding.init(&.{0x1b}),
     picker_cancel: Binding = Binding.init(&.{ 'q', 0x1b, 0x07 }),
@@ -112,6 +116,7 @@ fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
         .{ "rename-window", "rename_window" },         .{ "picker", "picker" },                     .{ "pane-labels", "pane_labels" },           .{ "scroll-mode", "scroll_mode" },
         .{ "split-vertical", "split_vertical" },       .{ "split-horizontal", "split_horizontal" }, .{ "focus-next", "focus_next" },             .{ "focus-left", "focus_left" },
         .{ "focus-down", "focus_down" },               .{ "focus-up", "focus_up" },                 .{ "focus-right", "focus_right" },           .{ "close-pane", "close_pane" },
+        .{ "resize-left", "resize_left" },             .{ "resize-down", "resize_down" },           .{ "resize-up", "resize_up" },               .{ "resize-right", "resize_right" },
         .{ "pane-label-cancel", "pane_label_cancel" }, .{ "picker-cancel", "picker_cancel" },       .{ "picker-select", "picker_select" },       .{ "picker-backspace", "picker_backspace" },
         .{ "picker-next", "picker_next" },             .{ "picker-previous", "picker_previous" },   .{ "rename-accept", "rename_accept" },       .{ "rename-cancel", "rename_cancel" },
         .{ "rename-backspace", "rename_backspace" },   .{ "scroll-half-up", "scroll_half_up" },     .{ "scroll-half-down", "scroll_half_down" }, .{ "scroll-up", "scroll_up" },
@@ -161,6 +166,7 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     parseLine(&config, "pane-active-border=color255");
     parseLine(&config, "bind-new-window = n");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
+    parseLine(&config, "bind-resize-right = r");
     try std.testing.expectEqual(@as(u8, 0x02), config.prefix);
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
     try std.testing.expectEqual(@as(u8, 255), config.pane_active_border);
@@ -168,6 +174,7 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expect(config.picker_cancel.matches(0x1b));
     try std.testing.expect(config.picker_cancel.matches(0x03));
     try std.testing.expect(!config.picker_cancel.matches('q'));
+    try std.testing.expect(config.resize_right.matches('r'));
 }
 
 test "invalid bindings retain their defaults" {

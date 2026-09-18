@@ -23,6 +23,7 @@ pub const Kind = enum {
     pane_split,
     pane_closed,
     pane_focused,
+    pane_resized,
     pane_input_accepted,
     pane_scrolled,
     pane_process_exited,
