@@ -672,9 +672,15 @@ pub const Server = struct {
             }
         }
         var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
-        var label_view: ?compositor.PaneLabelView = null;
-        const labels_active = self.ui.labelsActive(monotonicMilliseconds());
-        if (labels_active) {
+        var overlay: ?compositor.Overlay = if (rename) |name|
+            .{ .rename = name }
+        else if (scroll_status) |status|
+            .{ .scroll = status }
+        else if (picker_view) |view|
+            .{ .picker = view }
+        else
+            null;
+        if (overlay == null and self.ui.labelsActive(monotonicMilliseconds())) {
             const window = self.session.active();
             var label_count: usize = 0;
             for (self.ui.pane_labels[0..self.ui.pane_label_count]) |label| {
@@ -682,12 +688,12 @@ pub const Server = struct {
                 label_items[label_count] = .{ .key = label.key, .rect = pane.rect, .focused = label.pane == window.focused_pane };
                 label_count += 1;
             }
-            label_view = .{ .items = label_items[0..label_count] };
+            overlay = .{ .pane_labels = .{ .items = label_items[0..label_count] } };
         }
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, rename, scroll_status, picker_view, label_view, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
         self.presentation.render_bytes.clearRetainingCapacity();
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
@@ -705,7 +711,7 @@ pub const Server = struct {
                 compositor.renameCursorX(name.len, self.presentation.desired.width) + 1,
             });
             try self.presentation.render_bytes.appendSlice(self.allocator, bytes);
-        } else if (scrolling or labels_active) {
+        } else if (if (overlay) |value| value.hidesCursor() else false) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(&self.session, &self.presentation.render_bytes);
         // The in-process terminal attachment receives ANSI directly. Socket
