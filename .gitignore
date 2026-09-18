@@ -7,3 +7,6 @@ zig-out/
 
 # Zig package downloads
 zig-pkg/
+
+# Local goals and research notes
+research/
