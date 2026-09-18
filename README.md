@@ -61,7 +61,6 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
 | `Ctrl-a H` / `Ctrl-a L` | Move the nearest vertical separator left / right by five cells. |
 | `Ctrl-a J` / `Ctrl-a K` | Move the nearest horizontal separator down / up by five cells. |
-| Resize repeat | `H`/`J`/`K`/`L` repeat without the prefix for 500 ms after a resize; holding Shift repeats naturally. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
