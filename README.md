@@ -65,18 +65,23 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
 | `Ctrl-a ]` | Paste Yam's most recently yanked selection into the focused pane. |
-| Copy mode: `h` / `j` / `k` / `l` | Move the logical cursor left / down / up / right. |
-| Copy mode: `0` / `$` | Move to the start / end of the visible row. |
-| Copy mode: `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
-| Copy mode: `g` / `G` | Move to the top / bottom of history. |
-| Copy mode: `v` or Space | Begin a linear selection at the logical cursor. |
-| Copy mode: `V` | Select the visible row. |
-| Copy mode: `Ctrl-v` | Toggle rectangular selection. |
-| Copy mode: `y` | Yank the active selection into Yam's paste buffer. |
-| Copy mode: Escape | Clear the active selection and remain in copy mode. |
-| Copy mode: `q` | Return to the live pane viewport without yanking. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
+
+#### Copy mode
+
+| Binding | Behavior |
+| --- | --- |
+| `h` / `j` / `k` / `l` | Move the logical cursor left / down / up / right. |
+| `0` / `$` | Move to the start / end of the visible row. |
+| `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
+| `g` / `G` | Move to the top / bottom of history. |
+| `v` or Space | Begin a linear selection at the logical cursor. |
+| `V` | Select the visible row. |
+| `Ctrl-v` | Toggle rectangular selection. |
+| `y` | Yank the active selection into Yam's paste buffer. |
+| Escape | Clear the active selection and remain in copy mode. |
+| `q` | Return to the live pane viewport without yanking. |
 
 ### Configuration
 
