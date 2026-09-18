@@ -10,6 +10,7 @@ These documents record the initial design before implementation creates constrai
 | [04-renderer-roadmap.md](04-renderer-roadmap.md) | Renderer correctness and optimization stages. |
 | [durable-sessions-daemon-plan.md](durable-sessions-daemon-plan.md) | Durable daemon/client architecture plan. |
 | [05-performance-evaluation.md](05-performance-evaluation.md) | Measured bottlenecks, architecture findings, and optimization roadmap. |
+| [06-copy-mode-vi.md](06-copy-mode-vi.md) | Research and phased design for tmux-style Vim copy mode, selection, and copying. |
 
 ## Scope of this research
 

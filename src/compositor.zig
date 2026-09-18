@@ -75,7 +75,15 @@ pub const PickerView = struct { query: []const u8, items: []const PickerItem };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct { items: []const PaneLabel };
 
-pub const ScrollStatus = struct { offset: u64, maximum: u64 };
+pub const CopyCursor = struct { x: u16, y: u16 };
+
+pub const ScrollStatus = struct {
+    offset: u64,
+    maximum: u64,
+    /// Pane-local logical copy cursor. It is painted by Yam, so it remains
+    /// visible while the application's physical cursor is hidden.
+    cursor: ?CopyCursor = null,
+};
 
 /// Every mux overlay supplies the same small contract: identify the rows it
 /// owns for restoration, paint itself after base panes, and state whether it
@@ -89,7 +97,11 @@ pub const Overlay = union(enum) {
 
     pub fn markDamage(self: Overlay, desired: *const frame.Frame, damage: *frame.Damage) void {
         switch (self) {
-            .rename, .scroll => if (desired.height != 0) damage.mark(desired.height - 1),
+            .rename => if (desired.height != 0) damage.mark(desired.height - 1),
+            .scroll => |status| {
+                if (desired.height != 0) damage.mark(desired.height - 1);
+                if (status.cursor) |cursor| if (cursor.y < desired.height) damage.mark(cursor.y);
+            },
             .picker => |view| if (pickerRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .pane_labels => |view| for (view.items) |label| if (label.rect.height != 0) damage.mark(label.rect.y + label.rect.height / 2),
         }
@@ -114,8 +126,20 @@ pub const Overlay = union(enum) {
 
 pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
     if (desired.width == 0 or desired.height == 0) return;
-    var buffer: [96]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buffer, "scroll-mode  {d}/{d}  [C-u/C-d/j/k, q to exit]", .{ status.offset, status.maximum });
+    if (status.cursor) |cursor| {
+        if (cursor.x < desired.width and cursor.y < desired.height) {
+            const cell = desired.cells[cursor.y * desired.width + cursor.x];
+            var style = cell.style;
+            style.inverse = !style.inverse;
+            desired.cells[cursor.y * desired.width + cursor.x].style = style;
+            if (cell.kind == .wide_tail and cursor.x > 0) {
+                const leading = &desired.cells[cursor.y * desired.width + cursor.x - 1];
+                leading.style.inverse = !leading.style.inverse;
+            }
+        }
+    }
+    var buffer: [112]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G, q to exit]", .{ status.offset, status.maximum });
     const y = desired.height - 1;
     const prompt_style = frame.Style{ .inverse = true };
     for (0..desired.width) |x| desired.setBlank(x, y, prompt_style);
@@ -277,7 +301,7 @@ test "scroll overlay replaces only the bottom row" {
 
     try std.testing.expectEqualStrings("preserved", desired.grapheme(desired.cell(0, 0).*, 0));
     try std.testing.expect(desired.cell(0, 2).*.style.inverse);
-    try std.testing.expectEqualStrings("s", desired.grapheme(desired.cell(0, 2).*, 2));
+    try std.testing.expectEqualStrings("c", desired.grapheme(desired.cell(0, 2).*, 2));
 }
 
 test "picker leaves frames smaller than its minimum untouched" {
