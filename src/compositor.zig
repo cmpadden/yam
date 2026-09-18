@@ -8,7 +8,7 @@ const window_mod = @import("window.zig");
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, pane_labels: ?PaneLabelView, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
     if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
@@ -43,22 +43,10 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         }
     }
 
-    if (rename) |name| {
-        if (desired.height != 0) overlay_damage.mark(desired.height - 1);
+    if (overlay) |value| {
+        value.markDamage(desired, overlay_damage);
         damage.merge(overlay_damage);
-        try composeRename(name, desired);
-    } else if (scroll) |status| {
-        if (desired.height != 0) overlay_damage.mark(desired.height - 1);
-        damage.merge(overlay_damage);
-        try composeScroll(status, desired);
-    } else if (picker) |view| {
-        if (pickerRect(view, desired)) |rect| overlay_damage.markRange(rect.y, rect.height);
-        damage.merge(overlay_damage);
-        try composePicker(view, desired);
-    } else if (pane_labels) |view| {
-        for (view.items) |label| if (label.rect.height != 0) overlay_damage.mark(label.rect.y + label.rect.height / 2);
-        damage.merge(overlay_damage);
-        try composePaneLabels(view, desired);
+        try value.compose(desired);
     }
 }
 
@@ -88,6 +76,41 @@ pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct { items: []const PaneLabel };
 
 pub const ScrollStatus = struct { offset: u64, maximum: u64 };
+
+/// Every mux overlay supplies the same small contract: identify the rows it
+/// owns for restoration, paint itself after base panes, and state whether it
+/// owns physical-cursor policy. Variants retain their own layout/rendering;
+/// this intentionally is not a generic widget or panel hierarchy.
+pub const Overlay = union(enum) {
+    rename: []const u8,
+    scroll: ScrollStatus,
+    picker: PickerView,
+    pane_labels: PaneLabelView,
+
+    pub fn markDamage(self: Overlay, desired: *const frame.Frame, damage: *frame.Damage) void {
+        switch (self) {
+            .rename, .scroll => if (desired.height != 0) damage.mark(desired.height - 1),
+            .picker => |view| if (pickerRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
+            .pane_labels => |view| for (view.items) |label| if (label.rect.height != 0) damage.mark(label.rect.y + label.rect.height / 2),
+        }
+    }
+
+    pub fn compose(self: Overlay, desired: *frame.Frame) !void {
+        switch (self) {
+            .rename => |name| try composeRename(name, desired),
+            .scroll => |status| try composeScroll(status, desired),
+            .picker => |view| try composePicker(view, desired),
+            .pane_labels => |view| try composePaneLabels(view, desired),
+        }
+    }
+
+    pub fn hidesCursor(self: Overlay) bool {
+        return switch (self) {
+            .scroll, .pane_labels => true,
+            .rename, .picker => false,
+        };
+    }
+};
 
 pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
     if (desired.width == 0 or desired.height == 0) return;
@@ -196,9 +219,26 @@ test "incremental composition restores rows occupied by a removed overlay" {
     var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
     defer overlay_damage.deinit();
 
-    try compose(&window, separators.items, 238, null, null, null, null, &desired, &damage, &overlay_damage, false);
+    try compose(&window, separators.items, 238, null, &desired, &damage, &overlay_damage, false);
     try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
     try std.testing.expect(!desired.cell(0, 4).style.inverse);
+}
+
+test "overlay contract reports damage and cursor policy" {
+    var desired = try frame.Frame.init(std.testing.allocator, 32, 5);
+    defer desired.deinit();
+    var damage = try frame.Damage.init(std.testing.allocator, 5);
+    defer damage.deinit();
+    const scroll = Overlay{ .scroll = .{ .offset = 1, .maximum = 2 } };
+    scroll.markDamage(&desired, &damage);
+    try std.testing.expectEqual(@as(u8, 1), damage.rows[4]);
+    try std.testing.expect(scroll.hidesCursor());
+
+    damage.clear();
+    const rename = Overlay{ .rename = "main" };
+    rename.markDamage(&desired, &damage);
+    try std.testing.expectEqual(@as(u8, 1), damage.rows[4]);
+    try std.testing.expect(!rename.hidesCursor());
 }
 
 test "pane labels are centered and mark their overlay row" {
@@ -215,7 +255,7 @@ test "pane labels are centered and mark their overlay row" {
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
     var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
 
-    try compose(&window, &.{}, 238, null, null, null, .{ .items = &labels }, &desired, &damage, &overlay_damage, true);
+    try compose(&window, &.{}, 238, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true);
     try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
     try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
     try std.testing.expect(desired.cell(4, 2).style.inverse);
