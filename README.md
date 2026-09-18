@@ -47,14 +47,10 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | --- | --- |
 | `Ctrl-a c` | Create and select a new one-pane window. |
 | `Ctrl-a n` / `Ctrl-a p` | Select the next / previous open window. |
-| `Ctrl-a ,`, then type a name and Return | Rename the active window. |
+| `Ctrl-a ,` | Rename the active window. |
 | `Ctrl-a w` | Open the current-session window picker. |
 | `Ctrl-a ?` | Show session details and a bindings reference. |
 | `Ctrl-a q` | Show temporary pane labels; type a label key to focus that pane. |
-| Pane labels: Escape / other key | Cancel labels; other keys are sent to the previously focused pane. |
-| Picker: text / Backspace | Filter named windows. |
-| Picker: `Ctrl-n` / `Ctrl-p` | Move selection. |
-| Picker: Return / Escape / `q` | Select / cancel. |
 | `Ctrl-a v` | Split the focused pane top/bottom. |
 | `Ctrl-a s` | Split the focused pane left/right. |
 | `Ctrl-a h` / `Ctrl-a l` | Focus the nearest pane to the left / right. |
@@ -64,8 +60,8 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
-| `Ctrl-a ]` | Paste Yam's most recently yanked selection into the focused pane. |
-| `Ctrl-a d` | Detach from the Yam session. |
+| `Ctrl-a ]` | Paste yam's most recently yanked selection into the focused pane. |
+| `Ctrl-a d` | Detach from the yam session. |
 
 #### Copy mode
 
@@ -78,13 +74,21 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `v` or Space | Begin a linear selection at the logical cursor. |
 | `V` | Select the visible row. |
 | `Ctrl-v` | Toggle rectangular selection. |
-| `y` | Yank the active selection into Yam's paste buffer. |
+| `y` | Yank the active selection into yam's paste buffer. |
 | Escape | Clear the active selection and remain in copy mode. |
 | `q` | Return to the live pane viewport without yanking. |
 
+#### Picker
+
+| Binding | Behavior |
+| --- | --- |
+| text / Backspace | Filter named windows. |
+| `Ctrl-n` / `Ctrl-p` | Move selection. |
+| Return / Escape / `q` | Select / cancel. |
+
 ### Configuration
 
-Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
+yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
 
 ```ini
 prefix = ctrl-a
