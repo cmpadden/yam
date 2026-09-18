@@ -42,6 +42,8 @@ typedef struct {
   bool inverse;
   bool invisible;
   bool strikethrough;
+  // True when this cell is in the terminal-owned active selection.
+  bool selected;
 } YamCell;
 
 typedef struct {

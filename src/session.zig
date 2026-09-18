@@ -6,6 +6,7 @@ pub const WindowId = u16;
 pub const PaneId = window_mod.PaneId;
 
 pub const MaxWindows = 16;
+pub const MaxPasteBytes = 1024 * 1024;
 
 /// A Yam session owns an ordered list of windows and a binary split layout
 /// tree per window. This mirrors the eventual runtime ownership model: a
@@ -17,6 +18,9 @@ pub const Session = struct {
     order: [MaxWindows]WindowId = undefined,
     order_len: usize = 0,
     active_window: WindowId = 0,
+    /// Most recently yanked copy-mode selection. Kept session-owned so a
+    /// later paste command can target whichever pane is then focused.
+    paste_buffer: std.ArrayListUnmanaged(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) !Session {
         var value: Session = .{ .allocator = allocator, .journal = journal.Log.init(allocator) };
@@ -29,6 +33,7 @@ pub const Session = struct {
         for (&self.windows) |*maybe| {
             if (maybe.*) |*window| window.deinit();
         }
+        self.paste_buffer.deinit(self.allocator);
         self.journal.deinit();
         self.* = undefined;
     }
@@ -42,6 +47,12 @@ pub const Session = struct {
     /// ordering domains around the server's single event loop.
     pub fn record(self: *Session, kind: journal.Kind, target: journal.Target, detail: journal.Event.Detail) !void {
         _ = try self.journal.append(kind, target, detail);
+    }
+
+    pub fn replacePasteBuffer(self: *Session, bytes: []const u8) !void {
+        if (bytes.len > MaxPasteBytes) return error.PasteTooLarge;
+        try self.paste_buffer.resize(self.allocator, bytes.len);
+        @memcpy(self.paste_buffer.items, bytes);
     }
 
     pub fn createWindow(self: *Session, name: []const u8) !WindowId {
@@ -112,6 +123,16 @@ pub const Session = struct {
         return count;
     }
 };
+
+test "session paste buffer replaces contents and enforces its limit" {
+    var session = try Session.init(std.testing.allocator);
+    defer session.deinit();
+    try session.replacePasteBuffer("first");
+    try session.replacePasteBuffer("second");
+    try std.testing.expectEqualStrings("second", session.paste_buffer.items);
+    var oversized: [MaxPasteBytes + 1]u8 = undefined;
+    try std.testing.expectError(error.PasteTooLarge, session.replacePasteBuffer(&oversized));
+}
 
 test "session preserves creation order when a window slot is reused" {
     var session = try Session.init(std.testing.allocator);

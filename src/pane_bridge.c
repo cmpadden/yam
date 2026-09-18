@@ -299,6 +299,61 @@ uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {
   return target;
 }
 
+bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
+                        uint16_t cursor_x, uint16_t cursor_y, bool rectangle) {
+  if (!pane || !pane->terminal) return false;
+  GhosttyGridRef anchor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef cursor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  // Once installed, Ghostty owns tracked selection endpoints. Read a fresh
+  // anchor snapshot before replacing the selection so scrolling or incoming
+  // PTY output cannot turn Yam's old viewport coordinates into a new anchor.
+  GhosttySelection existing = GHOSTTY_INIT_SIZED(GhosttySelection);
+  const bool has_existing = ghostty_terminal_get(
+      pane->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &existing) == GHOSTTY_SUCCESS;
+  const GhosttyPoint anchor_point = {
+      .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+      .value.coordinate = {.x = anchor_x, .y = anchor_y},
+  };
+  const GhosttyPoint cursor_point = {
+      .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+      .value.coordinate = {.x = cursor_x, .y = cursor_y},
+  };
+  if ((!has_existing &&
+       ghostty_terminal_grid_ref(pane->terminal, anchor_point, &anchor) != GHOSTTY_SUCCESS) ||
+      ghostty_terminal_grid_ref(pane->terminal, cursor_point, &cursor) != GHOSTTY_SUCCESS)
+    return false;
+  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+  selection.start = has_existing ? existing.start : anchor;
+  selection.end = cursor;
+  selection.rectangle = rectangle;
+  return ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION,
+                              &selection) == GHOSTTY_SUCCESS;
+}
+
+void yam_pane_clear_selection(YamPane *pane) {
+  if (pane && pane->terminal)
+    (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
+}
+
+bool yam_pane_selection_copy_alloc(YamPane *pane, uint8_t **bytes, size_t *length) {
+  if (!pane || !pane->terminal || !bytes || !length) return false;
+  *bytes = NULL;
+  *length = 0;
+  const GhosttyTerminalSelectionFormatOptions options = {
+      .size = sizeof(options),
+      .emit = GHOSTTY_FORMATTER_FORMAT_PLAIN,
+      .unwrap = true,
+      .trim = true,
+      .selection = NULL,
+  };
+  return ghostty_terminal_selection_format_alloc(pane->terminal, NULL, options,
+                                                  bytes, length) == GHOSTTY_SUCCESS;
+}
+
+void yam_pane_bytes_free(uint8_t *bytes, size_t length) {
+  ghostty_free(NULL, bytes, length);
+}
+
 void yam_pane_scroll_bottom(YamPane *pane) {
   if (!pane || !pane->terminal)
     return;

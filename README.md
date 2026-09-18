@@ -70,11 +70,17 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
+| `Ctrl-a ]` | Paste Yam's most recently yanked selection into the focused pane. |
 | Copy mode: `h` / `j` / `k` / `l` | Move the logical cursor left / down / up / right. |
 | Copy mode: `0` / `$` | Move to the start / end of the visible row. |
 | Copy mode: `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
 | Copy mode: `g` / `G` | Move to the top / bottom of history. |
-| Copy mode: `q`, Escape, or Return | Return to the live pane viewport. |
+| Copy mode: `v` or Space | Begin a linear selection at the logical cursor. |
+| Copy mode: `V` | Select the visible row. |
+| Copy mode: `Ctrl-v` | Toggle rectangular selection. |
+| Copy mode: `y` | Yank the active selection into Yam's paste buffer. |
+| Copy mode: Escape | Clear the active selection and remain in copy mode. |
+| Copy mode: `q` | Return to the live pane viewport without yanking. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
@@ -96,6 +102,7 @@ bind-rename-window = ,
 bind-picker = w
 bind-pane-labels = q
 bind-scroll-mode = [
+bind-paste = ]
 bind-split-vertical = v
 bind-split-horizontal = s
 bind-focus-next = o
@@ -129,5 +136,10 @@ bind-scroll-line-start = 0
 bind-scroll-line-end = $
 bind-scroll-history-top = g
 bind-scroll-history-bottom = G
-bind-scroll-cancel = q, escape, enter
+bind-scroll-select = v, space
+bind-scroll-select-line = V
+bind-scroll-select-rectangle = ctrl-v
+bind-scroll-clear-selection = escape
+bind-scroll-yank = y
+bind-scroll-cancel = q
 ```
