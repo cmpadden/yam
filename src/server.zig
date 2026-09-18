@@ -132,6 +132,7 @@ pub const UiState = struct {
     rename_buffer: [window_mod.NameMax]u8 = undefined,
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
+    session_details: bool = false,
 
     pub fn deinit(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
@@ -171,6 +172,7 @@ pub const UiState = struct {
     pub fn resetForAttach(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
         self.picker = null;
+        self.session_details = false;
         self.prefix_pending = false;
         self.clearRepeat();
         self.clearLabels();
@@ -693,7 +695,7 @@ pub const Server = struct {
 
     /// Builds one complete client presentation from durable session state.
     /// Callers use this for the first attach and after geometry changes.
-    pub fn render(self: *Server, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, copy_cursor: ?compositor.CopyCursor, picker: ?modal.Picker, full: bool) !void {
+    pub fn render(self: *Server, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, copy_cursor: ?compositor.CopyCursor, picker: ?modal.Picker, session_details: bool, full: bool) !void {
         var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
         var picker_view: ?compositor.PickerView = null;
         if (picker) |value| {
@@ -715,12 +717,20 @@ pub const Server = struct {
             }
         }
         var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
+        const active_window = self.session.active();
         var overlay: ?compositor.Overlay = if (rename) |name|
             .{ .rename = name }
         else if (scroll_status) |status|
             .{ .scroll = .{ .offset = status.offset, .maximum = status.maximum, .cursor = copy_cursor } }
         else if (picker_view) |view|
             .{ .picker = view }
+        else if (session_details)
+            .{ .session_details = .{
+                .active_window = self.session.active_window,
+                .active_name = active_window.nameSlice(),
+                .window_count = self.session.openCount(),
+                .pane_count = active_window.panes.count(),
+            } }
         else
             null;
         if (overlay == null and self.ui.labelsActive(monotonicMilliseconds())) {
@@ -733,10 +743,16 @@ pub const Server = struct {
             }
             overlay = .{ .pane_labels = .{ .items = label_items[0..label_count] } };
         }
+        const theme_config = config_mod.load();
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, .{
+            .foreground = theme_config.modal_foreground,
+            .background = theme_config.modal_background,
+            .border = theme_config.modal_border,
+            .accent = theme_config.modal_accent,
+        }, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
         self.presentation.render_bytes.clearRetainingCapacity();
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
@@ -793,7 +809,7 @@ pub const Server = struct {
         try self.relayout();
         if (attachment_slot.attached()) {
             try session.record(.client_attached, .{}, .none);
-            try self.render(config.pane_active_border, null, false, 0, null, null, true);
+            try self.render(config.pane_active_border, null, false, 0, null, null, false, true);
             self.presentation.frame_dirty = false;
             self.last_render_ms = 0;
         }
@@ -934,6 +950,11 @@ pub const Server = struct {
                             redraw = true;
                             continue;
                         }
+                        if (ui.session_details) {
+                            if (byte == config.prefix or config.session_details.matches(byte) or config.picker_cancel.matches(byte)) ui.session_details = false;
+                            redraw = true;
+                            continue;
+                        }
                         if (ui.renaming) {
                             if (config.rename_accept.matches(byte)) {
                                 try setWindowName(session, ui.rename_buffer[0..ui.rename_length]);
@@ -1068,6 +1089,9 @@ pub const Server = struct {
                             redraw = true;
                         } else if (config.picker.matches(byte)) {
                             ui.picker = modal.Picker.init(allocator, session);
+                            redraw = true;
+                        } else if (config.session_details.matches(byte)) {
+                            ui.session_details = true;
                             redraw = true;
                         } else if (config.pane_labels.matches(byte)) {
                             self.activatePaneLabels(monotonicMilliseconds());
@@ -1226,6 +1250,7 @@ pub const Server = struct {
                     ui.scroll_offset,
                     if (ui.scrolling) copyCursor(session, ui) else null,
                     ui.picker,
+                    ui.session_details,
                     layout_changed or attachment_slot.takeRedraw(),
                 ) catch |err| switch (err) {
                     error.Backpressure, error.MessageTooLarge => try self.detach(),

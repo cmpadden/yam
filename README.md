@@ -49,6 +49,7 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a n` / `Ctrl-a p` | Select the next / previous open window. |
 | `Ctrl-a ,`, then type a name and Return | Rename the active window. |
 | `Ctrl-a w` | Open the current-session window picker. |
+| `Ctrl-a ?` | Show session details and a bindings reference. |
 | `Ctrl-a q` | Show temporary pane labels; type a label key to focus that pane. |
 | Pane labels: Escape / other key | Cancel labels; other keys are sent to the previously focused pane. |
 | Picker: text / Backspace | Filter named windows. |
@@ -84,8 +85,13 @@ Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
 
 ```ini
 prefix = ctrl-a
-pane-border = colour238
-pane-active-border = colour238
+# Theme
+theme-pane-border = colour238
+theme-pane-active-border = colour238
+theme-modal-foreground = default
+theme-modal-background = default
+theme-modal-border = default
+theme-modal-accent = default
 
 # Prefix commands
 bind-detach = d
@@ -94,6 +100,7 @@ bind-next-window = n
 bind-previous-window = p
 bind-rename-window = ,
 bind-picker = w
+bind-session-details = ?
 bind-pane-labels = q
 bind-scroll-mode = [
 bind-paste = ]
