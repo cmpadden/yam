@@ -25,6 +25,7 @@ const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
 const pane_label_timeout_ms: u64 = 2_000;
 const pane_resize_step: u16 = 5;
+const repeat_time_ms: u64 = 500;
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
 const max_pane_labels = 36;
 
@@ -106,8 +107,16 @@ pub const Presentation = struct {
 /// attach transport may explicitly reset modal interaction state.
 pub const PaneLabel = struct { key: u8, pane: layout.PaneId };
 
+pub const RepeatTable = enum { resize };
+
+pub const RepeatState = struct {
+    table: RepeatTable,
+    deadline_ms: u64,
+};
+
 pub const UiState = struct {
     prefix_pending: bool = false,
+    repeat: ?RepeatState = null,
     pane_labels: [max_pane_labels]PaneLabel = undefined,
     pane_label_count: usize = 0,
     pane_labels_until_ms: ?u64 = null,
@@ -121,6 +130,22 @@ pub const UiState = struct {
     pub fn deinit(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
         self.* = undefined;
+    }
+
+    pub fn repeatActive(self: *const UiState, now_ms: u64) bool {
+        return if (self.repeat) |value| now_ms < value.deadline_ms else false;
+    }
+
+    pub fn startRepeat(self: *UiState, table: RepeatTable, now_ms: u64) void {
+        self.repeat = .{ .table = table, .deadline_ms = now_ms + repeat_time_ms };
+    }
+
+    pub fn refreshRepeat(self: *UiState, now_ms: u64) void {
+        self.repeat.?.deadline_ms = now_ms + repeat_time_ms;
+    }
+
+    pub fn clearRepeat(self: *UiState) void {
+        self.repeat = null;
     }
 
     pub fn labelsActive(self: *const UiState, now_ms: u64) bool {
@@ -141,6 +166,7 @@ pub const UiState = struct {
         if (self.picker) |*value| value.deinit();
         self.picker = null;
         self.prefix_pending = false;
+        self.clearRepeat();
         self.clearLabels();
         self.renaming = false;
         self.scrolling = false;
@@ -549,7 +575,12 @@ pub const Server = struct {
         const now_ms = monotonicMilliseconds();
         var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
         if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
+        if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
         return @intCast(timeout_ms);
+    }
+
+    pub fn expireRepeat(self: *Server, now_ms: u64) void {
+        if (!self.ui.repeatActive(now_ms)) self.ui.clearRepeat();
     }
 
     /// Returns true once the timer has removed a visible overlay. The caller
@@ -618,6 +649,7 @@ pub const Server = struct {
     pub fn resize(self: *Server, size: attachment.Size) !bool {
         if (size.columns == self.size.columns and size.rows == self.size.rows) return false;
         self.size = size;
+        self.ui.clearRepeat();
         self.ui.clearLabels();
         try self.presentation.resize(self.allocator, size);
         try self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } });
@@ -797,7 +829,9 @@ pub const Server = struct {
 
             const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
             if (poll_result < 0) continue;
-            var redraw = self.expirePaneLabels(monotonicMilliseconds());
+            const now_ms = monotonicMilliseconds();
+            self.expireRepeat(now_ms);
+            var redraw = self.expirePaneLabels(now_ms);
             var layout_changed = false;
 
             if (listener_poll_index) |index| {
@@ -927,6 +961,15 @@ pub const Server = struct {
                             redraw = true;
                             continue;
                         }
+                        const input_now_ms = monotonicMilliseconds();
+                        if (ui.repeatActive(input_now_ms)) {
+                            if (ui.repeat.?.table == .resize and resizeDirection(config, byte) != null) {
+                                if (try resizeFocusedPane(session, self.size, config, byte)) layout_changed = true;
+                                ui.refreshRepeat(input_now_ms);
+                                continue;
+                            }
+                            ui.clearRepeat();
+                        }
                         if (!ui.prefix_pending) {
                             if (byte == config.prefix) {
                                 ui.prefix_pending = true;
@@ -1003,13 +1046,9 @@ pub const Server = struct {
                             window.focusDirection(direction);
                             if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
                             redraw = true;
-                        } else if (config.resize_left.matches(byte) or config.resize_down.matches(byte) or config.resize_up.matches(byte) or config.resize_right.matches(byte)) {
-                            const window = session.active();
-                            const direction: window_mod.Direction = if (config.resize_left.matches(byte)) .left else if (config.resize_down.matches(byte)) .down else if (config.resize_up.matches(byte)) .up else .right;
-                            if (window.resizeFocused(direction, .{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, pane_resize_step)) {
-                                try session.record(.pane_resized, .{ .window = session.active_window, .pane = window.focused_pane }, .none);
-                                layout_changed = true;
-                            }
+                        } else if (resizeDirection(config, byte) != null) {
+                            if (try resizeFocusedPane(session, self.size, config, byte)) layout_changed = true;
+                            ui.startRepeat(.resize, input_now_ms);
                         } else if (config.close_pane.matches(byte)) {
                             const window = session.active();
                             if (window.focused_pane) |pane| {
@@ -1147,6 +1186,22 @@ fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, size: attac
     return id;
 }
 
+fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
+    if (config.resize_left.matches(byte)) return .left;
+    if (config.resize_down.matches(byte)) return .down;
+    if (config.resize_up.matches(byte)) return .up;
+    if (config.resize_right.matches(byte)) return .right;
+    return null;
+}
+
+fn resizeFocusedPane(session: *session_mod.Session, size: attachment.Size, config: config_mod.Config, key: u8) !bool {
+    const direction = resizeDirection(config, key) orelse return false;
+    const window = session.active();
+    if (!window.resizeFocused(direction, .{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, pane_resize_step)) return false;
+    try session.record(.pane_resized, .{ .window = session.active_window, .pane = window.focused_pane }, .none);
+    return true;
+}
+
 fn ordinaryInputEnd(input: []const u8, start: usize, prefix: u8) usize {
     return std.mem.indexOfScalarPos(u8, input, start, prefix) orelse input.len;
 }
@@ -1209,6 +1264,15 @@ fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
     var sequence: [48]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
     try output.appendSlice(std.heap.c_allocator, bytes);
+}
+
+test "repeatable resize bindings refresh and expire after 500 ms" {
+    var ui = UiState{};
+    ui.startRepeat(.resize, 100);
+    try std.testing.expect(ui.repeatActive(599));
+    ui.refreshRepeat(599);
+    try std.testing.expect(ui.repeatActive(1_098));
+    try std.testing.expect(!ui.repeatActive(1_099));
 }
 
 test "pane labels use stable keys and expire" {
