@@ -66,6 +66,8 @@ can be used to detect Yam or correlate shell tooling with its owning session.
 | `Ctrl-a s` | Split the focused pane left/right (`tmux split-window -h`). |
 | `Ctrl-a h` / `Ctrl-a l` | Focus the nearest pane to the left / right. |
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
+| `Ctrl-a H` / `Ctrl-a L` | Grow the focused pane left / right by five cells. |
+| `Ctrl-a J` / `Ctrl-a K` | Grow the focused pane down / up by five cells. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter scroll mode for the focused pane. |
