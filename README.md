@@ -65,7 +65,7 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
 | `Ctrl-a ]` | Paste Yam's most recently yanked selection into the focused pane. |
-| `Ctrl-a d` | Exit yam and restore the outer terminal. |
+| `Ctrl-a d` | Detach from the Yam session. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
 #### Copy mode
