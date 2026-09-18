@@ -46,8 +46,6 @@ yam events --since 42 <name,id>
 ```
 
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
-Every pane process receives that stable generated ID in `$YAM_SESSION`, which
-can be used to detect Yam or correlate shell tooling with its owning session.
 
 ### Bindings
 
@@ -77,10 +75,44 @@ can be used to detect Yam or correlate shell tooling with its owning session.
 
 ### Configuration
 
-```ini
-# `$XDG_CONFIG_HOME/yam/config`
+Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
 
+```ini
 prefix = ctrl-a
 pane-border = colour238
 pane-active-border = colour238
+
+# Prefix commands
+bind-detach = d
+bind-new-window = c
+bind-next-window = n
+bind-previous-window = p
+bind-rename-window = ,
+bind-picker = w
+bind-pane-labels = q
+bind-scroll-mode = [
+bind-split-vertical = v
+bind-split-horizontal = s
+bind-focus-next = o
+bind-focus-left = h
+bind-focus-down = j
+bind-focus-up = k
+bind-focus-right = l
+bind-close-pane = x
+
+# Modal bindings
+bind-pane-label-cancel = escape
+bind-picker-cancel = q, escape, ctrl-g
+bind-picker-select = enter
+bind-picker-backspace = backspace, delete
+bind-picker-next = ctrl-n
+bind-picker-previous = ctrl-p
+bind-rename-accept = enter
+bind-rename-cancel = escape, ctrl-c
+bind-rename-backspace = backspace, delete
+bind-scroll-half-up = ctrl-u
+bind-scroll-half-down = ctrl-d
+bind-scroll-up = k
+bind-scroll-down = j
+bind-scroll-cancel = q, escape, enter
 ```

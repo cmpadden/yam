@@ -859,7 +859,7 @@ pub const Server = struct {
                                     window.focused_pane = pane_id;
                                     if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
                                 }
-                            } else if (byte != 0x1b) {
+                            } else if (!config.pane_label_cancel.matches(byte)) {
                                 // Match the original modal behavior: an
                                 // unbound key dismisses labels and reaches the
                                 // previously focused pane.
@@ -869,34 +869,33 @@ pub const Server = struct {
                             continue;
                         }
                         if (ui.picker) |*value| {
-                            switch (byte) {
-                                'q', 0x1b, 0x07 => {
-                                    value.deinit();
-                                    ui.picker = null;
-                                },
-                                '\r', '\n' => if (value.selectedId()) |id| {
+                            if (config.picker_cancel.matches(byte)) {
+                                value.deinit();
+                                ui.picker = null;
+                            } else if (config.picker_select.matches(byte)) {
+                                if (value.selectedId()) |id| {
                                     try session.selectWindow(id);
                                     value.deinit();
                                     ui.picker = null;
                                     layout_changed = true;
-                                },
-                                0x7f, 0x08 => value.backspace(session),
-                                0x0e => value.move(1), // Ctrl-n
-                                0x10 => value.move(-1), // Ctrl-p
-                                else => if (byte >= 0x20 and byte < 0x7f) value.append(byte, session) catch {},
-                            }
+                                }
+                            } else if (config.picker_backspace.matches(byte)) {
+                                value.backspace(session);
+                            } else if (config.picker_next.matches(byte)) {
+                                value.move(1);
+                            } else if (config.picker_previous.matches(byte)) {
+                                value.move(-1);
+                            } else if (byte >= 0x20 and byte < 0x7f) value.append(byte, session) catch {};
                             redraw = true;
                             continue;
                         }
                         if (ui.renaming) {
-                            if (byte == '\r' or byte == '\n') {
+                            if (config.rename_accept.matches(byte)) {
                                 try setWindowName(session, ui.rename_buffer[0..ui.rename_length]);
                                 ui.renaming = false;
-                            } else if (byte == 0x1b or byte == 0x03) {
-                                // Escape and Ctrl-c cancel rename mode without changing
-                                // the existing window name.
+                            } else if (config.rename_cancel.matches(byte)) {
                                 ui.renaming = false;
-                            } else if ((byte == 0x7f or byte == 0x08) and ui.rename_length > 0) {
+                            } else if (config.rename_backspace.matches(byte) and ui.rename_length > 0) {
                                 ui.rename_length -= 1;
                             } else if (byte >= 0x20 and byte < 0x7f and ui.rename_length < ui.rename_buffer.len - 1) {
                                 ui.rename_buffer[ui.rename_length] = byte;
@@ -910,17 +909,18 @@ pub const Server = struct {
                             const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
                             const handle = pane.handle orelse continue;
                             const previous_offset = ui.scroll_offset;
-                            switch (byte) {
-                                0x15 => ui.scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2)))), // Ctrl-u
-                                0x04 => ui.scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2))), // Ctrl-d
-                                'k' => ui.scroll_offset = handle.scroll(-1),
-                                'j' => ui.scroll_offset = handle.scroll(1),
-                                'q', 0x1b, '\r', '\n' => {
-                                    handle.scrollBottom();
-                                    ui.scroll_offset = 0;
-                                    ui.scrolling = false;
-                                },
-                                else => {},
+                            if (config.scroll_half_up.matches(byte)) {
+                                ui.scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2))));
+                            } else if (config.scroll_half_down.matches(byte)) {
+                                ui.scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2)));
+                            } else if (config.scroll_up.matches(byte)) {
+                                ui.scroll_offset = handle.scroll(-1);
+                            } else if (config.scroll_down.matches(byte)) {
+                                ui.scroll_offset = handle.scroll(1);
+                            } else if (config.scroll_cancel.matches(byte)) {
+                                handle.scrollBottom();
+                                ui.scroll_offset = 0;
+                                ui.scrolling = false;
                             }
                             if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
                             redraw = true;
@@ -943,91 +943,71 @@ pub const Server = struct {
                         ui.prefix_pending = false;
                         if (byte == config.prefix) {
                             try writeFocused(session, &.{byte});
-                        } else switch (byte) {
-                            'd' => {
-                                try self.clientDisconnected(disconnect_policy == .retain_session);
-                            },
-                            'c' => {
-                                var name: [32]u8 = undefined;
-                                const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
-                                const id = createWindow(session, shell, size, value, self.sessionId()) catch continue;
-                                try session.selectWindow(id);
-                                layout_changed = true;
-                            },
-                            'n' => {
-                                try session.nextWindow(1);
-                                layout_changed = true;
-                            },
-                            'p' => {
-                                try session.nextWindow(-1);
-                                layout_changed = true;
-                            },
-                            ',' => {
-                                ui.renaming = true;
-                                ui.rename_length = 0;
-                                redraw = true;
-                            },
-                            'w' => {
-                                ui.picker = modal.Picker.init(allocator, session);
-                                redraw = true;
-                            },
-                            'q' => {
-                                self.activatePaneLabels(monotonicMilliseconds());
-                                redraw = ui.pane_label_count != 0;
-                            },
-                            '[' => {
-                                const window = session.active();
-                                const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
-                                const handle = pane.handle orelse continue;
-                                ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
-                                ui.scrolling = true;
-                                redraw = true;
-                            },
-                            'v', 's' => {
-                                const window = session.active();
-                                const pane = window.splitFocused(if (byte == 'v') .vertical else .horizontal) catch continue;
-                                const handle = pane_mod.Handle.spawnInSession(shell, 1, 1, self.sessionId()) catch {
-                                    _ = window.removePane(pane);
-                                    continue;
-                                };
-                                window.attachHandle(pane, handle) catch {
-                                    var owned = handle;
-                                    owned.deinit();
-                                    _ = window.removePane(pane);
-                                    continue;
-                                };
-                                try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (byte == 'v') .vertical else .horizontal });
-                                layout_changed = true;
-                            },
-                            'o' => {
-                                const window = session.active();
-                                const previous = window.focused_pane;
-                                window.focusNext();
-                                if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
-                                redraw = true;
-                            },
-                            'h', 'j', 'k', 'l' => {
-                                const window = session.active();
-                                const previous = window.focused_pane;
-                                const direction: window_mod.Direction = switch (byte) {
-                                    'h' => .left,
-                                    'j' => .down,
-                                    'k' => .up,
-                                    'l' => .right,
-                                    else => unreachable,
-                                };
-                                window.focusDirection(direction);
-                                if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
-                                redraw = true;
-                            },
-                            'x' => {
-                                const window = session.active();
-                                if (window.focused_pane) |pane| {
-                                    if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
-                                }
-                                layout_changed = true;
-                            },
-                            else => {},
+                        } else if (config.detach.matches(byte)) {
+                            try self.clientDisconnected(disconnect_policy == .retain_session);
+                        } else if (config.new_window.matches(byte)) {
+                            var name: [32]u8 = undefined;
+                            const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
+                            const id = createWindow(session, shell, size, value, self.sessionId()) catch continue;
+                            try session.selectWindow(id);
+                            layout_changed = true;
+                        } else if (config.next_window.matches(byte)) {
+                            try session.nextWindow(1);
+                            layout_changed = true;
+                        } else if (config.previous_window.matches(byte)) {
+                            try session.nextWindow(-1);
+                            layout_changed = true;
+                        } else if (config.rename_window.matches(byte)) {
+                            ui.renaming = true;
+                            ui.rename_length = 0;
+                            redraw = true;
+                        } else if (config.picker.matches(byte)) {
+                            ui.picker = modal.Picker.init(allocator, session);
+                            redraw = true;
+                        } else if (config.pane_labels.matches(byte)) {
+                            self.activatePaneLabels(monotonicMilliseconds());
+                            redraw = ui.pane_label_count != 0;
+                        } else if (config.scroll_mode.matches(byte)) {
+                            const window = session.active();
+                            const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
+                            const handle = pane.handle orelse continue;
+                            ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
+                            ui.scrolling = true;
+                            redraw = true;
+                        } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {
+                            const window = session.active();
+                            const pane = window.splitFocused(if (config.split_vertical.matches(byte)) .vertical else .horizontal) catch continue;
+                            const handle = pane_mod.Handle.spawnInSession(shell, 1, 1, self.sessionId()) catch {
+                                _ = window.removePane(pane);
+                                continue;
+                            };
+                            window.attachHandle(pane, handle) catch {
+                                var owned = handle;
+                                owned.deinit();
+                                _ = window.removePane(pane);
+                                continue;
+                            };
+                            try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (config.split_vertical.matches(byte)) .vertical else .horizontal });
+                            layout_changed = true;
+                        } else if (config.focus_next.matches(byte)) {
+                            const window = session.active();
+                            const previous = window.focused_pane;
+                            window.focusNext();
+                            if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                            redraw = true;
+                        } else if (config.focus_left.matches(byte) or config.focus_down.matches(byte) or config.focus_up.matches(byte) or config.focus_right.matches(byte)) {
+                            const window = session.active();
+                            const previous = window.focused_pane;
+                            const direction: window_mod.Direction = if (config.focus_left.matches(byte)) .left else if (config.focus_down.matches(byte)) .down else if (config.focus_up.matches(byte)) .up else .right;
+                            window.focusDirection(direction);
+                            if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                            redraw = true;
+                        } else if (config.close_pane.matches(byte)) {
+                            const window = session.active();
+                            if (window.focused_pane) |pane| {
+                                if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
+                            }
+                            layout_changed = true;
                         }
                         if (self.shouldStop() or !attachment_slot.attached()) break;
                     }

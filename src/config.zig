@@ -5,10 +5,63 @@ const c = @cImport({
     @cInclude("stdlib.h");
 });
 
+/// A configurable input binding. A binding may have up to four equivalent
+/// keys, which lets defaults retain terminal-compatible aliases (such as CR
+/// and LF) without making any of them implicit.
+pub const Binding = struct {
+    keys: [4]u8 = .{ 0, 0, 0, 0 },
+    len: u8 = 0,
+
+    pub fn init(comptime values: []const u8) Binding {
+        if (values.len > 4) @compileError("a Yam binding supports at most four keys");
+        var binding = Binding{};
+        for (values, 0..) |value, index| binding.keys[index] = value;
+        binding.len = values.len;
+        return binding;
+    }
+
+    pub fn matches(self: Binding, byte: u8) bool {
+        for (self.keys[0..self.len]) |key| if (key == byte) return true;
+        return false;
+    }
+};
+
 pub const Config = struct {
     prefix: u8 = 0x01,
     pane_border: u8 = 238,
     pane_active_border: u8 = 238,
+
+    detach: Binding = Binding.init(&.{'d'}),
+    new_window: Binding = Binding.init(&.{'c'}),
+    next_window: Binding = Binding.init(&.{'n'}),
+    previous_window: Binding = Binding.init(&.{'p'}),
+    rename_window: Binding = Binding.init(&.{','}),
+    picker: Binding = Binding.init(&.{'w'}),
+    pane_labels: Binding = Binding.init(&.{'q'}),
+    scroll_mode: Binding = Binding.init(&.{'['}),
+    split_vertical: Binding = Binding.init(&.{'v'}),
+    split_horizontal: Binding = Binding.init(&.{'s'}),
+    focus_next: Binding = Binding.init(&.{'o'}),
+    focus_left: Binding = Binding.init(&.{'h'}),
+    focus_down: Binding = Binding.init(&.{'j'}),
+    focus_up: Binding = Binding.init(&.{'k'}),
+    focus_right: Binding = Binding.init(&.{'l'}),
+    close_pane: Binding = Binding.init(&.{'x'}),
+
+    pane_label_cancel: Binding = Binding.init(&.{0x1b}),
+    picker_cancel: Binding = Binding.init(&.{ 'q', 0x1b, 0x07 }),
+    picker_select: Binding = Binding.init(&.{ '\r', '\n' }),
+    picker_backspace: Binding = Binding.init(&.{ 0x7f, 0x08 }),
+    picker_next: Binding = Binding.init(&.{0x0e}),
+    picker_previous: Binding = Binding.init(&.{0x10}),
+    rename_accept: Binding = Binding.init(&.{ '\r', '\n' }),
+    rename_cancel: Binding = Binding.init(&.{ 0x1b, 0x03 }),
+    rename_backspace: Binding = Binding.init(&.{ 0x7f, 0x08 }),
+    scroll_half_up: Binding = Binding.init(&.{0x15}),
+    scroll_half_down: Binding = Binding.init(&.{0x04}),
+    scroll_up: Binding = Binding.init(&.{'k'}),
+    scroll_down: Binding = Binding.init(&.{'j'}),
+    scroll_cancel: Binding = Binding.init(&.{ 'q', 0x1b, '\r', '\n' }),
 };
 
 pub fn load() Config {
@@ -42,33 +95,84 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     const key = std.mem.trim(u8, line[0..equals], " \t");
     const value = std.mem.trim(u8, line[equals + 1 ..], " \t");
     if (std.mem.eql(u8, key, "prefix")) {
-        if (value.len == 6 and std.mem.eql(u8, value[0..5], "ctrl-") and value[5] >= 'a' and value[5] <= 'z') {
-            config.prefix = value[5] - 'a' + 1;
-        }
+        config.prefix = parseKey(value) orelse config.prefix;
     } else if (std.mem.eql(u8, key, "pane-border")) {
         config.pane_border = parseColor(value) orelse config.pane_border;
     } else if (std.mem.eql(u8, key, "pane-active-border")) {
         config.pane_active_border = parseColor(value) orelse config.pane_active_border;
+    } else if (std.mem.startsWith(u8, key, "bind-")) {
+        setBinding(config, key[5..], value);
     }
 }
 
+fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
+    const binding = parseBinding(value) orelse return;
+    inline for (.{
+        .{ "detach", "detach" },                       .{ "new-window", "new_window" },             .{ "next-window", "next_window" },           .{ "previous-window", "previous_window" },
+        .{ "rename-window", "rename_window" },         .{ "picker", "picker" },                     .{ "pane-labels", "pane_labels" },           .{ "scroll-mode", "scroll_mode" },
+        .{ "split-vertical", "split_vertical" },       .{ "split-horizontal", "split_horizontal" }, .{ "focus-next", "focus_next" },             .{ "focus-left", "focus_left" },
+        .{ "focus-down", "focus_down" },               .{ "focus-up", "focus_up" },                 .{ "focus-right", "focus_right" },           .{ "close-pane", "close_pane" },
+        .{ "pane-label-cancel", "pane_label_cancel" }, .{ "picker-cancel", "picker_cancel" },       .{ "picker-select", "picker_select" },       .{ "picker-backspace", "picker_backspace" },
+        .{ "picker-next", "picker_next" },             .{ "picker-previous", "picker_previous" },   .{ "rename-accept", "rename_accept" },       .{ "rename-cancel", "rename_cancel" },
+        .{ "rename-backspace", "rename_backspace" },   .{ "scroll-half-up", "scroll_half_up" },     .{ "scroll-half-down", "scroll_half_down" }, .{ "scroll-up", "scroll_up" },
+        .{ "scroll-down", "scroll_down" },             .{ "scroll-cancel", "scroll_cancel" },
+    }) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) {
+            @field(config, entry[1]) = binding;
+            return;
+        }
+    }
+}
+
+fn parseBinding(value: []const u8) ?Binding {
+    var binding = Binding{};
+    var parts = std.mem.splitScalar(u8, value, ',');
+    while (parts.next()) |raw_part| {
+        const key = parseKey(std.mem.trim(u8, raw_part, " \t")) orelse return null;
+        if (binding.len == binding.keys.len) return null;
+        binding.keys[binding.len] = key;
+        binding.len += 1;
+    }
+    return if (binding.len == 0) null else binding;
+}
+
+fn parseKey(value: []const u8) ?u8 {
+    if (value.len == 1) return value[0];
+    if (value.len == 6 and std.mem.eql(u8, value[0..5], "ctrl-") and value[5] >= 'a' and value[5] <= 'z') return value[5] - 'a' + 1;
+    if (std.mem.eql(u8, value, "escape")) return 0x1b;
+    if (std.mem.eql(u8, value, "enter")) return '\r';
+    if (std.mem.eql(u8, value, "backspace")) return 0x08;
+    if (std.mem.eql(u8, value, "delete")) return 0x7f;
+    if (std.mem.eql(u8, value, "space")) return ' ';
+    if (std.mem.eql(u8, value, "tab")) return '\t';
+    return null;
+}
+
 fn parseColor(value: []const u8) ?u8 {
-    const digits = if (std.mem.startsWith(u8, value, "colour"))
-        value[6..]
-    else if (std.mem.startsWith(u8, value, "color"))
-        value[5..]
-    else
-        return null;
+    const digits = if (std.mem.startsWith(u8, value, "colour")) value[6..] else if (std.mem.startsWith(u8, value, "color")) value[5..] else return null;
     if (digits.len == 0) return null;
     return std.fmt.parseInt(u8, digits, 10) catch null;
 }
 
-test "configuration parser accepts prefix and indexed border colors" {
+test "configuration parser accepts appearance, prefix, and bindings" {
     var config: Config = .{};
     parseLine(&config, " prefix = ctrl-b # comment");
     parseLine(&config, "pane-border = colour42");
     parseLine(&config, "pane-active-border=color255");
+    parseLine(&config, "bind-new-window = n");
+    parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
     try std.testing.expectEqual(@as(u8, 0x02), config.prefix);
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
     try std.testing.expectEqual(@as(u8, 255), config.pane_active_border);
+    try std.testing.expect(config.new_window.matches('n'));
+    try std.testing.expect(config.picker_cancel.matches(0x1b));
+    try std.testing.expect(config.picker_cancel.matches(0x03));
+    try std.testing.expect(!config.picker_cancel.matches('q'));
+}
+
+test "invalid bindings retain their defaults" {
+    var config: Config = .{};
+    parseLine(&config, "bind-detach = ctrl-1");
+    parseLine(&config, "bind-detach = a,b,c,d,e");
+    try std.testing.expect(config.detach.matches('d'));
 }
