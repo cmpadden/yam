@@ -55,8 +55,8 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | Picker: text / Backspace | Filter named windows. |
 | Picker: `Ctrl-n` / `Ctrl-p` | Move selection. |
 | Picker: Return / Escape / `q` | Select / cancel. |
-| `Ctrl-a v` | Split the focused pane top/bottom (`tmux split-window -v`). |
-| `Ctrl-a s` | Split the focused pane left/right (`tmux split-window -h`). |
+| `Ctrl-a v` | Split the focused pane top/bottom. |
+| `Ctrl-a s` | Split the focused pane left/right. |
 | `Ctrl-a h` / `Ctrl-a l` | Focus the nearest pane to the left / right. |
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
 | `Ctrl-a H` / `Ctrl-a L` | Move the nearest vertical separator left / right by five cells. |
