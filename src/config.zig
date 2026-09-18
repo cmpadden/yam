@@ -1,4 +1,5 @@
 const std = @import("std");
+const frame = @import("frame.zig");
 
 const c = @cImport({
     @cInclude("stdio.h");
@@ -30,6 +31,10 @@ pub const Config = struct {
     prefix: u8 = 0x01,
     pane_border: u8 = 238,
     pane_active_border: u8 = 238,
+    modal_foreground: frame.Color = .default,
+    modal_background: frame.Color = .default,
+    modal_border: frame.Color = .default,
+    modal_accent: frame.Color = .default,
 
     detach: Binding = Binding.init(&.{'d'}),
     new_window: Binding = Binding.init(&.{'c'}),
@@ -37,6 +42,7 @@ pub const Config = struct {
     previous_window: Binding = Binding.init(&.{'p'}),
     rename_window: Binding = Binding.init(&.{','}),
     picker: Binding = Binding.init(&.{'w'}),
+    session_details: Binding = Binding.init(&.{'?'}),
     pane_labels: Binding = Binding.init(&.{'q'}),
     scroll_mode: Binding = Binding.init(&.{'['}),
     paste: Binding = Binding.init(&.{']'}),
@@ -104,7 +110,7 @@ pub fn load() Config {
 }
 
 pub fn parseLine(config: *Config, raw_line: []const u8) void {
-    const uncommented = if (std.mem.indexOfScalar(u8, raw_line, '#')) |index| raw_line[0..index] else raw_line;
+    const uncommented = if (commentStart(raw_line)) |index| raw_line[0..index] else raw_line;
     const line = std.mem.trim(u8, uncommented, " \t\r\n");
     if (line.len == 0) return;
     const equals = std.mem.indexOfScalar(u8, line, '=') orelse return;
@@ -112,30 +118,48 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     const value = std.mem.trim(u8, line[equals + 1 ..], " \t");
     if (std.mem.eql(u8, key, "prefix")) {
         config.prefix = parseKey(value) orelse config.prefix;
-    } else if (std.mem.eql(u8, key, "pane-border")) {
+    } else if (std.mem.eql(u8, key, "theme-pane-border")) {
         config.pane_border = parseColor(value) orelse config.pane_border;
-    } else if (std.mem.eql(u8, key, "pane-active-border")) {
+    } else if (std.mem.eql(u8, key, "theme-pane-active-border")) {
         config.pane_active_border = parseColor(value) orelse config.pane_active_border;
+    } else if (std.mem.eql(u8, key, "theme-modal-foreground")) {
+        config.modal_foreground = parseThemeColor(value) orelse config.modal_foreground;
+    } else if (std.mem.eql(u8, key, "theme-modal-background")) {
+        config.modal_background = parseThemeColor(value) orelse config.modal_background;
+    } else if (std.mem.eql(u8, key, "theme-modal-border")) {
+        config.modal_border = parseThemeColor(value) orelse config.modal_border;
+    } else if (std.mem.eql(u8, key, "theme-modal-accent")) {
+        config.modal_accent = parseThemeColor(value) orelse config.modal_accent;
     } else if (std.mem.startsWith(u8, key, "bind-")) {
         setBinding(config, key[5..], value);
     }
 }
 
+fn commentStart(line: []const u8) ?usize {
+    for (line, 0..) |byte, index| {
+        if (byte != '#') continue;
+        if (index == 0 or std.ascii.isWhitespace(line[index - 1])) {
+            if (index + 1 == line.len or std.ascii.isWhitespace(line[index + 1])) return index;
+        }
+    }
+    return null;
+}
+
 fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
     const binding = parseBinding(value) orelse return;
     inline for (.{
-        .{ "detach", "detach" },                       .{ "new-window", "new_window" },                 .{ "next-window", "next_window" },                         .{ "previous-window", "previous_window" },
-        .{ "rename-window", "rename_window" },         .{ "picker", "picker" },                         .{ "pane-labels", "pane_labels" },                         .{ "scroll-mode", "scroll_mode" },
-        .{ "paste", "paste" },                         .{ "split-vertical", "split_vertical" },         .{ "split-horizontal", "split_horizontal" },               .{ "focus-next", "focus_next" },
-        .{ "focus-left", "focus_left" },               .{ "focus-down", "focus_down" },                 .{ "focus-up", "focus_up" },                               .{ "focus-right", "focus_right" },
-        .{ "close-pane", "close_pane" },               .{ "resize-left", "resize_left" },               .{ "resize-down", "resize_down" },                         .{ "resize-up", "resize_up" },
-        .{ "resize-right", "resize_right" },           .{ "pane-label-cancel", "pane_label_cancel" },   .{ "picker-cancel", "picker_cancel" },                     .{ "picker-select", "picker_select" },
-        .{ "picker-backspace", "picker_backspace" },   .{ "picker-next", "picker_next" },               .{ "picker-previous", "picker_previous" },                 .{ "rename-accept", "rename_accept" },
-        .{ "rename-cancel", "rename_cancel" },         .{ "rename-backspace", "rename_backspace" },     .{ "scroll-half-up", "scroll_half_up" },                   .{ "scroll-half-down", "scroll_half_down" },
-        .{ "scroll-up", "scroll_up" },                 .{ "scroll-down", "scroll_down" },               .{ "scroll-left", "scroll_left" },                         .{ "scroll-right", "scroll_right" },
-        .{ "scroll-line-start", "scroll_line_start" }, .{ "scroll-line-end", "scroll_line_end" },       .{ "scroll-history-top", "scroll_history_top" },           .{ "scroll-history-bottom", "scroll_history_bottom" },
-        .{ "scroll-select", "scroll_select" },         .{ "scroll-select-line", "scroll_select_line" }, .{ "scroll-select-rectangle", "scroll_select_rectangle" }, .{ "scroll-clear-selection", "scroll_clear_selection" },
-        .{ "scroll-yank", "scroll_yank" },             .{ "scroll-cancel", "scroll_cancel" },
+        .{ "detach", "detach" },                                 .{ "new-window", "new_window" },               .{ "next-window", "next_window" },               .{ "previous-window", "previous_window" },
+        .{ "rename-window", "rename_window" },                   .{ "picker", "picker" },                       .{ "session-details", "session_details" },       .{ "pane-labels", "pane_labels" },
+        .{ "scroll-mode", "scroll_mode" },                       .{ "paste", "paste" },                         .{ "split-vertical", "split_vertical" },         .{ "split-horizontal", "split_horizontal" },
+        .{ "focus-next", "focus_next" },                         .{ "focus-left", "focus_left" },               .{ "focus-down", "focus_down" },                 .{ "focus-up", "focus_up" },
+        .{ "focus-right", "focus_right" },                       .{ "close-pane", "close_pane" },               .{ "resize-left", "resize_left" },               .{ "resize-down", "resize_down" },
+        .{ "resize-up", "resize_up" },                           .{ "resize-right", "resize_right" },           .{ "pane-label-cancel", "pane_label_cancel" },   .{ "picker-cancel", "picker_cancel" },
+        .{ "picker-select", "picker_select" },                   .{ "picker-backspace", "picker_backspace" },   .{ "picker-next", "picker_next" },               .{ "picker-previous", "picker_previous" },
+        .{ "rename-accept", "rename_accept" },                   .{ "rename-cancel", "rename_cancel" },         .{ "rename-backspace", "rename_backspace" },     .{ "scroll-half-up", "scroll_half_up" },
+        .{ "scroll-half-down", "scroll_half_down" },             .{ "scroll-up", "scroll_up" },                 .{ "scroll-down", "scroll_down" },               .{ "scroll-left", "scroll_left" },
+        .{ "scroll-right", "scroll_right" },                     .{ "scroll-line-start", "scroll_line_start" }, .{ "scroll-line-end", "scroll_line_end" },       .{ "scroll-history-top", "scroll_history_top" },
+        .{ "scroll-history-bottom", "scroll_history_bottom" },   .{ "scroll-select", "scroll_select" },         .{ "scroll-select-line", "scroll_select_line" }, .{ "scroll-select-rectangle", "scroll_select_rectangle" },
+        .{ "scroll-clear-selection", "scroll_clear_selection" }, .{ "scroll-yank", "scroll_yank" },             .{ "scroll-cancel", "scroll_cancel" },
     }) |entry| {
         if (std.mem.eql(u8, name, entry[0])) {
             @field(config, entry[1]) = binding;
@@ -174,21 +198,36 @@ fn parseColor(value: []const u8) ?u8 {
     return std.fmt.parseInt(u8, digits, 10) catch null;
 }
 
+fn parseThemeColor(value: []const u8) ?frame.Color {
+    if (std.mem.eql(u8, value, "default")) return .default;
+    if (parseColor(value)) |index| return if (index < 16) .{ .ansi = @intCast(index) } else .{ .indexed = index };
+    if (value.len != 7 or value[0] != '#') return null;
+    return .{ .rgb = .{
+        .r = std.fmt.parseInt(u8, value[1..3], 16) catch return null,
+        .g = std.fmt.parseInt(u8, value[3..5], 16) catch return null,
+        .b = std.fmt.parseInt(u8, value[5..7], 16) catch return null,
+    } };
+}
+
 test "configuration parser accepts appearance, prefix, and bindings" {
     var config: Config = .{};
     parseLine(&config, " prefix = ctrl-b # comment");
-    parseLine(&config, "pane-border = colour42");
-    parseLine(&config, "pane-active-border=color255");
+    parseLine(&config, "theme-pane-border = colour42");
+    parseLine(&config, "theme-pane-active-border=color255");
+    parseLine(&config, "theme-modal-background = #102030");
     parseLine(&config, "bind-new-window = n");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
+    parseLine(&config, "bind-session-details = ?");
     parseLine(&config, "bind-resize-right = r");
     try std.testing.expectEqual(@as(u8, 0x02), config.prefix);
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
     try std.testing.expectEqual(@as(u8, 255), config.pane_active_border);
+    try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x10, .g = 0x20, .b = 0x30 } }, config.modal_background);
     try std.testing.expect(config.new_window.matches('n'));
     try std.testing.expect(config.picker_cancel.matches(0x1b));
     try std.testing.expect(config.picker_cancel.matches(0x03));
     try std.testing.expect(!config.picker_cancel.matches('q'));
+    try std.testing.expect(config.session_details.matches('?'));
     try std.testing.expect(config.resize_right.matches('r'));
 }
 

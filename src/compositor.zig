@@ -8,7 +8,7 @@ const window_mod = @import("window.zig");
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
     if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
@@ -46,7 +46,7 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
     if (overlay) |value| {
         value.markDamage(desired, overlay_damage);
         damage.merge(overlay_damage);
-        try value.compose(desired);
+        try value.compose(desired, modal_theme);
     }
 }
 
@@ -70,10 +70,23 @@ fn composeRename(name: []const u8, desired: *frame.Frame) !void {
     }
 }
 
+pub const ModalTheme = struct {
+    foreground: frame.Color = .default,
+    background: frame.Color = .default,
+    border: frame.Color = .default,
+    accent: frame.Color = .default,
+};
+
 pub const PickerItem = struct { id: u16, name: []const u8, selected: bool };
 pub const PickerView = struct { query: []const u8, items: []const PickerItem };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct { items: []const PaneLabel };
+pub const SessionDetailsView = struct {
+    active_window: u16,
+    active_name: []const u8,
+    window_count: usize,
+    pane_count: usize,
+};
 
 pub const CopyCursor = struct { x: u16, y: u16 };
 
@@ -93,6 +106,7 @@ pub const Overlay = union(enum) {
     rename: []const u8,
     scroll: ScrollStatus,
     picker: PickerView,
+    session_details: SessionDetailsView,
     pane_labels: PaneLabelView,
 
     pub fn markDamage(self: Overlay, desired: *const frame.Frame, damage: *frame.Damage) void {
@@ -103,15 +117,17 @@ pub const Overlay = union(enum) {
                 if (status.cursor) |cursor| if (cursor.y < desired.height) damage.mark(cursor.y);
             },
             .picker => |view| if (pickerRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
+            .session_details => |view| if (sessionDetailsRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .pane_labels => |view| for (view.items) |label| if (label.rect.height != 0) damage.mark(label.rect.y + label.rect.height / 2),
         }
     }
 
-    pub fn compose(self: Overlay, desired: *frame.Frame) !void {
+    pub fn compose(self: Overlay, desired: *frame.Frame, modal_theme: ModalTheme) !void {
         switch (self) {
             .rename => |name| try composeRename(name, desired),
             .scroll => |status| try composeScroll(status, desired),
-            .picker => |view| try composePicker(view, desired),
+            .picker => |view| try composePicker(view, desired, modal_theme),
+            .session_details => |view| try composeSessionDetails(view, desired, modal_theme),
             .pane_labels => |view| try composePaneLabels(view, desired),
         }
     }
@@ -120,6 +136,7 @@ pub const Overlay = union(enum) {
         return switch (self) {
             .scroll, .pane_labels => true,
             .rename, .picker => false,
+            .session_details => true,
         };
     }
 };
@@ -169,17 +186,64 @@ fn pickerRect(view: PickerView, desired: *const frame.Frame) ?frame.Rect {
     return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
 }
 
-fn composePicker(view: PickerView, desired: *frame.Frame) !void {
+fn sessionDetailsRect(_: SessionDetailsView, desired: *const frame.Frame) ?frame.Rect {
+    if (desired.width < 20 or desired.height < 8) return null;
+    const width = @min(desired.width - 4, @max(@as(usize, 44), desired.width * 3 / 5));
+    const height = @min(desired.height - 2, @as(usize, 14));
+    return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
+}
+
+fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme: ModalTheme) !void {
+    const rect = sessionDetailsRect(view, desired) orelse return;
+    paintModalSurface(rect, desired, theme);
+    const text_style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
+    const border_style = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
+    try textAt(desired, rect.x, rect.y, "┌", border_style);
+    try textAt(desired, rect.x + rect.width - 1, rect.y, "┐", border_style);
+    try textAt(desired, rect.x, rect.y + rect.height - 1, "└", border_style);
+    try textAt(desired, rect.x + rect.width - 1, rect.y + rect.height - 1, "┘", border_style);
+    for (rect.x + 1..rect.x + rect.width - 1) |x| {
+        try textAt(desired, x, rect.y, "─", border_style);
+        try textAt(desired, x, rect.y + rect.height - 1, "─", border_style);
+    }
+    for (rect.y + 1..rect.y + rect.height - 1) |y| {
+        try textAt(desired, rect.x, y, "│", border_style);
+        try textAt(desired, rect.x + rect.width - 1, y, "│", border_style);
+    }
+
+    var active: [128]u8 = undefined;
+    var counts: [128]u8 = undefined;
+    const active_line = try std.fmt.bufPrint(&active, "Active window: {d}  {s}", .{ view.active_window, view.active_name });
+    const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}  Panes in active window: {d}", .{ view.window_count, view.pane_count });
+    const lines = [_][]const u8{
+        "Session details",
+        active_line,
+        count_line,
+        "",
+        "Bindings",
+        "?  close this modal",
+        "w  window picker",
+        "q  pane labels",
+        "d  detach",
+        "[  copy mode",
+        "c  new window",
+    };
+    for (lines, 0..) |line, index| {
+        if (index + 1 >= rect.height - 1) break;
+        const style = if (index == 0 or index == 4) frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true } else text_style;
+        try asciiAt(desired, rect.x + 2, rect.y + 1 + index, rect.x + rect.width - 2, line, style);
+    }
+}
+
+fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !void {
     const rect = pickerRect(view, desired) orelse return;
+    paintModalSurface(rect, desired, theme);
     const width = rect.width;
     const height = rect.height;
     const x0 = rect.x;
     const y0 = rect.y;
-    // Do not paint an opaque palette background: it conflicts with terminal
-    // themes and can expose stale popup geometry during a resize. Text uses
-    // the outer terminal's default foreground; only the border is subdued.
-    const text_style = frame.Style{ .foreground = .{ .ansi = 15 } };
-    const border_style = frame.Style{ .foreground = .{ .indexed = 244 } };
+    const text_style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
+    const border_style = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
     try textAt(desired, x0, y0, "┌", border_style);
     try textAt(desired, x0 + width - 1, y0, "┐", border_style);
     try textAt(desired, x0, y0 + height - 1, "└", border_style);
@@ -194,18 +258,23 @@ fn composePicker(view: PickerView, desired: *frame.Frame) !void {
     }
     var header: [128]u8 = undefined;
     const prompt = try std.fmt.bufPrint(&header, "window> {s}", .{view.query});
-    try asciiAt(desired, x0 + 2, y0 + 1, x0 + width - 2, prompt, .{ .foreground = .{ .indexed = 14 } });
+    try asciiAt(desired, x0 + 2, y0 + 1, x0 + width - 2, prompt, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
     for (view.items, 0..) |item, index| {
         if (index + 3 >= height) break;
         const y = y0 + 2 + index;
         const style = text_style;
         // `›` is one terminal cell but three UTF-8 bytes. Place it as one
         // grapheme instead of feeding its bytes through the ASCII writer.
-        try textAt(desired, x0 + 2, y, if (item.selected) "›" else " ", if (item.selected) frame.Style{ .foreground = .{ .ansi = 14 } } else style);
+        try textAt(desired, x0 + 2, y, if (item.selected) "›" else " ", if (item.selected) frame.Style{ .foreground = theme.accent, .background = theme.background } else style);
         var line: [128]u8 = undefined;
         const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ item.id, item.name });
         try asciiAt(desired, x0 + 4, y, x0 + width - 2, value, style);
     }
+}
+
+fn paintModalSurface(rect: frame.Rect, desired: *frame.Frame, theme: ModalTheme) void {
+    const style = frame.Style{ .background = theme.background };
+    for (rect.y..rect.y + rect.height) |y| for (rect.x..rect.x + rect.width) |x| desired.setBlank(x, y, style);
 }
 
 fn textAt(desired: *frame.Frame, x: usize, y: usize, text: []const u8, style: frame.Style) !void {
@@ -243,7 +312,7 @@ test "incremental composition restores rows occupied by a removed overlay" {
     var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
     defer overlay_damage.deinit();
 
-    try compose(&window, separators.items, 238, null, &desired, &damage, &overlay_damage, false);
+    try compose(&window, separators.items, 238, .{}, null, &desired, &damage, &overlay_damage, false);
     try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
     try std.testing.expect(!desired.cell(0, 4).style.inverse);
 }
@@ -279,7 +348,7 @@ test "pane labels are centered and mark their overlay row" {
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
     var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
 
-    try compose(&window, &.{}, 238, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true);
+    try compose(&window, &.{}, 238, .{}, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true);
     try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
     try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
     try std.testing.expect(desired.cell(4, 2).style.inverse);
@@ -308,7 +377,7 @@ test "picker leaves frames smaller than its minimum untouched" {
     var desired = try frame.Frame.init(std.testing.allocator, 11, 5);
     defer desired.deinit();
     try desired.set(0, 0, "x", .text, .{});
-    try composePicker(.{ .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired);
+    try composePicker(.{ .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired, .{});
     try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(0, 0).*, 0));
     try std.testing.expectEqual(@as(usize, 1), desired.grapheme_rows[0].items.len);
 }
