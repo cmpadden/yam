@@ -75,7 +75,8 @@ pub const Config = struct {
     scroll_select_line: Binding = Binding.init(&.{'V'}),
     scroll_select_rectangle: Binding = Binding.init(&.{0x16}),
     scroll_clear_selection: Binding = Binding.init(&.{0x1b}),
-    scroll_cancel: Binding = Binding.init(&.{ 'q', 0x1b, '\r', '\n' }),
+    scroll_yank: Binding = Binding.init(&.{'y'}),
+    scroll_cancel: Binding = Binding.init(&.{'q'}),
 };
 
 pub fn load() Config {
@@ -132,7 +133,8 @@ fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
         .{ "rename-backspace", "rename_backspace" },     .{ "scroll-half-up", "scroll_half_up" },                   .{ "scroll-half-down", "scroll_half_down" },             .{ "scroll-up", "scroll_up" },
         .{ "scroll-down", "scroll_down" },               .{ "scroll-left", "scroll_left" },                         .{ "scroll-right", "scroll_right" },                     .{ "scroll-line-start", "scroll_line_start" },
         .{ "scroll-line-end", "scroll_line_end" },       .{ "scroll-history-top", "scroll_history_top" },           .{ "scroll-history-bottom", "scroll_history_bottom" },   .{ "scroll-select", "scroll_select" },
-        .{ "scroll-select-line", "scroll_select_line" }, .{ "scroll-select-rectangle", "scroll_select_rectangle" }, .{ "scroll-clear-selection", "scroll_clear_selection" }, .{ "scroll-cancel", "scroll_cancel" },
+        .{ "scroll-select-line", "scroll_select_line" }, .{ "scroll-select-rectangle", "scroll_select_rectangle" }, .{ "scroll-clear-selection", "scroll_clear_selection" }, .{ "scroll-yank", "scroll_yank" },
+        .{ "scroll-cancel", "scroll_cancel" },
     }) |entry| {
         if (std.mem.eql(u8, name, entry[0])) {
             @field(config, entry[1]) = binding;

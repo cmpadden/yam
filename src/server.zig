@@ -969,6 +969,15 @@ pub const Server = struct {
                                 if (ui.copy_anchor != null) {
                                     ui.copy_rectangle = !ui.copy_rectangle;
                                 }
+                            } else if (config.scroll_yank.matches(byte)) {
+                                if (ui.copy_anchor != null) {
+                                    const copied = try handle.copySelection(allocator);
+                                    defer allocator.free(copied);
+                                    try session.replacePasteBuffer(copied);
+                                    ui.copy_anchor = null;
+                                    ui.copy_rectangle = false;
+                                    handle.clearSelection();
+                                }
                             } else if (config.scroll_clear_selection.matches(byte)) {
                                 ui.copy_anchor = null;
                                 ui.copy_rectangle = false;

@@ -63,6 +63,15 @@ pub const Handle = struct {
         c.yam_pane_clear_selection(self.raw);
     }
 
+    pub fn copySelection(self: Handle, allocator: std.mem.Allocator) ![]u8 {
+        var bytes: ?[*]u8 = null;
+        var length: usize = 0;
+        if (!c.yam_pane_selection_copy_alloc(self.raw, &bytes, &length)) return error.SelectionCopyFailed;
+        defer if (bytes) |value| c.yam_pane_bytes_free(value, length);
+        if (length == 0) return allocator.alloc(u8, 0);
+        return allocator.dupe(u8, bytes.?[0..length]);
+    }
+
     pub fn scrollBottom(self: Handle) void {
         c.yam_pane_scroll_bottom(self.raw);
     }

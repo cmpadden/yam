@@ -77,8 +77,9 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | Copy mode: `v` or Space | Begin a linear selection at the logical cursor. |
 | Copy mode: `V` | Select the visible row. |
 | Copy mode: `Ctrl-v` | Toggle rectangular selection. |
-| Copy mode: Escape | Clear the active selection. |
-| Copy mode: `q` or Return | Return to the live pane viewport. |
+| Copy mode: `y` | Yank the active selection into Yam's paste buffer. |
+| Copy mode: Escape | Clear the active selection and remain in copy mode. |
+| Copy mode: `q` | Return to the live pane viewport without yanking. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
@@ -137,5 +138,6 @@ bind-scroll-select = v, space
 bind-scroll-select-line = V
 bind-scroll-select-rectangle = ctrl-v
 bind-scroll-clear-selection = escape
-bind-scroll-cancel = q, escape, enter
+bind-scroll-yank = y
+bind-scroll-cancel = q
 ```

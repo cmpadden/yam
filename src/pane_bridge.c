@@ -335,6 +335,25 @@ void yam_pane_clear_selection(YamPane *pane) {
     (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
 }
 
+bool yam_pane_selection_copy_alloc(YamPane *pane, uint8_t **bytes, size_t *length) {
+  if (!pane || !pane->terminal || !bytes || !length) return false;
+  *bytes = NULL;
+  *length = 0;
+  const GhosttyTerminalSelectionFormatOptions options = {
+      .size = sizeof(options),
+      .emit = GHOSTTY_FORMATTER_FORMAT_PLAIN,
+      .unwrap = true,
+      .trim = true,
+      .selection = NULL,
+  };
+  return ghostty_terminal_selection_format_alloc(pane->terminal, NULL, options,
+                                                  bytes, length) == GHOSTTY_SUCCESS;
+}
+
+void yam_pane_bytes_free(uint8_t *bytes, size_t length) {
+  ghostty_free(NULL, bytes, length);
+}
+
 void yam_pane_scroll_bottom(YamPane *pane) {
   if (!pane || !pane->terminal)
     return;
