@@ -57,6 +57,8 @@ can be used to detect Yam or correlate shell tooling with its owning session.
 | `Ctrl-a n` / `Ctrl-a p` | Select the next / previous open window. |
 | `Ctrl-a ,`, then type a name and Return | Rename the active window. |
 | `Ctrl-a w` | Open the current-session window picker. |
+| `Ctrl-a q` | Show temporary pane labels; type a label key to focus that pane. |
+| Pane labels: Escape / other key | Cancel labels; other keys are sent to the previously focused pane. |
 | Picker: text / Backspace | Filter named windows. |
 | Picker: `Ctrl-n` / `Ctrl-p` | Move selection. |
 | Picker: Return / Escape / `q` | Select / cancel. |

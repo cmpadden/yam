@@ -8,7 +8,7 @@ const window_mod = @import("window.zig");
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, rename: ?[]const u8, scroll: ?ScrollStatus, picker: ?PickerView, pane_labels: ?PaneLabelView, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
     if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
@@ -55,6 +55,10 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         if (pickerRect(view, desired)) |rect| overlay_damage.markRange(rect.y, rect.height);
         damage.merge(overlay_damage);
         try composePicker(view, desired);
+    } else if (pane_labels) |view| {
+        for (view.items) |label| if (label.rect.height != 0) overlay_damage.mark(label.rect.y + label.rect.height / 2);
+        damage.merge(overlay_damage);
+        try composePaneLabels(view, desired);
     }
 }
 
@@ -80,6 +84,8 @@ fn composeRename(name: []const u8, desired: *frame.Frame) !void {
 
 pub const PickerItem = struct { id: u16, name: []const u8, selected: bool };
 pub const PickerView = struct { query: []const u8, items: []const PickerItem };
+pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
+pub const PaneLabelView = struct { items: []const PaneLabel };
 
 pub const ScrollStatus = struct { offset: u64, maximum: u64 };
 
@@ -93,6 +99,19 @@ pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
     for (text, 0..) |byte, x| {
         if (x >= desired.width) break;
         try desired.set(x, y, &.{byte}, .text, prompt_style);
+    }
+}
+
+fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame) !void {
+    for (view.items) |label| {
+        const length: usize = 3; // [0] and [a] are one terminal-cell keys.
+        if (label.rect.width < length or label.rect.height == 0) continue;
+        const x = label.rect.x + (label.rect.width - length) / 2;
+        const y = label.rect.y + label.rect.height / 2;
+        const style = if (label.focused) frame.Style{ .inverse = true } else frame.Style{ .bold = true };
+        try desired.set(x, y, "[", .text, style);
+        try desired.set(x + 1, y, &.{label.key}, .text, style);
+        try desired.set(x + 2, y, "]", .text, style);
     }
 }
 
@@ -177,9 +196,30 @@ test "incremental composition restores rows occupied by a removed overlay" {
     var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
     defer overlay_damage.deinit();
 
-    try compose(&window, separators.items, 238, null, null, null, &desired, &damage, &overlay_damage, false);
+    try compose(&window, separators.items, 238, null, null, null, null, &desired, &damage, &overlay_damage, false);
     try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
     try std.testing.expect(!desired.cell(0, 4).style.inverse);
+}
+
+test "pane labels are centered and mark their overlay row" {
+    var desired = try frame.Frame.init(std.testing.allocator, 10, 5);
+    defer desired.deinit();
+    var damage = try frame.Damage.init(std.testing.allocator, 5);
+    defer damage.deinit();
+    var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
+    defer overlay_damage.deinit();
+    var window = window_mod.Window.init(std.testing.allocator, "main");
+    defer window.deinit();
+    const pane_id = try window.createInitialPane();
+    const pane = window.panes.getPtr(pane_id).?;
+    pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
+    var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
+
+    try compose(&window, &.{}, 238, null, null, null, .{ .items = &labels }, &desired, &damage, &overlay_damage, true);
+    try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
+    try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
+    try std.testing.expect(desired.cell(4, 2).style.inverse);
+    try std.testing.expectEqual(@as(u8, 1), overlay_damage.rows[2]);
 }
 
 test "rename cursor stays within the terminal width" {
