@@ -68,6 +68,7 @@ can be used to detect Yam or correlate shell tooling with its owning session.
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
 | `Ctrl-a H` / `Ctrl-a L` | Move the nearest vertical separator left / right by five cells. |
 | `Ctrl-a J` / `Ctrl-a K` | Move the nearest horizontal separator down / up by five cells. |
+| Resize repeat | `H`/`J`/`K`/`L` repeat without the prefix for 500 ms after a resize; holding Shift repeats naturally. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter scroll mode for the focused pane. |
