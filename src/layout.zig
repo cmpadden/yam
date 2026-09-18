@@ -154,18 +154,22 @@ pub const Tree = struct {
                 const result = if (in_first) first_result else self.resizeNode(split.second, pane, direction, second, amount);
                 if (result != .found) return result;
 
-                const grows_first = switch (direction) {
-                    .down => split.direction == .vertical and in_first,
-                    .right => split.direction == .horizontal and in_first,
+                // Directions move the nearest applicable separator, like
+                // tmux's resize-pane. A pane can therefore grow or shrink:
+                // moving a separator down/right enlarges its first side,
+                // while moving it up/left enlarges its second side.
+                const moves_forward = switch (direction) {
+                    .down => split.direction == .vertical,
+                    .right => split.direction == .horizontal,
                     .up, .left => false,
                 };
-                const shrinks_first = switch (direction) {
-                    .up => split.direction == .vertical and !in_first,
-                    .left => split.direction == .horizontal and !in_first,
+                const moves_backward = switch (direction) {
+                    .up => split.direction == .vertical,
+                    .left => split.direction == .horizontal,
                     .down, .right => false,
                 };
-                if (!grows_first and !shrinks_first) return .found;
-                const resized_first = if (grows_first)
+                if (!moves_forward and !moves_backward) return .found;
+                const resized_first = if (moves_forward)
                     @min(available - 1, first_size +| amount)
                 else
                     first_size -| @min(amount, first_size - 1);
@@ -272,10 +276,19 @@ test "directional resize moves the nearest shared separator" {
     try std.testing.expectEqual(@as(u16, 16), rects.get(top).?.height);
     try std.testing.expectEqual(@as(u16, 7), rects.get(bottom).?.height);
 
-    try std.testing.expect(tree.resizePane(bottom, .up, bounds, 5));
+    // The top pane can shrink as well: moving its lower separator upward
+    // grows the bottom pane.
+    try std.testing.expect(tree.resizePane(top, .up, bounds, 5));
     try tree.assignRects(bounds, &rects, &separators);
     try std.testing.expectEqual(@as(u16, 11), rects.get(top).?.height);
     try std.testing.expectEqual(@as(u16, 12), rects.get(bottom).?.height);
+
+    // Conversely, moving that same separator downward from the lower pane
+    // shrinks the focused pane.
+    try std.testing.expect(tree.resizePane(bottom, .down, bounds, 5));
+    try tree.assignRects(bounds, &rects, &separators);
+    try std.testing.expectEqual(@as(u16, 16), rects.get(top).?.height);
+    try std.testing.expectEqual(@as(u16, 7), rects.get(bottom).?.height);
 }
 
 test "removing a pane promotes its sibling subtree" {
