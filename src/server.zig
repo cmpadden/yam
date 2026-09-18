@@ -1085,6 +1085,8 @@ pub const Server = struct {
                             handle.clearSelection();
                             ui.scrolling = true;
                             redraw = true;
+                        } else if (config.paste.matches(byte)) {
+                            try writeFocused(session, session.paste_buffer.items);
                         } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {
                             const window = session.active();
                             const pane = window.splitFocused(if (config.split_vertical.matches(byte)) .vertical else .horizontal) catch continue;

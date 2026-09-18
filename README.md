@@ -70,6 +70,7 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
+| `Ctrl-a ]` | Paste Yam's most recently yanked selection into the focused pane. |
 | Copy mode: `h` / `j` / `k` / `l` | Move the logical cursor left / down / up / right. |
 | Copy mode: `0` / `$` | Move to the start / end of the visible row. |
 | Copy mode: `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
@@ -101,6 +102,7 @@ bind-rename-window = ,
 bind-picker = w
 bind-pane-labels = q
 bind-scroll-mode = [
+bind-paste = ]
 bind-split-vertical = v
 bind-split-horizontal = s
 bind-focus-next = o
