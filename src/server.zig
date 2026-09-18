@@ -121,8 +121,12 @@ pub const UiState = struct {
     pane_label_count: usize = 0,
     pane_labels_until_ms: ?u64 = null,
     renaming: bool = false,
+    /// Copy mode owns a logical cursor rather than exposing the application's
+    /// cursor. Coordinates are local to the focused pane's visible viewport.
     scrolling: bool = false,
     scroll_offset: u64 = 0,
+    copy_cursor_x: u16 = 0,
+    copy_cursor_y: u16 = 0,
     rename_buffer: [window_mod.NameMax]u8 = undefined,
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
@@ -171,6 +175,8 @@ pub const UiState = struct {
         self.renaming = false;
         self.scrolling = false;
         self.scroll_offset = 0;
+        self.copy_cursor_x = 0;
+        self.copy_cursor_y = 0;
         self.rename_length = 0;
     }
 };
@@ -683,7 +689,7 @@ pub const Server = struct {
 
     /// Builds one complete client presentation from durable session state.
     /// Callers use this for the first attach and after geometry changes.
-    pub fn render(self: *Server, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, picker: ?modal.Picker, full: bool) !void {
+    pub fn render(self: *Server, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, copy_cursor: ?compositor.CopyCursor, picker: ?modal.Picker, full: bool) !void {
         var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
         var picker_view: ?compositor.PickerView = null;
         if (picker) |value| {
@@ -708,7 +714,7 @@ pub const Server = struct {
         var overlay: ?compositor.Overlay = if (rename) |name|
             .{ .rename = name }
         else if (scroll_status) |status|
-            .{ .scroll = status }
+            .{ .scroll = .{ .offset = status.offset, .maximum = status.maximum, .cursor = copy_cursor } }
         else if (picker_view) |view|
             .{ .picker = view }
         else
@@ -783,7 +789,7 @@ pub const Server = struct {
         try self.relayout();
         if (attachment_slot.attached()) {
             try session.record(.client_attached, .{}, .none);
-            try self.render(config.pane_active_border, null, false, 0, null, true);
+            try self.render(config.pane_active_border, null, false, 0, null, null, true);
             self.presentation.frame_dirty = false;
             self.last_render_ms = 0;
         }
@@ -944,14 +950,33 @@ pub const Server = struct {
                             const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
                             const handle = pane.handle orelse continue;
                             const previous_offset = ui.scroll_offset;
+                            const height = pane.rect.height;
+                            const width = pane.rect.width;
                             if (config.scroll_half_up.matches(byte)) {
-                                ui.scroll_offset = handle.scroll(-@as(i64, @intCast(@max(1, pane.rect.height / 2))));
+                                const amount: u16 = @intCast(@max(1, height / 2));
+                                if (ui.copy_cursor_y < amount) ui.scroll_offset = handle.scroll(-@as(i64, @intCast(amount - ui.copy_cursor_y))) else ui.copy_cursor_y -= amount;
                             } else if (config.scroll_half_down.matches(byte)) {
-                                ui.scroll_offset = handle.scroll(@intCast(@max(1, pane.rect.height / 2)));
+                                const amount: u16 = @intCast(@max(1, height / 2));
+                                if (ui.copy_cursor_y + amount >= height) ui.scroll_offset = handle.scroll(@intCast(ui.copy_cursor_y + amount - (height - 1))) else ui.copy_cursor_y += amount;
                             } else if (config.scroll_up.matches(byte)) {
-                                ui.scroll_offset = handle.scroll(-1);
+                                if (ui.copy_cursor_y == 0) ui.scroll_offset = handle.scroll(-1) else ui.copy_cursor_y -= 1;
                             } else if (config.scroll_down.matches(byte)) {
-                                ui.scroll_offset = handle.scroll(1);
+                                if (ui.copy_cursor_y + 1 >= height) ui.scroll_offset = handle.scroll(1) else ui.copy_cursor_y += 1;
+                            } else if (config.scroll_left.matches(byte) and ui.copy_cursor_x > 0) {
+                                ui.copy_cursor_x -= 1;
+                            } else if (config.scroll_right.matches(byte) and ui.copy_cursor_x + 1 < width) {
+                                ui.copy_cursor_x += 1;
+                            } else if (config.scroll_line_start.matches(byte)) {
+                                ui.copy_cursor_x = 0;
+                            } else if (config.scroll_line_end.matches(byte) and width != 0) {
+                                ui.copy_cursor_x = @intCast(width - 1);
+                            } else if (config.scroll_history_top.matches(byte)) {
+                                ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
+                                ui.copy_cursor_y = 0;
+                            } else if (config.scroll_history_bottom.matches(byte)) {
+                                handle.scrollBottom();
+                                ui.scroll_offset = 0;
+                                ui.copy_cursor_y = @intCast(height -| 1);
                             } else if (config.scroll_cancel.matches(byte)) {
                                 handle.scrollBottom();
                                 ui.scroll_offset = 0;
@@ -1016,6 +1041,9 @@ pub const Server = struct {
                             const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
                             const handle = pane.handle orelse continue;
                             ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
+                            const cursor = handle.cursor();
+                            ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
+                            ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
                             ui.scrolling = true;
                             redraw = true;
                         } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {
@@ -1155,6 +1183,7 @@ pub const Server = struct {
                     if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
                     ui.scrolling,
                     ui.scroll_offset,
+                    if (ui.scrolling) copyCursor(session, ui) else null,
                     ui.picker,
                     layout_changed or attachment_slot.takeRedraw(),
                 ) catch |err| switch (err) {
@@ -1184,6 +1213,13 @@ fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, size: attac
     }
     try window.attachHandle(pane, handle);
     return id;
+}
+
+fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.CopyCursor {
+    const window = session.active();
+    const pane = window.panes.get(window.focused_pane orelse return null) orelse return null;
+    if (ui.copy_cursor_x >= pane.rect.width or ui.copy_cursor_y >= pane.rect.height) return null;
+    return .{ .x = @intCast(pane.rect.x + ui.copy_cursor_x), .y = @intCast(pane.rect.y + ui.copy_cursor_y) };
 }
 
 fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {

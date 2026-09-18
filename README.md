@@ -69,10 +69,12 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 | Resize repeat | `H`/`J`/`K`/`L` repeat without the prefix for 500 ms after a resize; holding Shift repeats naturally. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
-| `Ctrl-a [` | Enter scroll mode for the focused pane. |
-| Scroll mode: `Ctrl-u` / `Ctrl-d` | Scroll up / down half a pane. |
-| Scroll mode: `k` / `j` | Scroll up / down one row. |
-| Scroll mode: `q`, Escape, or Return | Return to the live pane viewport. |
+| `Ctrl-a [` | Enter copy mode for the focused pane. |
+| Copy mode: `h` / `j` / `k` / `l` | Move the logical cursor left / down / up / right. |
+| Copy mode: `0` / `$` | Move to the start / end of the visible row. |
+| Copy mode: `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
+| Copy mode: `g` / `G` | Move to the top / bottom of history. |
+| Copy mode: `q`, Escape, or Return | Return to the live pane viewport. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
 
@@ -121,5 +123,11 @@ bind-scroll-half-up = ctrl-u
 bind-scroll-half-down = ctrl-d
 bind-scroll-up = k
 bind-scroll-down = j
+bind-scroll-left = h
+bind-scroll-right = l
+bind-scroll-line-start = 0
+bind-scroll-line-end = $
+bind-scroll-history-top = g
+bind-scroll-history-bottom = G
 bind-scroll-cancel = q, escape, enter
 ```
