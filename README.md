@@ -102,6 +102,10 @@ bind-focus-down = j
 bind-focus-up = k
 bind-focus-right = l
 bind-close-pane = x
+bind-resize-left = H
+bind-resize-down = J
+bind-resize-up = K
+bind-resize-right = L
 
 # Modal bindings
 bind-pane-label-cancel = escape
