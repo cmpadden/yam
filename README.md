@@ -12,16 +12,10 @@
 Requires Zig 0.16.0 or newer:
 
 ```sh
-# interactive
-zig build run
-
-# development
-zig build
-zig build test
-zig build benchmark
-
-# release
-zig build -Doptimize=ReleaseFast --prefix ~/.local
+just run
+just build
+just test
+just install
 ```
 
 ### Sessions
