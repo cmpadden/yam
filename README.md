@@ -84,10 +84,20 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 ### Configuration
 
 Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
+Create the fully commented default file with `yam config init`; it never
+overwrites an existing file. `yam config list` prints the current file.
 
 ```ini
 prefix = ctrl-a
-# Theme
+# default-shell =
+# default-command =
+
+# Prefix bindings may create a split pane with a command. These entries are
+# repeatable; `cwd=` is optional and must be an absolute path.
+# bind-spawn-pane = d : vertical : ssh devbox
+# bind-spawn-pane = p : horizontal : cwd=/Users/me/src/project : ssh production.example
+
+# theme
 theme-pane-border = colour238
 theme-pane-active-border = colour238
 theme-modal-foreground = default
@@ -95,7 +105,7 @@ theme-modal-background = default
 theme-modal-border = default
 theme-modal-accent = default
 
-# Prefix commands
+# prefix commands
 bind-detach = d
 bind-new-window = c
 bind-next-window = n
@@ -119,7 +129,7 @@ bind-resize-down = J
 bind-resize-up = K
 bind-resize-right = L
 
-# Modal bindings
+# modal bindings
 bind-pane-label-cancel = escape
 bind-picker-cancel = q, escape, ctrl-g
 bind-picker-select = enter

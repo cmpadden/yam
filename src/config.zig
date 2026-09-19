@@ -1,9 +1,14 @@
 const std = @import("std");
 const frame = @import("frame.zig");
+const layout = @import("layout.zig");
 
 const c = @cImport({
+    @cInclude("errno.h");
+    @cInclude("fcntl.h");
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
+    @cInclude("sys/stat.h");
+    @cInclude("unistd.h");
 });
 
 /// A configurable input binding. A binding may have up to four equivalent
@@ -27,8 +32,42 @@ pub const Binding = struct {
     }
 };
 
+pub const SpawnBinding = struct {
+    key: Binding,
+    direction: layout.SplitDirection,
+    command: [Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (Config.MaxLaunchText + 1),
+    command_len: u8 = 0,
+    cwd: [Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (Config.MaxLaunchText + 1),
+    cwd_len: u8 = 0,
+
+    pub fn matches(self: *const SpawnBinding, byte: u8) bool {
+        return self.key.matches(byte);
+    }
+
+    pub fn commandPtr(self: *const SpawnBinding) [*:0]const u8 {
+        return self.command[0..self.command_len :0].ptr;
+    }
+
+    pub fn commandSlice(self: *const SpawnBinding) []const u8 {
+        return self.command[0..self.command_len];
+    }
+
+    pub fn cwdPtr(self: *const SpawnBinding) ?[*:0]const u8 {
+        return if (self.cwd_len == 0) null else self.cwd[0..self.cwd_len :0].ptr;
+    }
+};
+
 pub const Config = struct {
+    pub const MaxLaunchText = 255;
+    pub const MaxSpawnBindings = 16;
+
     prefix: u8 = 0x01,
+    default_shell: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
+    default_shell_len: u8 = 0,
+    default_command: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
+    default_command_len: u8 = 0,
+    spawn_bindings: [MaxSpawnBindings]SpawnBinding = undefined,
+    spawn_binding_len: u8 = 0,
     pane_border: u8 = 238,
     pane_active_border: u8 = 238,
     modal_foreground: frame.Color = .default,
@@ -84,22 +123,26 @@ pub const Config = struct {
     scroll_clear_selection: Binding = Binding.init(&.{0x1b}),
     scroll_yank: Binding = Binding.init(&.{'y'}),
     scroll_cancel: Binding = Binding.init(&.{'q'}),
+
+    /// Falls back to the invoking process's SHELL when unset.
+    pub fn shell(self: *const Config, fallback: [*:0]const u8) [*:0]const u8 {
+        return if (self.default_shell_len == 0) fallback else self.default_shell[0..self.default_shell_len :0].ptr;
+    }
+
+    pub fn command(self: *const Config) ?[*:0]const u8 {
+        return if (self.default_command_len == 0) null else self.default_command[0..self.default_command_len :0].ptr;
+    }
+
+    pub fn spawnBinding(self: *const Config, byte: u8) ?*const SpawnBinding {
+        for (self.spawn_bindings[0..self.spawn_binding_len]) |*binding| if (binding.matches(byte)) return binding;
+        return null;
+    }
 };
 
 pub fn load() Config {
     var config: Config = .{};
     var path_buffer: [4096]u8 = undefined;
-    const path = blk: {
-        if (c.getenv("XDG_CONFIG_HOME")) |raw| {
-            const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-            if (home.len != 0) break :blk std.fmt.bufPrintZ(&path_buffer, "{s}/yam/config", .{home}) catch return config;
-        }
-        if (c.getenv("HOME")) |raw| {
-            const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-            if (home.len != 0) break :blk std.fmt.bufPrintZ(&path_buffer, "{s}/.config/yam/config", .{home}) catch return config;
-        }
-        return config;
-    };
+    const path = configPath(&path_buffer) orelse return config;
     const file = c.fopen(path.ptr, "r") orelse return config;
     defer _ = c.fclose(file);
     var line_buffer: [512]u8 = undefined;
@@ -108,6 +151,156 @@ pub fn load() Config {
     }
     return config;
 }
+
+/// Creates the default configuration once. Existing user configuration is
+/// never replaced.
+pub fn initialize() !void {
+    var base_buffer: [4096]u8 = undefined;
+    const base = configBaseDirectory(&base_buffer) orelse return error.ConfigPathUnavailable;
+    try ensureDirectory(base.ptr);
+    var directory_buffer: [4096]u8 = undefined;
+    const directory = configDirectory(&directory_buffer) orelse return error.ConfigPathUnavailable;
+    try ensureDirectory(directory.ptr);
+    var path_buffer: [4096]u8 = undefined;
+    const path = configPath(&path_buffer) orelse return error.ConfigPathUnavailable;
+    if (c.access(path.ptr, c.F_OK) == 0) return error.ConfigAlreadyExists;
+    const fd = c.open(path.ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL, c.S_IRUSR | c.S_IWUSR);
+    if (fd < 0) return error.ConfigCreateFailed;
+    defer _ = c.close(fd);
+    try writeAll(fd, DefaultFile);
+}
+
+pub fn readCurrent(destination: []u8) ![]const u8 {
+    var path_buffer: [4096]u8 = undefined;
+    const path = configPath(&path_buffer) orelse return error.ConfigPathUnavailable;
+    const fd = c.open(path.ptr, c.O_RDONLY);
+    if (fd < 0) return error.ConfigNotFound;
+    defer _ = c.close(fd);
+    const count = c.read(fd, destination.ptr, destination.len);
+    if (count < 0) return error.ConfigReadFailed;
+    if (@as(usize, @intCast(count)) == destination.len) return error.ConfigTooLarge;
+    return destination[0..@intCast(count)];
+}
+
+fn configPath(buffer: []u8) ?[:0]const u8 {
+    if (c.getenv("XDG_CONFIG_HOME")) |raw| {
+        const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/yam/config", .{home}) catch null;
+    }
+    if (c.getenv("HOME")) |raw| {
+        const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/.config/yam/config", .{home}) catch null;
+    }
+    return null;
+}
+
+fn configBaseDirectory(buffer: []u8) ?[:0]const u8 {
+    if (c.getenv("XDG_CONFIG_HOME")) |raw| {
+        const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}", .{home}) catch null;
+    }
+    if (c.getenv("HOME")) |raw| {
+        const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/.config", .{home}) catch null;
+    }
+    return null;
+}
+
+fn configDirectory(buffer: []u8) ?[:0]const u8 {
+    if (c.getenv("XDG_CONFIG_HOME")) |raw| {
+        const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/yam", .{home}) catch null;
+    }
+    if (c.getenv("HOME")) |raw| {
+        const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/.config/yam", .{home}) catch null;
+    }
+    return null;
+}
+
+fn ensureDirectory(path: [*:0]const u8) !void {
+    if (c.access(path, c.F_OK) == 0) return;
+    if (c.mkdir(path, c.S_IRWXU) != 0) return error.ConfigDirectoryCreateFailed;
+}
+
+fn writeAll(fd: c_int, bytes: []const u8) !void {
+    var remaining = bytes;
+    while (remaining.len != 0) {
+        const count = c.write(fd, remaining.ptr, remaining.len);
+        if (count <= 0) return error.ConfigWriteFailed;
+        remaining = remaining[@intCast(count)..];
+    }
+}
+
+pub const DefaultFile =
+    \\# Yam configuration
+    \\prefix = ctrl-a
+    \\# default-shell =
+    \\# default-command =
+    \\
+    \\# Prefix bindings may create a split pane with a command. These entries are
+    \\# repeatable; `cwd=` is optional and must be an absolute path.
+    \\# bind-spawn-pane = d : vertical : ssh devbox
+    \\
+    \\# theme
+    \\theme-pane-border = colour238
+    \\theme-pane-active-border = colour238
+    \\theme-modal-foreground = default
+    \\theme-modal-background = default
+    \\theme-modal-border = default
+    \\theme-modal-accent = default
+    \\
+    \\# Prefix commands
+    \\bind-detach = d
+    \\bind-new-window = c
+    \\bind-next-window = n
+    \\bind-previous-window = p
+    \\bind-rename-window = ,
+    \\bind-picker = w
+    \\bind-session-details = ?
+    \\bind-pane-labels = q
+    \\bind-scroll-mode = [
+    \\bind-paste = ]
+    \\bind-split-vertical = v
+    \\bind-split-horizontal = s
+    \\bind-focus-next = o
+    \\bind-focus-left = h
+    \\bind-focus-down = j
+    \\bind-focus-up = k
+    \\bind-focus-right = l
+    \\bind-close-pane = x
+    \\bind-resize-left = H
+    \\bind-resize-down = J
+    \\bind-resize-up = K
+    \\bind-resize-right = L
+    \\
+    \\# Modal bindings
+    \\bind-pane-label-cancel = escape
+    \\bind-picker-cancel = q, escape, ctrl-g
+    \\bind-picker-select = enter
+    \\bind-picker-backspace = backspace, delete
+    \\bind-picker-next = ctrl-n
+    \\bind-picker-previous = ctrl-p
+    \\bind-rename-accept = enter
+    \\bind-rename-cancel = escape, ctrl-c
+    \\bind-rename-backspace = backspace, delete
+    \\bind-scroll-half-up = ctrl-u
+    \\bind-scroll-half-down = ctrl-d
+    \\bind-scroll-up = k
+    \\bind-scroll-down = j
+    \\bind-scroll-left = h
+    \\bind-scroll-right = l
+    \\bind-scroll-line-start = 0
+    \\bind-scroll-line-end = $
+    \\bind-scroll-history-top = g
+    \\bind-scroll-history-bottom = G
+    \\bind-scroll-select = v, space
+    \\bind-scroll-select-line = V
+    \\bind-scroll-select-rectangle = ctrl-v
+    \\bind-scroll-clear-selection = escape
+    \\bind-scroll-yank = y
+    \\bind-scroll-cancel = q
+;
 
 pub fn parseLine(config: *Config, raw_line: []const u8) void {
     const uncommented = if (commentStart(raw_line)) |index| raw_line[0..index] else raw_line;
@@ -118,6 +311,12 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     const value = std.mem.trim(u8, line[equals + 1 ..], " \t");
     if (std.mem.eql(u8, key, "prefix")) {
         config.prefix = parseKey(value) orelse config.prefix;
+    } else if (std.mem.eql(u8, key, "default-shell")) {
+        setLaunchText(&config.default_shell, &config.default_shell_len, value);
+    } else if (std.mem.eql(u8, key, "default-command")) {
+        setLaunchText(&config.default_command, &config.default_command_len, value);
+    } else if (std.mem.eql(u8, key, "bind-spawn-pane")) {
+        addSpawnBinding(config, value);
     } else if (std.mem.eql(u8, key, "theme-pane-border")) {
         config.pane_border = parseColor(value) orelse config.pane_border;
     } else if (std.mem.eql(u8, key, "theme-pane-active-border")) {
@@ -133,6 +332,35 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     } else if (std.mem.startsWith(u8, key, "bind-")) {
         setBinding(config, key[5..], value);
     }
+}
+
+fn setLaunchText(destination: []u8, length: *u8, value: []const u8) void {
+    if (value.len > Config.MaxLaunchText or std.mem.indexOfScalar(u8, value, 0) != null) return;
+    @memset(destination, 0);
+    @memcpy(destination[0..value.len], value);
+    length.* = @intCast(value.len);
+}
+
+fn addSpawnBinding(config: *Config, value: []const u8) void {
+    if (config.spawn_binding_len == Config.MaxSpawnBindings) return;
+    const first = std.mem.indexOfScalar(u8, value, ':') orelse return;
+    const second_relative = std.mem.indexOfScalar(u8, value[first + 1 ..], ':') orelse return;
+    const second = first + 1 + second_relative;
+    const key = parseBinding(std.mem.trim(u8, value[0..first], " \t")) orelse return;
+    const direction = std.meta.stringToEnum(layout.SplitDirection, std.mem.trim(u8, value[first + 1 .. second], " \t")) orelse return;
+    var command = std.mem.trim(u8, value[second + 1 ..], " \t");
+    var cwd: []const u8 = "";
+    if (std.mem.startsWith(u8, command, "cwd=")) {
+        const separator = std.mem.indexOfScalar(u8, command, ':') orelse return;
+        cwd = std.mem.trim(u8, command[4..separator], " \t");
+        command = std.mem.trim(u8, command[separator + 1 ..], " \t");
+    }
+    if (command.len == 0 or command.len > Config.MaxLaunchText or cwd.len > Config.MaxLaunchText) return;
+    const index = config.spawn_binding_len;
+    config.spawn_bindings[index] = .{ .key = key, .direction = direction };
+    setLaunchText(&config.spawn_bindings[index].command, &config.spawn_bindings[index].command_len, command);
+    setLaunchText(&config.spawn_bindings[index].cwd, &config.spawn_bindings[index].cwd_len, cwd);
+    config.spawn_binding_len += 1;
 }
 
 fn commentStart(line: []const u8) ?usize {
@@ -215,6 +443,10 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     parseLine(&config, "theme-pane-border = colour42");
     parseLine(&config, "theme-pane-active-border=color255");
     parseLine(&config, "theme-modal-background = #102030");
+    parseLine(&config, "default-shell = /bin/zsh");
+    parseLine(&config, "default-command = ssh devbox");
+    parseLine(&config, "bind-spawn-pane = d : vertical : ssh devbox");
+    parseLine(&config, "bind-spawn-pane = p : horizontal : cwd=/tmp : ssh production.example");
     parseLine(&config, "bind-new-window = n");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
     parseLine(&config, "bind-session-details = ?");
@@ -222,6 +454,12 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expectEqual(@as(u8, 0x02), config.prefix);
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
     try std.testing.expectEqual(@as(u8, 255), config.pane_active_border);
+    try std.testing.expectEqualStrings("/bin/zsh", config.default_shell[0..config.default_shell_len]);
+    try std.testing.expectEqualStrings("ssh devbox", config.default_command[0..config.default_command_len]);
+    try std.testing.expect(config.spawnBinding('d') != null);
+    try std.testing.expectEqual(layout.SplitDirection.horizontal, config.spawnBinding('p').?.direction);
+    try std.testing.expectEqualStrings("ssh devbox", config.spawnBinding('d').?.commandSlice());
+    try std.testing.expectEqualStrings("/tmp", config.spawnBinding('p').?.cwd[0..config.spawnBinding('p').?.cwd_len]);
     try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x10, .g = 0x20, .b = 0x30 } }, config.modal_background);
     try std.testing.expect(config.new_window.matches('n'));
     try std.testing.expect(config.picker_cancel.matches(0x1b));
