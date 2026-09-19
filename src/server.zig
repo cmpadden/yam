@@ -15,6 +15,7 @@ const journal = @import("journal.zig");
 const window_mod = @import("window.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("poll.h");
     @cInclude("sys/ioctl.h");
     @cInclude("unistd.h");

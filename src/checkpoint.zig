@@ -5,6 +5,7 @@ const session_mod = @import("session.zig");
 const window_mod = @import("window.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("time.h");
 });
 

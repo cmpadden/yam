@@ -3,6 +3,7 @@ const attachment = @import("attachment.zig");
 const server_mod = @import("server.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("fcntl.h");
     @cInclude("sys/ioctl.h");
     @cInclude("termios.h");

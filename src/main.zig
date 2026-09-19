@@ -9,6 +9,7 @@ const transport = @import("transport.zig");
 const table_mod = @import("table.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("fcntl.h");
     @cInclude("time.h");
     @cInclude("unistd.h");

@@ -3,6 +3,7 @@ const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("errno.h");
     @cInclude("fcntl.h");
     @cInclude("stdio.h");

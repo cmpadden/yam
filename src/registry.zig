@@ -2,6 +2,7 @@ const std = @import("std");
 const transport = @import("transport.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("transport_bridge.h");
     @cInclude("time.h");
     @cInclude("unistd.h");

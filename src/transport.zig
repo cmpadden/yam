@@ -2,6 +2,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("poll.h");
     @cInclude("transport_bridge.h");
     @cInclude("unistd.h");

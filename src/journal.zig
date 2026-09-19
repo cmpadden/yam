@@ -1,6 +1,7 @@
 const std = @import("std");
 const durability = @import("durability.zig");
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("time.h");
 });
 
