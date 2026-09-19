@@ -84,6 +84,8 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 ### Configuration
 
 Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
+Create the fully commented default file with `yam config init`; it never
+overwrites an existing file. `yam config list` prints the current file.
 
 ```ini
 prefix = ctrl-a

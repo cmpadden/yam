@@ -1,5 +1,6 @@
 const std = @import("std");
 const checkpoint = @import("checkpoint.zig");
+const config_mod = @import("config.zig");
 const client = @import("client.zig");
 const daemon = @import("daemon.zig");
 const durability = @import("durability.zig");
@@ -32,6 +33,7 @@ fn run(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, command.?, "sessions") and equal(args.next(), "list") and args.next() == null) return listSessions();
     if (std.mem.eql(u8, command.?, "session")) return sessionCommand(init, &args);
+    if (std.mem.eql(u8, command.?, "config")) return configCommand(&args);
     if (std.mem.eql(u8, command.?, "events")) return eventsCommand(&args);
     return error.InvalidCommand;
 }
@@ -47,6 +49,8 @@ fn printHelp() void {
         \\  yam session attach <name-or-id>               Attach a live session
         \\  yam session restore <name-or-id>              Restore a saved workspace with fresh shells
         \\  yam session delete <name-or-id>               Delete a live session
+        \\  yam config init                               Create the default config file
+        \\  yam config list                               Print the current config file
         \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
         \\
         \\Options:
@@ -61,6 +65,8 @@ fn errorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.InvalidCommand => "invalid command",
         error.InvalidSessionName => "invalid session name",
+        error.ConfigAlreadyExists => "config file already exists",
+        error.ConfigNotFound => "config file not found; use `yam config init`",
         error.SessionNotFound => "session not found; use `yam sessions list`",
         error.AmbiguousSessionName => "session name is ambiguous; use its generated ID from `yam sessions list`",
         error.InvalidSessionId => "invalid internal session ID",
@@ -109,6 +115,20 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
         return client.run(paths.socketPath().ptr);
     }
     if (std.mem.eql(u8, action, "delete")) return client.requestDelete(paths.socketPath().ptr);
+    return error.InvalidCommand;
+}
+
+fn configCommand(args: anytype) !void {
+    const action = args.next() orelse return error.InvalidCommand;
+    if (args.next() != null) return error.InvalidCommand;
+    if (std.mem.eql(u8, action, "init")) return config_mod.initialize();
+    if (std.mem.eql(u8, action, "list")) {
+        var bytes: [64 * 1024]u8 = undefined;
+        const content = try config_mod.readCurrent(&bytes);
+        try writeStdout(content);
+        if (content.len == 0 or content[content.len - 1] != '\n') try writeStdout("\n");
+        return;
+    }
     return error.InvalidCommand;
 }
 
@@ -209,7 +229,11 @@ fn writeTable(table: *const table_mod.Table) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
     try table.write(&bytes);
-    var remaining = bytes.items;
+    try writeStdout(bytes.items);
+}
+
+fn writeStdout(bytes: []const u8) !void {
+    var remaining = bytes;
     while (remaining.len != 0) {
         const count = c.write(1, remaining.ptr, remaining.len);
         if (count <= 0) return error.StdoutWriteFailed;
