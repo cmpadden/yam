@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("pane_bridge.h");
 });
 

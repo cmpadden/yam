@@ -7,6 +7,7 @@ const server_mod = @import("server.zig");
 const transport = @import("transport.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("unistd.h");
 });
 

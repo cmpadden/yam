@@ -3,6 +3,7 @@ const frame = @import("frame.zig");
 const snapshot = @import("snapshot.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("pane_bridge.h");
     @cInclude("unistd.h");
 });

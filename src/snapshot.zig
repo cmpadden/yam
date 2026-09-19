@@ -2,6 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("vt_snapshot.h");
 });
 

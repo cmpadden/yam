@@ -9,6 +9,7 @@ const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("poll.h");
     @cInclude("time.h");
     @cInclude("unistd.h");

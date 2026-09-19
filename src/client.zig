@@ -5,6 +5,7 @@ const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
 const c = @cImport({
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("fcntl.h");
     @cInclude("poll.h");
     @cInclude("sys/ioctl.h");
