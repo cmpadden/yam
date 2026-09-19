@@ -18,8 +18,8 @@ ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length);
 /// Starts an interactive shell when command is NULL; otherwise runs command
 /// through `shell -lc` in the pane's PTY.
 YamPane *yam_pane_create(const char *shell, const char *command,
-                         uint16_t columns, uint16_t rows,
-                         const char *session_id);
+                         const char *working_directory, uint16_t columns,
+                         uint16_t rows, const char *session_id);
 
 /// Terminate the pane's process group, reap it, and release PTY/VT resources.
 void yam_pane_destroy(YamPane *pane);

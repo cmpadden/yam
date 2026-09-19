@@ -1,5 +1,6 @@
 const std = @import("std");
 const frame = @import("frame.zig");
+const layout = @import("layout.zig");
 
 const c = @cImport({
     @cInclude("stdio.h");
@@ -27,14 +28,42 @@ pub const Binding = struct {
     }
 };
 
+pub const SpawnBinding = struct {
+    key: Binding,
+    direction: layout.SplitDirection,
+    command: [Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (Config.MaxLaunchText + 1),
+    command_len: u8 = 0,
+    cwd: [Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (Config.MaxLaunchText + 1),
+    cwd_len: u8 = 0,
+
+    pub fn matches(self: *const SpawnBinding, byte: u8) bool {
+        return self.key.matches(byte);
+    }
+
+    pub fn commandPtr(self: *const SpawnBinding) [*:0]const u8 {
+        return self.command[0..self.command_len :0].ptr;
+    }
+
+    pub fn commandSlice(self: *const SpawnBinding) []const u8 {
+        return self.command[0..self.command_len];
+    }
+
+    pub fn cwdPtr(self: *const SpawnBinding) ?[*:0]const u8 {
+        return if (self.cwd_len == 0) null else self.cwd[0..self.cwd_len :0].ptr;
+    }
+};
+
 pub const Config = struct {
     pub const MaxLaunchText = 255;
+    pub const MaxSpawnBindings = 16;
 
     prefix: u8 = 0x01,
     default_shell: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
     default_shell_len: u8 = 0,
     default_command: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
     default_command_len: u8 = 0,
+    spawn_bindings: [MaxSpawnBindings]SpawnBinding = undefined,
+    spawn_binding_len: u8 = 0,
     pane_border: u8 = 238,
     pane_active_border: u8 = 238,
     modal_foreground: frame.Color = .default,
@@ -99,6 +128,11 @@ pub const Config = struct {
     pub fn command(self: *const Config) ?[*:0]const u8 {
         return if (self.default_command_len == 0) null else self.default_command[0..self.default_command_len :0].ptr;
     }
+
+    pub fn spawnBinding(self: *const Config, byte: u8) ?*const SpawnBinding {
+        for (self.spawn_bindings[0..self.spawn_binding_len]) |*binding| if (binding.matches(byte)) return binding;
+        return null;
+    }
 };
 
 pub fn load() Config {
@@ -137,6 +171,8 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
         setLaunchText(&config.default_shell, &config.default_shell_len, value);
     } else if (std.mem.eql(u8, key, "default-command")) {
         setLaunchText(&config.default_command, &config.default_command_len, value);
+    } else if (std.mem.eql(u8, key, "bind-spawn-pane")) {
+        addSpawnBinding(config, value);
     } else if (std.mem.eql(u8, key, "theme-pane-border")) {
         config.pane_border = parseColor(value) orelse config.pane_border;
     } else if (std.mem.eql(u8, key, "theme-pane-active-border")) {
@@ -159,6 +195,28 @@ fn setLaunchText(destination: []u8, length: *u8, value: []const u8) void {
     @memset(destination, 0);
     @memcpy(destination[0..value.len], value);
     length.* = @intCast(value.len);
+}
+
+fn addSpawnBinding(config: *Config, value: []const u8) void {
+    if (config.spawn_binding_len == Config.MaxSpawnBindings) return;
+    const first = std.mem.indexOfScalar(u8, value, ':') orelse return;
+    const second_relative = std.mem.indexOfScalar(u8, value[first + 1 ..], ':') orelse return;
+    const second = first + 1 + second_relative;
+    const key = parseBinding(std.mem.trim(u8, value[0..first], " \t")) orelse return;
+    const direction = std.meta.stringToEnum(layout.SplitDirection, std.mem.trim(u8, value[first + 1 .. second], " \t")) orelse return;
+    var command = std.mem.trim(u8, value[second + 1 ..], " \t");
+    var cwd: []const u8 = "";
+    if (std.mem.startsWith(u8, command, "cwd=")) {
+        const separator = std.mem.indexOfScalar(u8, command, ':') orelse return;
+        cwd = std.mem.trim(u8, command[4..separator], " \t");
+        command = std.mem.trim(u8, command[separator + 1 ..], " \t");
+    }
+    if (command.len == 0 or command.len > Config.MaxLaunchText or cwd.len > Config.MaxLaunchText) return;
+    const index = config.spawn_binding_len;
+    config.spawn_bindings[index] = .{ .key = key, .direction = direction };
+    setLaunchText(&config.spawn_bindings[index].command, &config.spawn_bindings[index].command_len, command);
+    setLaunchText(&config.spawn_bindings[index].cwd, &config.spawn_bindings[index].cwd_len, cwd);
+    config.spawn_binding_len += 1;
 }
 
 fn commentStart(line: []const u8) ?usize {
@@ -242,7 +300,9 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     parseLine(&config, "theme-pane-active-border=color255");
     parseLine(&config, "theme-modal-background = #102030");
     parseLine(&config, "default-shell = /bin/zsh");
-    parseLine(&config, "default-command = devbox attach");
+    parseLine(&config, "default-command = ssh devbox");
+    parseLine(&config, "bind-spawn-pane = d : vertical : ssh devbox");
+    parseLine(&config, "bind-spawn-pane = p : horizontal : cwd=/tmp : ssh production.example");
     parseLine(&config, "bind-new-window = n");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
     parseLine(&config, "bind-session-details = ?");
@@ -251,7 +311,11 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
     try std.testing.expectEqual(@as(u8, 255), config.pane_active_border);
     try std.testing.expectEqualStrings("/bin/zsh", config.default_shell[0..config.default_shell_len]);
-    try std.testing.expectEqualStrings("devbox attach", config.default_command[0..config.default_command_len]);
+    try std.testing.expectEqualStrings("ssh devbox", config.default_command[0..config.default_command_len]);
+    try std.testing.expect(config.spawnBinding('d') != null);
+    try std.testing.expectEqual(layout.SplitDirection.horizontal, config.spawnBinding('p').?.direction);
+    try std.testing.expectEqualStrings("ssh devbox", config.spawnBinding('d').?.commandSlice());
+    try std.testing.expectEqualStrings("/tmp", config.spawnBinding('p').?.cwd[0..config.spawnBinding('p').?.cwd_len]);
     try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x10, .g = 0x20, .b = 0x30 } }, config.modal_background);
     try std.testing.expect(config.new_window.matches('n'));
     try std.testing.expect(config.picker_cancel.matches(0x1b));

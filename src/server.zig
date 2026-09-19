@@ -1119,10 +1119,25 @@ pub const Server = struct {
                             redraw = true;
                         } else if (config.paste.matches(byte)) {
                             try writeFocused(session, session.paste_buffer.items);
+                        } else if (config.spawnBinding(byte)) |binding| {
+                            const window = session.active();
+                            const pane = window.splitFocused(binding.direction) catch continue;
+                            const handle = pane_mod.Handle.spawnInSession(launch_shell, binding.commandPtr(), binding.cwdPtr(), 1, 1, self.sessionId()) catch {
+                                _ = window.removePane(pane);
+                                continue;
+                            };
+                            window.attachHandle(pane, handle) catch {
+                                var owned = handle;
+                                owned.deinit();
+                                _ = window.removePane(pane);
+                                continue;
+                            };
+                            try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (binding.direction == .vertical) .vertical else .horizontal });
+                            layout_changed = true;
                         } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {
                             const window = session.active();
                             const pane = window.splitFocused(if (config.split_vertical.matches(byte)) .vertical else .horizontal) catch continue;
-                            const handle = pane_mod.Handle.spawnInSession(launch_shell, launch_command, 1, 1, self.sessionId()) catch {
+                            const handle = pane_mod.Handle.spawnInSession(launch_shell, launch_command, null, 1, 1, self.sessionId()) catch {
                                 _ = window.removePane(pane);
                                 continue;
                             };
@@ -1285,7 +1300,7 @@ pub const Server = struct {
             var iterator = window.panes.iterator();
             while (iterator.next()) |entry| {
                 if (entry.value_ptr.handle != null) continue;
-                const handle = try pane_mod.Handle.spawnInSession(shell, command, 1, 1, self.sessionId());
+                const handle = try pane_mod.Handle.spawnInSession(shell, command, null, 1, 1, self.sessionId());
                 entry.value_ptr.handle = handle;
             }
         };
@@ -1297,7 +1312,7 @@ fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[
     errdefer session.closeWindow(id) catch {};
     const window = &(session.windows[id].?);
     const pane = window.focused_pane.?;
-    const handle = try pane_mod.Handle.spawnInSession(shell, command, size.columns, size.rows, session_id);
+    const handle = try pane_mod.Handle.spawnInSession(shell, command, null, size.columns, size.rows, session_id);
     errdefer {
         var owned = handle;
         owned.deinit();

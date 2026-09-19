@@ -11,11 +11,11 @@ pub const Handle = struct {
     raw: *c.YamPane,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
-        return spawnInSession(shell, null, columns, rows, null);
+        return spawnInSession(shell, null, null, columns, rows, null);
     }
 
-    pub fn spawnInSession(shell: [*:0]const u8, command: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
-        return .{ .raw = c.yam_pane_create(shell, command, columns, rows, session_id) orelse return error.SpawnFailed };
+    pub fn spawnInSession(shell: [*:0]const u8, command: ?[*:0]const u8, cwd: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
+        return .{ .raw = c.yam_pane_create(shell, command, cwd, columns, rows, session_id) orelse return error.SpawnFailed };
     }
 
     pub fn deinit(self: *Handle) void {
@@ -131,7 +131,7 @@ pub const DrainResult = union(enum) {
 test "pane child receives its Yam session ID" {
     const shell = "/bin/sh";
     const session_id = "test-session-id";
-    var handle = try Handle.spawnInSession(shell, null, 80, 24, session_id);
+    var handle = try Handle.spawnInSession(shell, null, null, 80, 24, session_id);
     defer handle.deinit();
     const command = "printf '<%s>\\n' \"$YAM_SESSION\"\n";
     try std.testing.expectEqual(command.len, try handle.write(command));
@@ -156,7 +156,7 @@ test "pane child receives its Yam session ID" {
 test "pane runs a configured shell command" {
     const shell = "/bin/sh";
     const command: [:0]const u8 = "printf '<yam-command>'";
-    var handle = try Handle.spawnInSession(shell, command.ptr, 80, 24, null);
+    var handle = try Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
     defer handle.deinit();
     var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
     defer pane_frame.deinit();

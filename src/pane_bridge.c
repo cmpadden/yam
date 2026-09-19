@@ -135,8 +135,8 @@ static void terminate_and_reap(YamPane *pane) {
 }
 
 YamPane *yam_pane_create(const char *shell, const char *command,
-                         uint16_t columns, uint16_t rows,
-                         const char *session_id) {
+                         const char *working_directory, uint16_t columns,
+                         uint16_t rows, const char *session_id) {
   if (!shell || columns == 0 || rows == 0)
     return NULL;
   YamChildEnvironment environment = {0};
@@ -157,6 +157,8 @@ YamPane *yam_pane_create(const char *shell, const char *command,
     return NULL;
   }
   if (pane->child == 0) {
+    if (working_directory && chdir(working_directory) != 0)
+      _exit(127);
     char *const interactive_arguments[] = {(char *)shell, (char *)"-i", NULL};
     char *const command_arguments[] = {(char *)shell, (char *)"-lc", (char *)command, NULL};
     execve(shell, command ? command_arguments : interactive_arguments, environment.values);

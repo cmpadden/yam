@@ -90,6 +90,11 @@ prefix = ctrl-a
 # default-shell =
 # default-command =
 
+# Prefix bindings may create a split pane with a command. These entries are
+# repeatable; `cwd=` is optional and must be an absolute path.
+# bind-spawn-pane = d : vertical : ssh devbox
+# bind-spawn-pane = p : horizontal : cwd=/Users/me/src/project : ssh production.example
+
 # theme
 theme-pane-border = colour238
 theme-pane-active-border = colour238
