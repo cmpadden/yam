@@ -14,7 +14,7 @@ bool yam_runtime_root(char *destination, unsigned long capacity);
 
 /// Fill bytes from the operating system's cryptographic random source.
 bool yam_random_bytes(void *destination, unsigned long length);
-/// Generates a UTC timestamp plus UUIDv7-style, time-sortable session ID.
+/// Generates a canonical UUIDv7, whose standard text is time-sortable.
 bool yam_session_id_generate(char *destination, unsigned long capacity);
 
 /// Atomically publish an owner-only metadata record at `path`; passing NULL
@@ -34,6 +34,7 @@ bool yam_process_alive(int pid);
 
 /// Creates owner-only XDG_STATE_HOME/yam/sessions/<id> paths and writes each
 /// NUL-terminated result into caller-provided buffers.
+bool yam_state_root(char *root, unsigned long root_capacity);
 bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
                      char *session, unsigned long session_capacity,
                      char *events, unsigned long events_capacity,
@@ -41,6 +42,15 @@ bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
 /// Appends a complete record to an owner-only journal, optionally fsyncing it.
 bool yam_state_append(const char *path, const void *bytes, unsigned long length,
                       bool strict);
+/// Atomically replaces a checkpoint in the configured Yam state root.
+bool yam_state_write_checkpoint(const char *path, const void *bytes,
+                                unsigned long length);
+/// Reads a checkpoint, returning its byte count or -1 on failure.
+long yam_state_read_checkpoint(const char *path, void *bytes,
+                               unsigned long capacity);
+/// Lists state-directory IDs that contain an owner-owned checkpoint.
+bool yam_state_list_checkpoints(const char *root, char *destination,
+                                unsigned long capacity);
 /// Removes one test-only session directory; production callers never use it.
 bool yam_state_remove_session(const char *path);
 

@@ -3,6 +3,8 @@ test {
     _ = @import("layout.zig");
     _ = @import("window.zig");
     _ = @import("session.zig");
+    _ = @import("checkpoint.zig");
+    _ = @import("table.zig");
     _ = @import("snapshot.zig");
     _ = @import("compositor.zig");
     _ = @import("pane.zig");

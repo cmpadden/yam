@@ -27,11 +27,13 @@ yam
 # create named session
 yam session create <name>
 
-# Show: name, generated durable ID, window count, and attachment state.
+# Show: generated durable ID, window count, state, and human-readable snapshot time.
+# State is attached, detached, or snapshotted (recoverable but not live).
 yam sessions list
 
-# attach or delete a session
+# attach, restore a snapshotted workspace (with fresh shells), or delete
 yam session attach <name>
+yam session restore <name-or-id>
 yam session delete <name>
 
 # view event log

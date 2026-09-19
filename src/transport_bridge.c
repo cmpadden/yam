@@ -53,17 +53,9 @@ static bool ensure_private_directory(const char *path) {
          value.st_uid == geteuid() && chmod(path, S_IRWXU) == 0;
 }
 
-bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
-                     char *session, unsigned long session_capacity,
-                     char *events, unsigned long events_capacity,
-                     char *checkpoint, unsigned long checkpoint_capacity) {
-  if (!id || !root || !session || !events || !checkpoint ||
-      strlen(id) == 0 || strchr(id, '/'))
-    return false;
+bool yam_state_root(char *root, unsigned long root_capacity) {
+  if (!root || root_capacity == 0) return false;
 #if defined(YAM_TESTING)
-  // Tests must never touch a developer's persistent state. The build target
-  // supplies no production path override, so keep all test artifacts under
-  // Zig's cache, which `zig build` may purge wholesale.
   const char *base = ".zig-cache/yam-test-state";
   if (!ensure_private_directory(base)) return false;
   const int root_length = snprintf(root, (size_t)root_capacity, "%s/sessions", base);
@@ -76,7 +68,17 @@ bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
   if (yam_length < 0 || (size_t)yam_length >= sizeof(yam) ||
       !ensure_private_directory(yam)) return false;
 #endif
-  if (root_length < 0 || (size_t)root_length >= (size_t)root_capacity || !ensure_private_directory(root)) return false;
+  return root_length >= 0 && (size_t)root_length < (size_t)root_capacity &&
+         ensure_private_directory(root);
+}
+
+bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
+                     char *session, unsigned long session_capacity,
+                     char *events, unsigned long events_capacity,
+                     char *checkpoint, unsigned long checkpoint_capacity) {
+  if (!id || !root || !session || !events || !checkpoint ||
+      strlen(id) == 0 || strchr(id, '/') || !yam_state_root(root, root_capacity))
+    return false;
   const int session_length = snprintf(session, (size_t)session_capacity, "%s/%s", root, id);
   if (session_length < 0 || (size_t)session_length >= (size_t)session_capacity || !ensure_private_directory(session)) return false;
   const int events_length = snprintf(events, (size_t)events_capacity, "%s/events.log", session);
@@ -104,6 +106,75 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
   return close(fd) == 0 && ok;
 }
 
+bool yam_state_write_checkpoint(const char *path, const void *bytes,
+                                unsigned long length) {
+  if (!path || (!bytes && length != 0)) return false;
+  char temporary[512];
+  const int temporary_length = snprintf(temporary, sizeof(temporary),
+                                        "%s.tmp.%lu", path,
+                                        (unsigned long)getpid());
+  if (temporary_length < 0 || (size_t)temporary_length >= sizeof(temporary))
+    return false;
+  const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_EXCL,
+                      S_IRUSR | S_IWUSR);
+  if (fd < 0) return false;
+  const unsigned char *source = bytes;
+  size_t offset = 0;
+  while (offset < (size_t)length) {
+    const ssize_t count = write(fd, source + offset, (size_t)length - offset);
+    if (count > 0) { offset += (size_t)count; continue; }
+    if (count < 0 && errno == EINTR) continue;
+    (void)close(fd);
+    (void)unlink(temporary);
+    return false;
+  }
+  const bool ok = fsync(fd) == 0 && close(fd) == 0 && rename(temporary, path) == 0;
+  if (!ok) (void)unlink(temporary);
+  return ok && chmod(path, S_IRUSR | S_IWUSR) == 0;
+}
+
+long yam_state_read_checkpoint(const char *path, void *bytes,
+                               unsigned long capacity) {
+  if (!path || !bytes || capacity == 0) return -1;
+  const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return -1;
+  struct stat value;
+  if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) ||
+      value.st_uid != geteuid()) { (void)close(fd); return -1; }
+  ssize_t count;
+  do { count = read(fd, bytes, (size_t)capacity); } while (count < 0 && errno == EINTR);
+  return close(fd) == 0 ? count : -1;
+}
+
+bool yam_state_list_checkpoints(const char *root, char *destination,
+                                unsigned long capacity) {
+  if (!root || !destination || capacity == 0) return false;
+  DIR *directory = opendir(root);
+  if (!directory) return false;
+  size_t used = 0;
+  bool ok = true;
+  struct dirent *entry;
+  while ((entry = readdir(directory))) {
+    if (entry->d_name[0] == '.') continue;
+    char checkpoint[512];
+    const int length = snprintf(checkpoint, sizeof(checkpoint), "%s/%s/checkpoint",
+                                root, entry->d_name);
+    if (length < 0 || (size_t)length >= sizeof(checkpoint)) continue;
+    struct stat value;
+    if (stat(checkpoint, &value) != 0 || !S_ISREG(value.st_mode) ||
+        value.st_uid != geteuid()) continue;
+    const size_t name_length = strlen(entry->d_name);
+    if (used + name_length + 1 >= (size_t)capacity) { ok = false; break; }
+    memcpy(destination + used, entry->d_name, name_length);
+    used += name_length;
+    destination[used++] = '\n';
+  }
+  if (closedir(directory) != 0) ok = false;
+  if (!ok) return false;
+  destination[used] = '\0';
+  return true;
+}
+
 bool yam_state_remove_session(const char *events_path) {
   if (!events_path) return false;
 #if defined(YAM_TESTING)
@@ -121,20 +192,22 @@ bool yam_state_remove_session(const char *events_path) {
   if (length >= sizeof(session) || length < 12 || strcmp(events_path + length - 11, "/events.log") != 0) return false;
   memcpy(session, events_path, length - 11);
   session[length - 11] = '\0';
+  char checkpoint[sizeof(session) + 1];
+  const int checkpoint_length = snprintf(checkpoint, sizeof(checkpoint), "%s/checkpoint", session);
+  if (checkpoint_length < 0 || (size_t)checkpoint_length >= sizeof(checkpoint)) return false;
   return (unlink(events_path) == 0 || errno == ENOENT) &&
+         (unlink(checkpoint) == 0 || errno == ENOENT) &&
          (rmdir(session) == 0 || errno == ENOENT);
 }
 
 bool yam_session_id_generate(char *destination, unsigned long capacity) {
-  if (!destination || capacity < 62) return false;
+  if (!destination || capacity < 37) return false;
   struct timespec now;
   if (clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
-  struct tm utc;
-  if (!gmtime_r(&now.tv_sec, &utc)) return false;
   unsigned char random[16];
   if (!yam_random_bytes(random, sizeof(random))) return false;
   // UUIDv7: 48-bit Unix milliseconds, v7 nibble, RFC 4122 variant, then
-  // random payload. The timestamp prefix makes names lexicographically useful.
+  // random payload. Standard UUID text preserves the time-sortable prefix.
   const uint64_t milliseconds = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
   random[0] = (unsigned char)(milliseconds >> 40);
   random[1] = (unsigned char)(milliseconds >> 32);
@@ -145,13 +218,11 @@ bool yam_session_id_generate(char *destination, unsigned long capacity) {
   random[6] = (unsigned char)((random[6] & 0x0f) | 0x70);
   random[8] = (unsigned char)((random[8] & 0x3f) | 0x80);
   const int length = snprintf(destination, (size_t)capacity,
-      "%04d-%02d-%02dT%02d-%02d-%02d-%03ldZ_%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-      utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
-      utc.tm_sec, now.tv_nsec / 1000000,
+      "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
       random[0], random[1], random[2], random[3], random[4], random[5],
       random[6], random[7], random[8], random[9], random[10], random[11],
       random[12], random[13], random[14], random[15]);
-  return length == 61;
+  return length == 36;
 }
 
 bool yam_random_bytes(void *destination, unsigned long length) {

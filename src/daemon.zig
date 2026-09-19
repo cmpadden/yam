@@ -1,5 +1,6 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
+const checkpoint = @import("checkpoint.zig");
 const registry = @import("registry.zig");
 const durability = @import("durability.zig");
 const server_mod = @import("server.zig");
@@ -30,6 +31,13 @@ pub const Daemon = struct {
     }
 
     pub fn createWithId(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
+        var value = try createUnpublished(allocator, size, id, name);
+        errdefer value.deinit();
+        try value.publish();
+        return value;
+    }
+
+    fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
         const paths = try registry.Paths.init(id);
         var listener = try transport.Listener.create(paths.socketPath().ptr);
         errdefer listener.deinit();
@@ -48,13 +56,26 @@ pub const Daemon = struct {
         };
         @memcpy(value.name[0..name.len], name);
         value.name_len = @intCast(name.len);
-        const publish_value = value;
-        try publish_value.publish();
         return value;
     }
 
     pub fn nameSlice(self: *const Daemon) []const u8 {
         return self.name[0..self.name_len];
+    }
+
+    /// Rehydrates only Yam-owned metadata from a checkpoint. The server will
+    /// spawn fresh shells for its restored panes when its loop starts.
+    pub fn restore(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId) !Daemon {
+        const paths = try durability.Paths.init(id);
+        var bytes: [64 * 1024]u8 = undefined;
+        const saved = try durability.readCheckpoint(paths.checkpointPath().ptr, &bytes);
+        var value = try createUnpublished(allocator, size, id, "restored");
+        errdefer value.deinit();
+        const summary = try checkpoint.restoreBytes(saved, &value.server.session);
+        @memcpy(value.name[0..summary.name_len], summary.name[0..summary.name_len]);
+        value.name_len = summary.name_len;
+        try value.publish();
+        return value;
     }
 
     pub fn deinit(self: *Daemon) void {
@@ -108,6 +129,7 @@ pub const Daemon = struct {
     }
 
     pub fn publish(self: *const Daemon) !void {
+        try checkpoint.write(self.durability_paths.checkpointPath().ptr, &self.server.session, self.nameSlice());
         try registry.publish(self.paths.metadataPath().ptr, .{
             .id = self.paths.id,
             .pid = registry.currentPid(),
