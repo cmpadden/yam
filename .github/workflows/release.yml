@@ -106,12 +106,11 @@ jobs:
       - name: Package native archive
         shell: bash
         run: |
-          case "${{ matrix.platform }}" in
-            linux-x86_64) target=x86_64-unknown-linux-gnu ;;
-            macos-arm64) target=aarch64-macos ;;
-          esac
+          # Each matrix runner builds and smoke-tests its native binary. This
+          # avoids an invalid target triple and ensures the archive is runnable
+          # on the platform named by its asset.
           stage="stage/yam-${TAG}-${{ matrix.platform }}"
-          zig build -Doptimize=ReleaseSafe -Dtarget="$target" --prefix "$stage/prefix"
+          zig build -Doptimize=ReleaseSafe --prefix "$stage/prefix"
           mkdir -p "$stage"
           mv "$stage/prefix/bin/yam" "$stage/yam"
           rmdir "$stage/prefix/bin" "$stage/prefix"
