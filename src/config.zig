@@ -28,7 +28,13 @@ pub const Binding = struct {
 };
 
 pub const Config = struct {
+    pub const MaxLaunchText = 255;
+
     prefix: u8 = 0x01,
+    default_shell: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
+    default_shell_len: u8 = 0,
+    default_command: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
+    default_command_len: u8 = 0,
     pane_border: u8 = 238,
     pane_active_border: u8 = 238,
     modal_foreground: frame.Color = .default,
@@ -84,6 +90,15 @@ pub const Config = struct {
     scroll_clear_selection: Binding = Binding.init(&.{0x1b}),
     scroll_yank: Binding = Binding.init(&.{'y'}),
     scroll_cancel: Binding = Binding.init(&.{'q'}),
+
+    /// Falls back to the invoking process's SHELL when unset.
+    pub fn shell(self: *const Config, fallback: [*:0]const u8) [*:0]const u8 {
+        return if (self.default_shell_len == 0) fallback else self.default_shell[0..self.default_shell_len :0].ptr;
+    }
+
+    pub fn command(self: *const Config) ?[*:0]const u8 {
+        return if (self.default_command_len == 0) null else self.default_command[0..self.default_command_len :0].ptr;
+    }
 };
 
 pub fn load() Config {
@@ -118,6 +133,10 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     const value = std.mem.trim(u8, line[equals + 1 ..], " \t");
     if (std.mem.eql(u8, key, "prefix")) {
         config.prefix = parseKey(value) orelse config.prefix;
+    } else if (std.mem.eql(u8, key, "default-shell")) {
+        setLaunchText(&config.default_shell, &config.default_shell_len, value);
+    } else if (std.mem.eql(u8, key, "default-command")) {
+        setLaunchText(&config.default_command, &config.default_command_len, value);
     } else if (std.mem.eql(u8, key, "theme-pane-border")) {
         config.pane_border = parseColor(value) orelse config.pane_border;
     } else if (std.mem.eql(u8, key, "theme-pane-active-border")) {
@@ -133,6 +152,13 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     } else if (std.mem.startsWith(u8, key, "bind-")) {
         setBinding(config, key[5..], value);
     }
+}
+
+fn setLaunchText(destination: []u8, length: *u8, value: []const u8) void {
+    if (value.len > Config.MaxLaunchText or std.mem.indexOfScalar(u8, value, 0) != null) return;
+    @memset(destination, 0);
+    @memcpy(destination[0..value.len], value);
+    length.* = @intCast(value.len);
 }
 
 fn commentStart(line: []const u8) ?usize {
@@ -215,6 +241,8 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     parseLine(&config, "theme-pane-border = colour42");
     parseLine(&config, "theme-pane-active-border=color255");
     parseLine(&config, "theme-modal-background = #102030");
+    parseLine(&config, "default-shell = /bin/zsh");
+    parseLine(&config, "default-command = devbox attach");
     parseLine(&config, "bind-new-window = n");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
     parseLine(&config, "bind-session-details = ?");
@@ -222,6 +250,8 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expectEqual(@as(u8, 0x02), config.prefix);
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
     try std.testing.expectEqual(@as(u8, 255), config.pane_active_border);
+    try std.testing.expectEqualStrings("/bin/zsh", config.default_shell[0..config.default_shell_len]);
+    try std.testing.expectEqualStrings("devbox attach", config.default_command[0..config.default_command_len]);
     try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x10, .g = 0x20, .b = 0x30 } }, config.modal_background);
     try std.testing.expect(config.new_window.matches('n'));
     try std.testing.expect(config.picker_cancel.matches(0x1b));

@@ -11,11 +11,11 @@ pub const Handle = struct {
     raw: *c.YamPane,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
-        return spawnInSession(shell, columns, rows, null);
+        return spawnInSession(shell, null, columns, rows, null);
     }
 
-    pub fn spawnInSession(shell: [*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
-        return .{ .raw = c.yam_pane_create(shell, columns, rows, session_id) orelse return error.SpawnFailed };
+    pub fn spawnInSession(shell: [*:0]const u8, command: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
+        return .{ .raw = c.yam_pane_create(shell, command, columns, rows, session_id) orelse return error.SpawnFailed };
     }
 
     pub fn deinit(self: *Handle) void {
@@ -131,7 +131,7 @@ pub const DrainResult = union(enum) {
 test "pane child receives its Yam session ID" {
     const shell = "/bin/sh";
     const session_id = "test-session-id";
-    var handle = try Handle.spawnInSession(shell, 80, 24, session_id);
+    var handle = try Handle.spawnInSession(shell, null, 80, 24, session_id);
     defer handle.deinit();
     const command = "printf '<%s>\\n' \"$YAM_SESSION\"\n";
     try std.testing.expectEqual(command.len, try handle.write(command));
@@ -151,6 +151,26 @@ test "pane child receives its Yam session ID" {
     defer text.deinit(std.testing.allocator);
     for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
     try std.testing.expect(std.mem.indexOf(u8, text.items, "<" ++ session_id ++ ">") != null);
+}
+
+test "pane runs a configured shell command" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "printf '<yam-command>'";
+    var handle = try Handle.spawnInSession(shell, command.ptr, 80, 24, null);
+    defer handle.deinit();
+    var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
+    defer pane_frame.deinit();
+    var scratch: snapshot.Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+    _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, &scratch, null, 0);
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
+    try std.testing.expect(std.mem.indexOf(u8, text.items, "<yam-command>") != null);
 }
 
 test "pane snapshot is a complete Ghostty snapshot stream" {

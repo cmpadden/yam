@@ -87,6 +87,11 @@ Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
 
 ```ini
 prefix = ctrl-a
+# All ordinary initial panes, new windows, and splits use these defaults.
+# Leave default-command empty for an interactive shell.
+# default-shell = /bin/zsh
+# default-command = devbox attach
+
 # Theme
 theme-pane-border = colour238
 theme-pane-active-border = colour238
