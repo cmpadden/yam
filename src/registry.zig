@@ -23,10 +23,9 @@ pub const Paths = struct {
         var value: Paths = .{ .id = id, .root_len = 0, .socket_len = 0, .metadata_len = 0 };
         const root = try transport.runtimeRoot(&value.root);
         value.root_len = root.len;
-        // Full durable IDs exceed Unix-domain socket path budgets on macOS.
-        // The final 48 UUIDv7 bits are a compact, opaque listener token;
-        // registry metadata retains the complete sortable session ID.
-        const socket = try std.fmt.bufPrint(&value.socket, "{s}/s-{s}.sock", .{ root, id.slice()[49..] });
+        // A standard UUID fits Unix-domain socket path budgets while retaining
+        // the full opaque session identity in the listener name.
+        const socket = try std.fmt.bufPrint(&value.socket, "{s}/s-{s}.sock", .{ root, id.slice() });
         if (socket.len >= value.socket.len) return error.PathTooLong;
         value.socket[socket.len] = 0;
         value.socket_len = socket.len;
@@ -213,13 +212,13 @@ pub fn list(allocator: std.mem.Allocator, root: [*:0]const u8) ![]Record {
 }
 
 test "registry paths bind one opaque ID to socket and metadata names" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
-    try std.testing.expect(std.mem.endsWith(u8, paths.socketPath(), "/s-b41075c18284.sock"));
-    try std.testing.expect(std.mem.endsWith(u8, paths.metadataPath(), "/2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284.meta"));
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    try std.testing.expect(std.mem.endsWith(u8, paths.socketPath(), "/s-01a058a8-95d5-71eb-8b22-b41075c18284.sock"));
+    try std.testing.expect(std.mem.endsWith(u8, paths.metadataPath(), "/01a058a8-95d5-71eb-8b22-b41075c18284.meta"));
 }
 
 test "registry publish read and removal round-trip" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     // The deterministic test ID is safe because the record is always removed;
     // remove a stale interrupted-test artifact before publishing.
     remove(paths.metadataPath().ptr) catch {};
@@ -235,7 +234,7 @@ test "registry publish read and removal round-trip" {
 }
 
 test "registry liveness requires failed socket and dead PID before stale" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     const dead = Record{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
     try std.testing.expectEqual(Liveness.stale, liveness(&paths, dead));
     const current = Record{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
@@ -243,7 +242,7 @@ test "registry liveness requires failed socket and dead PID before stale" {
 }
 
 test "registry list discovers a published valid metadata record" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
     try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 42, .created_unix_seconds = 1, .window_count = 1, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
@@ -257,7 +256,7 @@ test "registry list discovers a published valid metadata record" {
 }
 
 test "registry discovery removes only a confirmed stale record" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
     try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
@@ -267,7 +266,7 @@ test "registry discovery removes only a confirmed stale record" {
 }
 
 test "registry discovery preserves an indeterminate record" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
     try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
@@ -284,17 +283,17 @@ test "registry discovery preserves an indeterminate record" {
 }
 
 test "registry parser rejects missing and duplicate required fields" {
-    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\n"));
-    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nversion=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\nname=test\npid=42\ncreated_unix_seconds=1\nwindow_count=1\nattached=0\n"));
+    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nid=01a058a8-95d5-71eb-8b22-b41075c18284\n"));
+    try std.testing.expectError(error.InvalidRegistry, parse("version=1\nversion=1\nid=01a058a8-95d5-71eb-8b22-b41075c18284\nname=test\npid=42\ncreated_unix_seconds=1\nwindow_count=1\nattached=0\n"));
 }
 
 test "registry records are small versioned line-oriented metadata" {
-    const id = transport.SessionId{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* };
+    const id = transport.SessionId{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* };
     const record = Record{ .id = id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
     var bytes: [256]u8 = undefined;
     const rendered = try record.format(&bytes);
     try std.testing.expectEqualStrings(
-        "version=1\nid=2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284\nname=test\npid=42\ncreated_unix_seconds=1700000000\nwindow_count=2\nattached=1\n",
+        "version=1\nid=01a058a8-95d5-71eb-8b22-b41075c18284\nname=test\npid=42\ncreated_unix_seconds=1700000000\nwindow_count=2\nattached=1\n",
         rendered,
     );
     const parsed = try parse(rendered);

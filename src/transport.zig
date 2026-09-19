@@ -38,10 +38,10 @@ pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {
     return buffer[0..length :0];
 }
 
-/// Sortable UTC timestamp plus UUIDv7-style random identifier:
-/// `YYYY-MM-DDTHH-MM-SS-mmmZ_xxxxxxxx-xxxx-7xxx-8xxx-xxxxxxxxxxxx`.
+/// Canonical UUIDv7 identifier. Its first 48 bits encode Unix milliseconds,
+/// so the standard UUID text remains lexicographically time-sortable.
 pub const SessionId = struct {
-    pub const length = 61;
+    pub const length = 36;
     bytes: [length]u8 = undefined,
 
     pub fn generate() !SessionId {
@@ -61,23 +61,12 @@ pub const SessionId = struct {
 
     pub fn valid(value: []const u8) bool {
         if (value.len != length) return false;
-        const punctuation = [_]usize{ 4, 7, 10, 13, 16, 19, 23, 24, 33, 38, 43, 48 };
-        for (punctuation) |index| {
-            const expected: u8 = switch (index) {
-                10 => 'T',
-                23 => 'Z',
-                24 => '_',
-                else => '-',
-            };
-            if (value[index] != expected) return false;
-        }
+        const punctuation = [_]usize{ 8, 13, 18, 23 };
+        for (punctuation) |index| if (value[index] != '-') return false;
         for (value, 0..) |byte, index| {
-            if (std.mem.indexOfScalar(usize, &punctuation, index) != null) continue;
-            if (index < 23) {
-                if (!std.ascii.isDigit(byte)) return false;
-            } else if (!std.ascii.isHex(byte)) return false;
+            if (std.mem.indexOfScalar(usize, &punctuation, index) == null and !std.ascii.isHex(byte)) return false;
         }
-        return value[39] == '7' and (value[44] == '8' or value[44] == '9' or value[44] == 'a' or value[44] == 'b');
+        return value[14] == '7' and (value[19] == '8' or value[19] == '9' or value[19] == 'a' or value[19] == 'b');
     }
 
     pub fn slice(self: *const SessionId) []const u8 {

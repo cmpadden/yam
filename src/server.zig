@@ -806,6 +806,10 @@ pub const Server = struct {
             try session.selectWindow(first_window);
             self.notifyLifecycle();
         }
+        // A recovered checkpoint restores Yam's tree and panes, but never the
+        // former processes. Give each restored pane a fresh shell before it
+        // enters the ordinary PTY poll loop.
+        try self.spawnMissingPanes(shell);
         try self.relayout();
         if (attachment_slot.attached()) {
             try session.record(.client_attached, .{}, .none);
@@ -959,6 +963,8 @@ pub const Server = struct {
                             if (config.rename_accept.matches(byte)) {
                                 try setWindowName(session, ui.rename_buffer[0..ui.rename_length]);
                                 ui.renaming = false;
+                                // A checkpoint records window names as mux metadata.
+                                layout_changed = true;
                             } else if (config.rename_cancel.matches(byte)) {
                                 ui.renaming = false;
                             } else if (config.rename_backspace.matches(byte) and ui.rename_length > 0) {
@@ -1130,14 +1136,20 @@ pub const Server = struct {
                             const window = session.active();
                             const previous = window.focused_pane;
                             window.focusNext();
-                            if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                            if (window.focused_pane) |pane| if (pane != previous) {
+                                try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                                layout_changed = true;
+                            };
                             redraw = true;
                         } else if (config.focus_left.matches(byte) or config.focus_down.matches(byte) or config.focus_up.matches(byte) or config.focus_right.matches(byte)) {
                             const window = session.active();
                             const previous = window.focused_pane;
                             const direction: window_mod.Direction = if (config.focus_left.matches(byte)) .left else if (config.focus_down.matches(byte)) .down else if (config.focus_up.matches(byte)) .up else .right;
                             window.focusDirection(direction);
-                            if (window.focused_pane) |pane| if (pane != previous) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                            if (window.focused_pane) |pane| if (pane != previous) {
+                                try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+                                layout_changed = true;
+                            };
                             redraw = true;
                         } else if (resizeDirection(config, byte) != null) {
                             if (try resizeFocusedPane(session, self.size, config, byte)) layout_changed = true;
@@ -1264,6 +1276,17 @@ pub const Server = struct {
         // must not forge a deletion event; the daemon will retain it. Explicit
         // deletion and last-window shutdown emit this event.
         if (session.openCount() == 0 and !self.delete_requested) try session.record(.session_deleted, .{}, .none);
+    }
+
+    fn spawnMissingPanes(self: *Server, shell: [*:0]const u8) !void {
+        for (&self.session.windows) |*maybe_window| if (maybe_window.*) |*window| {
+            var iterator = window.panes.iterator();
+            while (iterator.next()) |entry| {
+                if (entry.value_ptr.handle != null) continue;
+                const handle = try pane_mod.Handle.spawnInSession(shell, 1, 1, self.sessionId());
+                entry.value_ptr.handle = handle;
+            }
+        };
     }
 };
 

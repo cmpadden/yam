@@ -54,6 +54,30 @@ pub fn removeSession(events_path: [*:0]const u8) void {
     _ = c.yam_state_remove_session(events_path);
 }
 
+pub fn listCheckpoints(allocator: std.mem.Allocator) ![]transport.SessionId {
+    var root: [512]u8 = undefined;
+    if (!c.yam_state_root(&root, root.len)) return error.StatePathFailed;
+    var names: [4096]u8 = undefined;
+    if (!c.yam_state_list_checkpoints(&root, &names, names.len)) return error.CheckpointListFailed;
+    const length = std.mem.indexOfScalar(u8, &names, 0) orelse return error.CheckpointListFailed;
+    var ids: std.ArrayListUnmanaged(transport.SessionId) = .empty;
+    errdefer ids.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, names[0..length], '\n');
+    while (lines.next()) |line| if (transport.SessionId.parse(line)) |id| try ids.append(allocator, id) else |_| {};
+    return ids.toOwnedSlice(allocator);
+}
+
+pub fn writeCheckpoint(path: [*:0]const u8, bytes: []const u8) !void {
+    if (!c.yam_state_write_checkpoint(path, bytes.ptr, bytes.len)) return error.CheckpointWriteFailed;
+}
+
+pub fn readCheckpoint(path: [*:0]const u8, destination: []u8) ![]const u8 {
+    const count = c.yam_state_read_checkpoint(path, destination.ptr, destination.len);
+    if (count < 0) return error.CheckpointReadFailed;
+    if (@as(usize, @intCast(count)) == destination.len) return error.CheckpointTooLarge;
+    return destination[0..@intCast(count)];
+}
+
 pub fn readEvents(path: [*:0]const u8, destination: []u8) ![]const u8 {
     const fd = c.open(path, c.O_RDONLY);
     if (fd < 0) return error.JournalReadFailed;
@@ -65,7 +89,7 @@ pub fn readEvents(path: [*:0]const u8, destination: []u8) ![]const u8 {
 }
 
 test "durability paths use a private state directory" {
-    const paths = try Paths.init(.{ .bytes = "2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284".* });
-    try std.testing.expect(std.mem.endsWith(u8, paths.eventsPath(), "/2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284/events.log"));
-    try std.testing.expect(std.mem.endsWith(u8, paths.checkpointPath(), "/2026-08-31T16-30-38-549Z_01a058a8-95d5-71eb-8b22-b41075c18284/checkpoint"));
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    try std.testing.expect(std.mem.endsWith(u8, paths.eventsPath(), "/01a058a8-95d5-71eb-8b22-b41075c18284/events.log"));
+    try std.testing.expect(std.mem.endsWith(u8, paths.checkpointPath(), "/01a058a8-95d5-71eb-8b22-b41075c18284/checkpoint"));
 }

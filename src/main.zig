@@ -1,12 +1,15 @@
 const std = @import("std");
+const checkpoint = @import("checkpoint.zig");
 const client = @import("client.zig");
 const daemon = @import("daemon.zig");
 const durability = @import("durability.zig");
 const registry = @import("registry.zig");
 const transport = @import("transport.zig");
+const table_mod = @import("table.zig");
 
 const c = @cImport({
     @cInclude("fcntl.h");
+    @cInclude("time.h");
     @cInclude("unistd.h");
 });
 
@@ -42,6 +45,7 @@ fn printHelp() void {
         \\  yam sessions list                             List live sessions
         \\  yam session create [name]                     Create and attach a named session
         \\  yam session attach <name-or-id>               Attach a live session
+        \\  yam session restore <name-or-id>              Restore a saved workspace with fresh shells
         \\  yam session delete <name-or-id>               Delete a live session
         \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
         \\
@@ -92,6 +96,12 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
     }
     const text_id = args.next() orelse return error.InvalidCommand;
     if (args.next() != null) return error.InvalidCommand;
+    if (std.mem.eql(u8, action, "restore")) {
+        try requireTerminal(init);
+        const id = try resolveCheckpoint(text_id);
+        const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
+        return restoreAndAttach(shell.ptr, id);
+    }
     const record = try resolveSession(text_id);
     const paths = try registry.Paths.init(record.id);
     if (std.mem.eql(u8, action, "attach")) {
@@ -119,13 +129,27 @@ fn eventsCommand(args: anytype) !void {
     const paths = try durability.Paths.init(record.id);
     var bytes: [64 * 1024]u8 = undefined;
     const events = try durability.readEvents(paths.eventsPath().ptr, &bytes);
+    var table = try table_mod.Table.init(std.heap.c_allocator, &.{ "SEQUENCE", "TIME", "EVENT", "WINDOW", "PANE", "DETAIL" }, &.{ .right, .left, .left, .right, .right, .left });
+    defer table.deinit();
     var lines = std.mem.splitScalar(u8, events, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const sequence_end = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
-        const sequence = std.fmt.parseInt(u64, line[0..sequence_end], 10) catch continue;
-        if (sequence >= since) std.debug.print("{s}\n", .{line});
+        var fields: [8][]const u8 = undefined;
+        var count: usize = 0;
+        var values = std.mem.splitScalar(u8, line, '\t');
+        while (values.next()) |value| {
+            if (count == fields.len) break;
+            fields[count] = value;
+            count += 1;
+        }
+        if (count != fields.len) continue;
+        const sequence = std.fmt.parseInt(u64, fields[0], 10) catch continue;
+        if (sequence < since) continue;
+        const wall_seconds = std.fmt.parseInt(i64, fields[3], 10) catch continue;
+        var timestamp: [32]u8 = undefined;
+        try table.addRow(&.{ fields[0], formatSnapshotTime(wall_seconds, &timestamp), fields[4], fields[5], fields[6], fields[7] });
     }
+    try writeTable(&table);
 }
 
 fn equal(actual: ?[:0]const u8, expected: []const u8) bool {
@@ -153,9 +177,67 @@ fn liveRecords() ![]registry.Record {
 }
 
 fn listSessions() !void {
+    var table = try table_mod.Table.init(std.heap.c_allocator, &.{ "ID", "WINDOWS", "STATE", "SNAPSHOTTED AT" }, &.{ .left, .right, .left, .left });
+    defer table.deinit();
     const records = try liveRecords();
     defer std.heap.c_allocator.free(records);
-    for (records) |record| std.debug.print("{s}\t{s}\t{d}\t{s}\n", .{ record.nameSlice(), record.id.slice(), record.window_count, if (record.attached) "attached" else "detached" });
+    for (records) |record| {
+        const paths = durability.Paths.init(record.id) catch continue;
+        const saved = checkpoint.summary(paths.checkpointPath().ptr) catch null;
+        var timestamp: [32]u8 = undefined;
+        var windows: [20]u8 = undefined;
+        try table.addRow(&.{ record.id.slice(), try std.fmt.bufPrint(&windows, "{d}", .{record.window_count}), if (record.attached) "attached" else "detached", formatSnapshotTime(if (saved) |value| value.snapshotted_at else 0, &timestamp) });
+    }
+    const ids = try durability.listCheckpoints(std.heap.c_allocator);
+    defer std.heap.c_allocator.free(ids);
+    for (ids) |id| {
+        var live = false;
+        for (records) |record| {
+            if (std.mem.eql(u8, record.id.slice(), id.slice())) live = true;
+        }
+        if (live) continue;
+        const paths = durability.Paths.init(id) catch continue;
+        const saved = checkpoint.summary(paths.checkpointPath().ptr) catch continue;
+        var timestamp: [32]u8 = undefined;
+        var windows: [20]u8 = undefined;
+        try table.addRow(&.{ id.slice(), try std.fmt.bufPrint(&windows, "{d}", .{saved.windows}), "snapshotted", formatSnapshotTime(saved.snapshotted_at, &timestamp) });
+    }
+    try writeTable(&table);
+}
+
+fn writeTable(table: *const table_mod.Table) !void {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.heap.c_allocator);
+    try table.write(&bytes);
+    var remaining = bytes.items;
+    while (remaining.len != 0) {
+        const count = c.write(1, remaining.ptr, remaining.len);
+        if (count <= 0) return error.StdoutWriteFailed;
+        remaining = remaining[@intCast(count)..];
+    }
+}
+
+fn formatSnapshotTime(seconds: i64, buffer: []u8) []const u8 {
+    if (seconds <= 0) return "-";
+    var utc: c.tm = undefined;
+    const value: c.time_t = @intCast(seconds);
+    if (c.gmtime_r(&value, &utc) == null) return "-";
+    const length = c.strftime(buffer.ptr, buffer.len, "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return if (length == 0) "-" else buffer[0..length];
+}
+
+fn resolveCheckpoint(query: []const u8) !transport.SessionId {
+    const ids = try durability.listCheckpoints(std.heap.c_allocator);
+    defer std.heap.c_allocator.free(ids);
+    var match: ?transport.SessionId = null;
+    for (ids) |id| {
+        const paths = durability.Paths.init(id) catch continue;
+        const saved = checkpoint.summary(paths.checkpointPath().ptr) catch continue;
+        if (!std.mem.eql(u8, query, id.slice()) and !std.mem.eql(u8, query, saved.nameSlice())) continue;
+        if (match != null) return error.AmbiguousSessionName;
+        match = id;
+    }
+    return match orelse error.SessionNotFound;
 }
 
 fn attachRecord(record: registry.Record) !void {
@@ -165,6 +247,29 @@ fn attachRecord(record: registry.Record) !void {
 
 fn requireTerminal(init: std.process.Init) !void {
     if (!try std.Io.File.stdin().isTty(init.io)) return error.NotATerminal;
+}
+
+fn restoreAndAttach(shell: [*:0]const u8, id: transport.SessionId) !void {
+    var value = try daemon.Daemon.restore(std.heap.c_allocator, .{ .columns = 80, .rows = 24 }, id);
+    const pid = c.fork();
+    if (pid < 0) {
+        value.deinit();
+        return error.DaemonForkFailed;
+    }
+    if (pid == 0) {
+        _ = c.setsid();
+        const null_fd = c.open("/dev/null", c.O_RDWR);
+        if (null_fd >= 0) {
+            _ = c.dup2(null_fd, 0);
+            _ = c.dup2(null_fd, 1);
+            _ = c.dup2(null_fd, 2);
+            if (null_fd > 2) _ = c.close(null_fd);
+        }
+        value.run(shell) catch {};
+        value.deinit();
+        c._exit(0);
+    }
+    try client.run(value.paths.socketPath().ptr);
 }
 
 fn createAndAttach(shell: [*:0]const u8, requested_id: ?[:0]const u8) !void {
