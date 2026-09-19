@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release, for example v0.0.1
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  ZIG_VERSION: 0.16.0
+
+jobs:
+  verify:
+    name: Verify release inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          submodules: recursive
+
+      - name: Verify tag matches package version
+        run: |
+          version="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          text = Path("build.zig.zon").read_text()
+          match = re.search(r'\.version\s*=\s*"([^"]+)"', text)
+          if not match:
+              raise SystemExit("build.zig.zon has no package version")
+          print(match.group(1))
+          PY
+          )"
+          test "$TAG" = "v$version"
+
+      - name: Extract release notes from changelog
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["TAG"].removeprefix("v")
+          lines = Path("CHANGELOG.md").read_text().splitlines()
+          heading = re.compile(rf"^## \[{re.escape(version)}\] - .+$")
+          start = next((i for i, line in enumerate(lines) if heading.match(line)), None)
+          if start is None:
+              raise SystemExit(f"CHANGELOG.md has no section for {version}")
+          end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+          Path("RELEASE_NOTES.md").write_text("\n".join(lines[start:end]).strip() + "\n")
+          PY
+
+      - name: Upload release metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: |
+            CHANGELOG.md
+            RELEASE_NOTES.md
+            LICENSE
+            THIRD_PARTY_NOTICES
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+          - platform: macos-arm64
+            runner: macos-14
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          submodules: recursive
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Check formatting and test
+        run: |
+          zig fmt --check build.zig src/*.zig
+          zig build
+          zig build test --summary all
+
+      - name: Package native archive
+        shell: bash
+        run: |
+          case "${{ matrix.platform }}" in
+            linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+            macos-arm64) target=aarch64-macos ;;
+          esac
+          stage="stage/yam-${TAG}-${{ matrix.platform }}"
+          zig build -Doptimize=ReleaseSafe -Dtarget="$target" --prefix "$stage/prefix"
+          mkdir -p "$stage"
+          mv "$stage/prefix/bin/yam" "$stage/yam"
+          rmdir "$stage/prefix/bin" "$stage/prefix"
+          cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES "$stage/"
+          tar -C stage -czf "yam-${TAG}-${{ matrix.platform }}.tar.gz" "yam-${TAG}-${{ matrix.platform }}"
+
+      - name: Smoke test archive binary
+        shell: bash
+        run: |
+          tar -xzf "yam-${TAG}-${{ matrix.platform }}.tar.gz"
+          "yam-${TAG}-${{ matrix.platform }}/yam" --help >/dev/null
+          config_home="$(mktemp -d)"
+          XDG_CONFIG_HOME="$config_home" "yam-${TAG}-${{ matrix.platform }}/yam" config init
+          XDG_CONFIG_HOME="$config_home" "yam-${TAG}-${{ matrix.platform }}/yam" config list >/dev/null
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: yam-${{ matrix.platform }}
+          path: yam-${{ env.TAG }}-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums
+        working-directory: dist
+        run: sha256sum yam-*.tar.gz > SHA256SUMS
+
+      - name: Create GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" yam-*.tar.gz SHA256SUMS CHANGELOG.md \
+            --title "yam $TAG" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag
