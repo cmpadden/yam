@@ -87,12 +87,10 @@ Yam reads `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`).
 
 ```ini
 prefix = ctrl-a
-# All ordinary initial panes, new windows, and splits use these defaults.
-# Leave default-command empty for an interactive shell.
-# default-shell = /bin/zsh
-# default-command = devbox attach
+# default-shell =
+# default-command =
 
-# Theme
+# theme
 theme-pane-border = colour238
 theme-pane-active-border = colour238
 theme-modal-foreground = default
@@ -100,7 +98,7 @@ theme-modal-background = default
 theme-modal-border = default
 theme-modal-accent = default
 
-# Prefix commands
+# prefix commands
 bind-detach = d
 bind-new-window = c
 bind-next-window = n
@@ -124,7 +122,7 @@ bind-resize-down = J
 bind-resize-up = K
 bind-resize-right = L
 
-# Modal bindings
+# modal bindings
 bind-pane-label-cancel = escape
 bind-picker-cancel = q, escape, ctrl-g
 bind-picker-select = enter
