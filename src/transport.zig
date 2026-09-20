@@ -111,6 +111,49 @@ pub const Listener = struct {
     }
 };
 
+/// Bounded framed output for a nonblocking connection. It retains an
+/// unwritten suffix until the owner observes POLLOUT, so framing callers never
+/// mistake a legal partial write for a transport failure.
+pub const FrameQueue = struct {
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    start: usize = 0,
+
+    pub const max_pending_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
+
+    pub fn deinit(self: *FrameQueue, allocator: std.mem.Allocator) void {
+        self.bytes.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn pending(self: *const FrameQueue) usize {
+        return self.bytes.items.len - self.start;
+    }
+
+    pub fn enqueue(self: *FrameQueue, allocator: std.mem.Allocator, tag: protocol.Tag, payload: []const u8) !void {
+        if (payload.len > protocol.max_payload_bytes) return error.MessageTooLarge;
+        const frame_bytes = protocol.Header.bytes_len + payload.len;
+        if (frame_bytes > max_pending_bytes -| self.pending()) return error.TransportBackpressure;
+        if (self.start != 0) {
+            std.mem.copyForwards(u8, self.bytes.items[0..self.pending()], self.bytes.items[self.start..]);
+            self.bytes.items.len = self.pending();
+            self.start = 0;
+        }
+        try protocol.encodeBytes(tag, payload, &self.bytes, allocator);
+    }
+
+    /// Returns false when the stream would block and POLLOUT is required.
+    pub fn flush(self: *FrameQueue, connection: *Connection, allocator: std.mem.Allocator) !bool {
+        if (self.pending() == 0) return true;
+        const written = try connection.write(self.bytes.items[self.start..]);
+        self.start += written;
+        if (self.start != self.bytes.items.len) return false;
+        self.bytes.clearRetainingCapacity();
+        self.start = 0;
+        _ = allocator;
+        return true;
+    }
+};
+
 pub const Connection = struct {
     raw: *c.YamConnection,
 
@@ -215,8 +258,14 @@ test "owner-only Unix listener accepts a nonblocking local connection" {
     try std.testing.expect(client.isSameUser());
     try std.testing.expect(server.isSameUser());
 
-    try std.testing.expectEqual(@as(usize, 3), try client.write("yam"));
-    var bytes: [8]u8 = undefined;
+    var outgoing = FrameQueue{};
+    defer outgoing.deinit(std.testing.allocator);
+    try outgoing.enqueue(std.testing.allocator, .input, "yam");
+    while (!(try outgoing.flush(&client, std.testing.allocator))) {
+        var writable = [_]c.pollfd{.{ .fd = client.fd(), .events = c.POLLOUT, .revents = 0 }};
+        try std.testing.expect(c.poll(&writable, 1, 100) > 0);
+    }
+    var bytes: [16]u8 = undefined;
     var result: Connection.Read = .would_block;
     for (0..100) |_| {
         result = try server.read(&bytes);
@@ -225,8 +274,12 @@ test "owner-only Unix listener accepts a nonblocking local connection" {
     }
     switch (result) {
         .bytes => |count| {
-            try std.testing.expectEqual(@as(usize, 3), count);
-            try std.testing.expectEqualStrings("yam", bytes[0..count]);
+            var received: std.ArrayListUnmanaged(u8) = .empty;
+            defer received.deinit(std.testing.allocator);
+            try received.appendSlice(std.testing.allocator, bytes[0..count]);
+            const message = (try protocol.decode(&received)).?;
+            try std.testing.expectEqual(protocol.Tag.input, message.tag);
+            try std.testing.expectEqualStrings("yam", message.payload);
         },
         else => return error.TestExpectedBytes,
     }
