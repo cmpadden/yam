@@ -44,7 +44,10 @@ pub const Presentation = struct {
     desired: frame.Frame,
     presented: frame.Frame,
     separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
+    /// Full ANSI transaction retained while socket output is chunked into
+    /// bounded protocol frames. In-process attachments write it directly.
     render_bytes: ansi.Buffer = .empty,
+    render_start: usize = 0,
     output: output_queue.Queue = .{},
     damage: frame.Damage,
     overlay_damage: frame.Damage,
@@ -307,6 +310,8 @@ pub const Server = struct {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
         const size_changed = client.size.columns != self.size.columns or client.size.rows != self.size.rows;
         self.attachment.attach(client, &self.presentation.output);
+        self.presentation.render_bytes.clearRetainingCapacity();
+        self.presentation.render_start = 0;
         self.ui.resetForAttach();
         self.size = client.size;
         if (size_changed) {
@@ -330,6 +335,8 @@ pub const Server = struct {
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
         self.attachment.detach(&self.presentation.output);
+        self.presentation.render_bytes.clearRetainingCapacity();
+        self.presentation.render_start = 0;
         try self.session.record(.client_detached, .{}, .none);
         self.notifyLifecycle();
     }
@@ -637,7 +644,7 @@ pub const Server = struct {
     pub fn presentationDue(self: *const Server) bool {
         const now_ms = monotonicMilliseconds();
         return self.attachment.attached() and self.presentation.frame_dirty and
-            self.presentation.output.pending() == 0 and
+            self.presentation.output.pending() == 0 and !self.presentationPending() and
             (self.last_render_ms == 0 or now_ms -| self.last_render_ms >= render_interval_ms);
     }
 
@@ -657,6 +664,23 @@ pub const Server = struct {
         defer message.deinit(self.allocator);
         try protocol.encodeBytes(tag, payload, &message, self.allocator);
         try self.presentation.output.appendBounded(self.allocator, message.items);
+    }
+
+    fn presentationPending(self: *const Server) bool {
+        return self.socket_client != null and self.presentation.render_start < self.presentation.render_bytes.items.len;
+    }
+
+    /// Queue one protocol-sized output slice. The single queue bound remains
+    /// strict while arbitrarily large ANSI transactions drain in order.
+    fn queueOutputChunk(self: *Server) !void {
+        if (!self.presentationPending() or self.presentation.output.pending() != 0) return;
+        const end = @min(self.presentation.render_bytes.items.len, self.presentation.render_start + protocol.max_payload_bytes);
+        try self.queueProtocol(.output, self.presentation.render_bytes.items[self.presentation.render_start..end]);
+        self.presentation.render_start = end;
+        if (self.presentation.render_start == self.presentation.render_bytes.items.len) {
+            self.presentation.render_bytes.clearRetainingCapacity();
+            self.presentation.render_start = 0;
+        }
     }
 
     pub fn consumeSocketInput(self: *Server, input: []const u8) void {
@@ -785,6 +809,7 @@ pub const Server = struct {
             .accent = theme_config.modal_accent,
         }, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
         self.presentation.render_bytes.clearRetainingCapacity();
+        self.presentation.render_start = 0;
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
         if (!self.presentation.title_valid or !std.mem.eql(u8, self.presentation.title[0..self.presentation.title_len], active_title)) {
@@ -809,9 +834,10 @@ pub const Server = struct {
         // control messages and presentation bytes never share an ambiguous
         // stream.
         if (self.socket_client != null) {
-            try self.queueProtocol(.output, self.presentation.render_bytes.items);
+            try self.queueOutputChunk();
         } else {
             try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
+            self.presentation.render_bytes.clearRetainingCapacity();
         }
         try self.presentation.presented.copyDamagedFrom(&self.presentation.desired, &self.presentation.damage);
     }
@@ -1288,6 +1314,9 @@ pub const Server = struct {
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
             self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or redraw);
+            // A completed socket frame makes room for exactly one following
+            // chunk before considering a newer semantic presentation.
+            try self.queueOutputChunk();
 
             // Present immediately after idle, then coalesce continuous changes into
             // at most one complete transaction per interval. This is a rate ceiling
@@ -1488,6 +1517,39 @@ test "attachment polling deduplicates a shared socket descriptor" {
     const split_indices = try server.registerAttachmentPoll();
     try std.testing.expect(split_indices.input != split_indices.output);
     try std.testing.expectEqual(@as(usize, 2), server.poll_fds.items.len);
+}
+
+test "socket presentation streams output larger than one protocol frame" {
+    const path = "/tmp/yam-server-output-chunk-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client = try transport.Connection.connect(path);
+    defer client.deinit();
+    var incoming: ?transport.Connection = null;
+    for (0..100) |_| if (listener.accept()) |connection| {
+        incoming = connection;
+        break;
+    };
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
+    const payload = try std.testing.allocator.alloc(u8, protocol.max_payload_bytes + 7);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'x');
+    try server.presentation.render_bytes.appendSlice(std.testing.allocator, payload);
+
+    try server.queueOutputChunk();
+    try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
+    const first = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.output, first.tag);
+    try std.testing.expectEqual(protocol.max_payload_bytes, first.payload.len);
+    server.presentation.output.bytes.clearRetainingCapacity();
+    server.presentation.output.start = 0;
+
+    try server.queueOutputChunk();
+    const second = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(@as(usize, 7), second.payload.len);
+    try std.testing.expectEqual(@as(usize, 0), server.presentation.render_bytes.items.len);
 }
 
 test "server relayout applies split geometry to both pane PTYs" {

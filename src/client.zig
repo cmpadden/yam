@@ -25,11 +25,15 @@ pub fn requestDelete(socket_path: [*:0]const u8) !void {
     if (!connection.isSameUser()) return error.ForeignSession;
     // Delete is an authenticated command on the same attach transport. It has
     // no terminal presentation requirement, so a tiny valid geometry suffices.
-    try sendAttach(&connection, .{ .columns = 3, .rows = 1 });
+    var outgoing = transport.FrameQueue{};
+    defer outgoing.deinit(std.heap.c_allocator);
+    try sendAttach(&outgoing, .{ .columns = 3, .rows = 1 });
+    try flushBlocking(&outgoing, &connection);
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
     try awaitAccepted(&connection, &received);
-    try send(&connection, .delete, "");
+    try send(&outgoing, .delete, "");
+    try flushBlocking(&outgoing, &connection);
     try awaitAccepted(&connection, &received);
 }
 
@@ -39,7 +43,10 @@ pub fn run(socket_path: [*:0]const u8) !void {
     if (!connection.isSameUser()) return error.ForeignSession;
 
     var size = try terminalSize(stdin_fd);
-    try sendAttach(&connection, size);
+    var outgoing = transport.FrameQueue{};
+    defer outgoing.deinit(std.heap.c_allocator);
+    try sendAttach(&outgoing, size);
+    try flushBlocking(&outgoing, &connection);
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
     try awaitAccepted(&connection, &received);
@@ -67,7 +74,7 @@ pub fn run(socket_path: [*:0]const u8) !void {
         fds[count] = .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
         const socket_index = count;
-        fds[count] = .{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 };
+        fds[count] = .{ .fd = connection.fd(), .events = @intCast(c.POLLIN | if (outgoing.pending() != 0) c.POLLOUT else 0), .revents = 0 };
         count += 1;
         const output_index: ?usize = if (output_start < pending_output.items.len) index: {
             fds[count] = .{ .fd = stdout_fd, .events = c.POLLOUT, .revents = 0 };
@@ -76,6 +83,7 @@ pub fn run(socket_path: [*:0]const u8) !void {
         } else null;
         if (c.poll(&fds, @intCast(count), -1) < 0) continue;
 
+        if ((fds[socket_index].revents & c.POLLOUT) != 0) _ = try outgoing.flush(&connection, std.heap.c_allocator);
         if ((fds[socket_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
             _ = connection.readInto(&received, std.heap.c_allocator) catch break;
         }
@@ -103,51 +111,48 @@ pub fn run(socket_path: [*:0]const u8) !void {
             // Prefix and modal bindings belong to the server so configured
             // bindings, literal prefixes, and future commands have one
             // interpretation regardless of how the client disconnects.
-            try send(&connection, .input, input[0..@intCast(read)]);
+            try send(&outgoing, .input, input[0..@intCast(read)]);
         }
         const current_size = terminalSize(stdin_fd) catch size;
         if (current_size.columns != size.columns or current_size.rows != size.rows) {
-            try sendResize(&connection, current_size);
+            try sendResize(&outgoing, current_size);
             size = current_size;
         }
     }
     // EOF and all client-side failures are a detach boundary. The daemon owns
     // the session and intentionally treats its peer close as the same action.
-    send(&connection, .detach, "") catch {};
+    send(&outgoing, .detach, "") catch {};
+    flushBlocking(&outgoing, &connection) catch {};
 }
 
 test "client frames prefix bytes without interpreting bindings" {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
-    try encode(.input, "\x01d\x01\x01", &bytes, std.testing.allocator);
+    try protocol.encodeBytes(.input, "\x01d\x01\x01", &bytes, std.testing.allocator);
     const message = (try protocol.decode(&bytes)).?;
     try std.testing.expectEqual(protocol.Tag.input, message.tag);
     try std.testing.expectEqualStrings("\x01d\x01\x01", message.payload);
 }
 
-fn sendAttach(connection: *transport.Connection, size: attachment.Size) !void {
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(std.heap.c_allocator);
-    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(size.columns, size.rows), &bytes, std.heap.c_allocator);
-    if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
+    var attach = protocol.Attach.init(size.columns, size.rows);
+    try outgoing.enqueue(std.heap.c_allocator, .attach, std.mem.asBytes(&attach));
 }
 
-fn sendResize(connection: *transport.Connection, size: attachment.Size) !void {
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(std.heap.c_allocator);
-    try protocol.encodeFixed(protocol.Resize, .resize, .{ .columns_le = size.columns, .rows_le = size.rows }, &bytes, std.heap.c_allocator);
-    if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+fn sendResize(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
+    var resize = protocol.Resize{ .columns_le = size.columns, .rows_le = size.rows };
+    try outgoing.enqueue(std.heap.c_allocator, .resize, std.mem.asBytes(&resize));
 }
 
-fn send(connection: *transport.Connection, tag: protocol.Tag, payload: []const u8) !void {
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(std.heap.c_allocator);
-    try encode(tag, payload, &bytes, std.heap.c_allocator);
-    if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+fn send(outgoing: *transport.FrameQueue, tag: protocol.Tag, payload: []const u8) !void {
+    try outgoing.enqueue(std.heap.c_allocator, tag, payload);
 }
 
-fn encode(tag: protocol.Tag, payload: []const u8, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-    try protocol.encodeBytes(tag, payload, destination, allocator);
+fn flushBlocking(outgoing: *transport.FrameQueue, connection: *transport.Connection) !void {
+    while (!(try outgoing.flush(connection, std.heap.c_allocator))) {
+        var fds = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLOUT, .revents = 0 }};
+        if (c.poll(&fds, 1, 5_000) <= 0) return error.TransportBackpressure;
+    }
 }
 
 fn awaitAccepted(connection: *transport.Connection, received: *std.ArrayListUnmanaged(u8)) !void {
