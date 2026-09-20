@@ -254,6 +254,7 @@ pub const Server = struct {
     /// registry-independent.
     lifecycle_context: ?*anyopaque = null,
     lifecycle_callback: ?*const fn (*anyopaque, *const Server) void = null,
+    lifecycle_retry_callback: ?*const fn (*anyopaque, *const Server) void = null,
     presentation: Presentation,
     ui: UiState = .{},
     /// The daemon loop's lifecycle and render cadence survive attachment
@@ -365,9 +366,10 @@ pub const Server = struct {
 
     /// Installs a daemon-owned observer after Daemon has reached its stable
     /// address. In-process runtime callers leave it unset.
-    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, *const Server) void) void {
+    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, *const Server) void, retry_callback: *const fn (*anyopaque, *const Server) void) void {
         self.lifecycle_context = context;
         self.lifecycle_callback = callback;
+        self.lifecycle_retry_callback = retry_callback;
     }
 
     fn notifyLifecycle(self: *const Server) void {
@@ -968,6 +970,7 @@ pub const Server = struct {
 
             const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
             if (poll_result < 0) continue;
+            if (self.lifecycle_context) |context| if (self.lifecycle_retry_callback) |callback| callback(context, self);
             const now_ms = monotonicMilliseconds();
             self.expireRepeat(now_ms);
             var redraw = self.expirePaneLabels(now_ms);
