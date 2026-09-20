@@ -449,6 +449,7 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     parseLine(&config, "bind-spawn-pane = d : vertical : ssh devbox");
     parseLine(&config, "bind-spawn-pane = p : horizontal : cwd=/tmp : ssh production.example");
     parseLine(&config, "bind-new-window = n");
+    parseLine(&config, "bind-detach = z");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
     parseLine(&config, "bind-session-details = ?");
     parseLine(&config, "bind-resize-right = r");
@@ -463,6 +464,8 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expectEqualStrings("/tmp", config.spawnBinding('p').?.cwd[0..config.spawnBinding('p').?.cwd_len]);
     try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x10, .g = 0x20, .b = 0x30 } }, config.modal_background);
     try std.testing.expect(config.new_window.matches('n'));
+    try std.testing.expect(config.detach.matches('z'));
+    try std.testing.expect(!config.detach.matches('d'));
     try std.testing.expect(config.picker_cancel.matches(0x1b));
     try std.testing.expect(config.picker_cancel.matches(0x03));
     try std.testing.expect(!config.picker_cancel.matches('q'));
