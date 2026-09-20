@@ -335,20 +335,7 @@ pub const Server = struct {
     pub fn attach(self: *Server, client: attachment.Attachment) !void {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
         const size_changed = client.size.columns != self.size.columns or client.size.rows != self.size.rows;
-        if (size_changed) {
-            var prepared: ?Presentation.PreparedResize = try self.prepareResize(client.size);
-            defer if (prepared) |*value| value.deinit(self.allocator);
-            // Once the resize event is durable, commit its detached geometry.
-            // A later attach-event failure leaves a coherent resized session,
-            // but never installs a client whose handshake returned an error.
-            self.session.record(.resized, .{}, .{ .resize = .{ .columns = client.size.columns, .rows = client.size.rows } }) catch |err| {
-                try self.rollbackRelayout();
-                return err;
-            };
-            self.presentation.commitResize(self.allocator, &prepared.?);
-            prepared = null;
-            self.size = client.size;
-        }
+        if (size_changed) _ = try self.transitionGeometry(client.size);
         try self.session.record(.client_attached, .{}, .none);
         self.attachment.attach(client, &self.presentation.output);
         self.presentation.render_bytes.clearRetainingCapacity();
@@ -728,15 +715,7 @@ pub const Server = struct {
     /// Returns whether a layout/render invalidation was required.
     pub fn resize(self: *Server, size: attachment.Size) !bool {
         if (size.columns == self.size.columns and size.rows == self.size.rows) return false;
-        var prepared: ?Presentation.PreparedResize = try self.prepareResize(size);
-        defer if (prepared) |*value| value.deinit(self.allocator);
-        self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
-            try self.rollbackRelayout();
-            return err;
-        };
-        self.presentation.commitResize(self.allocator, &prepared.?);
-        prepared = null;
-        self.size = size;
+        _ = try self.transitionGeometry(size);
         self.ui.clearRepeat();
         self.ui.clearLabels();
         return true;
@@ -771,6 +750,21 @@ pub const Server = struct {
 
     pub fn resetClosedPanes(self: *Server) void {
         self.closed_panes.clearRetainingCapacity();
+    }
+
+    /// Prepares PTY/layout changes, durably records them, then atomically
+    /// publishes retained geometry and presentation storage.
+    fn transitionGeometry(self: *Server, size: attachment.Size) !bool {
+        var prepared: ?Presentation.PreparedResize = try self.prepareResize(size);
+        defer if (prepared) |*value| value.deinit(self.allocator);
+        self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
+            try self.rollbackRelayout();
+            return err;
+        };
+        self.presentation.commitResize(self.allocator, &prepared.?);
+        prepared = null;
+        self.size = size;
+        return true;
     }
 
     fn prepareResize(self: *Server, size: attachment.Size) !Presentation.PreparedResize {
