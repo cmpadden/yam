@@ -59,9 +59,14 @@ bool yam_socket_remove_stale(const char *path) {
 static bool ensure_private_directory(const char *path) {
   if (mkdir(path, S_IRWXU) != 0 && errno != EEXIST)
     return false;
+  // Validate and chmod the opened inode, never a path that can be swapped for
+  // a symlink between validation and use.
+  const int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (fd < 0) return false;
   struct stat value;
-  return stat(path, &value) == 0 && S_ISDIR(value.st_mode) &&
-         value.st_uid == geteuid() && chmod(path, S_IRWXU) == 0;
+  const bool ok = fstat(fd, &value) == 0 && S_ISDIR(value.st_mode) &&
+                  value.st_uid == geteuid() && fchmod(fd, S_IRWXU) == 0;
+  return close(fd) == 0 && ok;
 }
 
 bool yam_state_root(char *root, unsigned long root_capacity) {
