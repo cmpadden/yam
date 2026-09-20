@@ -45,12 +45,25 @@ bool yam_process_alive(int pid) {
   return errno == EPERM;
 }
 
+static bool owned_directory(const char *path, bool require_private_mode) {
+  struct stat value;
+  // lstat deliberately rejects a final symlink before chmod or any socket and
+  // metadata operations can be redirected outside Yam's runtime namespace.
+  return lstat(path, &value) == 0 && S_ISDIR(value.st_mode) &&
+         value.st_uid == geteuid() &&
+         (!require_private_mode ||
+          (value.st_mode & (S_IWGRP | S_IWOTH)) == 0);
+}
+
+bool yam_directory_is_owned_no_symlink(const char *path) {
+  return owned_directory(path, true);
+}
+
 static bool ensure_private_directory(const char *path) {
   if (mkdir(path, S_IRWXU) != 0 && errno != EEXIST)
     return false;
-  struct stat value;
-  return stat(path, &value) == 0 && S_ISDIR(value.st_mode) &&
-         value.st_uid == geteuid() && chmod(path, S_IRWXU) == 0;
+  return owned_directory(path, false) && chmod(path, S_IRWXU) == 0 &&
+         owned_directory(path, true);
 }
 
 bool yam_state_root(char *root, unsigned long root_capacity) {
@@ -375,24 +388,21 @@ bool yam_runtime_root(char *destination, unsigned long capacity) {
       return false;
     base = fallback;
   } else {
+    // XDG_RUNTIME_DIR itself must be an owned non-symlink directory. Its
+    // mode need only prevent replacement by another user; Yam's child is
+    // subsequently forced to 0700.
+    if (!owned_directory(base, true))
+      return false;
     char runtime_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     const int written = snprintf(runtime_path, sizeof(runtime_path), "%s/yam", base);
     if (written < 0 || (size_t)written >= sizeof(runtime_path))
       return false;
     base = runtime_path;
-    if (strlen(base) + 1 > capacity)
-      return false;
-    memcpy(destination, base, strlen(base) + 1);
-    if (mkdir(destination, S_IRWXU) != 0 && errno != EEXIST)
-      return false;
-    return chmod(destination, S_IRWXU) == 0;
   }
   if (strlen(base) + 1 > capacity)
     return false;
   memcpy(destination, base, strlen(base) + 1);
-  if (mkdir(destination, S_IRWXU) != 0 && errno != EEXIST)
-    return false;
-  return chmod(destination, S_IRWXU) == 0;
+  return ensure_private_directory(destination);
 }
 
 static int set_nonblocking(int fd) {

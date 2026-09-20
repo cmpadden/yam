@@ -11,6 +11,8 @@ typedef struct YamConnection YamConnection;
 /// Resolve and create the owner-only daemon runtime root. Writes a
 /// NUL-terminated path into `destination`; false includes insufficient space.
 bool yam_runtime_root(char *destination, unsigned long capacity);
+/// Test hook for runtime-directory ownership and symlink validation.
+bool yam_directory_is_owned_no_symlink(const char *path);
 
 /// Fill bytes from the operating system's cryptographic random source.
 bool yam_random_bytes(void *destination, unsigned long length);

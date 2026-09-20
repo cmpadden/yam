@@ -165,6 +165,15 @@ test "runtime root resolves beneath an owner-specific Yam directory" {
     try std.testing.expect(std.mem.endsWith(u8, root, "/yam") or std.mem.indexOf(u8, root, "/yam-") != null);
 }
 
+test "runtime directory validation rejects a symlink" {
+    var path: [128]u8 = undefined;
+    const link = try std.fmt.bufPrintZ(&path, "/tmp/yam-runtime-link-{d}", .{c.getpid()});
+    _ = c.unlink(link.ptr);
+    defer _ = c.unlink(link.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink("/tmp", link.ptr));
+    try std.testing.expect(!c.yam_directory_is_owned_no_symlink(link.ptr));
+}
+
 test "process liveness distinguishes invalid PIDs from this process" {
     try std.testing.expect(!processAlive(0));
     try std.testing.expect(processAlive(c.getpid()));
