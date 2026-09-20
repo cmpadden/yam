@@ -426,7 +426,7 @@ pub const Server = struct {
             var reply: std.ArrayListUnmanaged(u8) = .empty;
             defer reply.deinit(self.allocator);
             try protocol.encodeBytes(.accepted, "", &reply, self.allocator);
-            _ = try owned.connection.write(reply.items);
+            try owned.connection.writeAll(reply.items, 250);
             owned.connection.deinit();
             return false;
         }
@@ -1378,7 +1378,7 @@ fn reject(connection: *transport.Connection, allocator: std.mem.Allocator) void 
     var message: std.ArrayListUnmanaged(u8) = .empty;
     defer message.deinit(allocator);
     protocol.encodeBytes(.rejected, "", &message, allocator) catch return;
-    _ = connection.write(message.items) catch {};
+    connection.writeAll(message.items, 250) catch {};
 }
 
 fn monotonicMilliseconds() u64 {

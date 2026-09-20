@@ -22,7 +22,7 @@ pub fn reachable(path: [*:0]const u8) bool {
     var ping: std.ArrayListUnmanaged(u8) = .empty;
     defer ping.deinit(std.heap.c_allocator);
     protocol.encodeBytes(.ping, "", &ping, std.heap.c_allocator) catch return false;
-    if ((connection.write(ping.items) catch return false) != ping.items.len) return false;
+    connection.writeAll(ping.items, 250) catch return false;
 
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
@@ -138,6 +138,28 @@ pub const Connection = struct {
         return @intCast(count);
     }
 
+    /// Completes one bounded control transaction. Callers that do not own an
+    /// event loop (CLI commands and registry probes) cannot treat a partial
+    /// nonblocking write as a failed protocol frame.
+    pub fn writeAll(self: *Connection, bytes: []const u8, timeout_ms: c_int) !void {
+        var remaining = bytes;
+        while (remaining.len != 0) {
+            const written = try self.write(remaining);
+            if (written != 0) {
+                remaining = remaining[written..];
+                continue;
+            }
+            var poll_fd = [_]c.pollfd{.{ .fd = self.fd(), .events = c.POLLOUT, .revents = 0 }};
+            if (c.poll(&poll_fd, 1, timeout_ms) <= 0) return error.WriteTimeout;
+            if ((poll_fd[0].revents & (c.POLLERR | c.POLLHUP | c.POLLNVAL)) != 0) return error.WriteFailed;
+        }
+    }
+
+    /// Restricts each bridge write for deterministic partial-write tests.
+    pub fn setWriteLimitForTest(self: *Connection, limit: usize) void {
+        c.yam_connection_set_write_limit(self.raw, limit);
+    }
+
     /// Appends one currently readable chunk. `false` means the socket has no
     /// new bytes yet; EOF and permanent errors remain distinct so a server can
     /// detach only after a completed attachment has actually gone away.
@@ -205,7 +227,8 @@ test "owner-only Unix listener accepts a nonblocking local connection" {
     try std.testing.expect(client.isSameUser());
     try std.testing.expect(server.isSameUser());
 
-    try std.testing.expectEqual(@as(usize, 3), try client.write("yam"));
+    client.setWriteLimitForTest(1);
+    try client.writeAll("yam", 100);
     var bytes: [8]u8 = undefined;
     var result: Connection.Read = .would_block;
     for (0..100) |_| {

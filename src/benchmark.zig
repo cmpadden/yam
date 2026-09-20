@@ -223,14 +223,14 @@ fn sendAttach(connection: *transport.Connection) !void {
     var message: std.ArrayListUnmanaged(u8) = .empty;
     defer message.deinit(std.heap.page_allocator);
     try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &message, std.heap.page_allocator);
-    if (try connection.write(message.items) != message.items.len) return error.BenchmarkBackpressure;
+    try connection.writeAll(message.items, 5_000);
 }
 
 fn sendDelete(connection: *transport.Connection) !void {
     var message: std.ArrayListUnmanaged(u8) = .empty;
     defer message.deinit(std.heap.page_allocator);
     try protocol.encodeBytes(.delete, "", &message, std.heap.page_allocator);
-    if (try connection.write(message.items) != message.items.len) return error.BenchmarkBackpressure;
+    try connection.writeAll(message.items, 5_000);
 }
 
 fn awaitAccepted(connection: *transport.Connection) !void {

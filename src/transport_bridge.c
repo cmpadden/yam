@@ -33,6 +33,7 @@ struct YamListener {
 
 struct YamConnection {
   int fd;
+  size_t write_limit;
 };
 
 bool yam_process_alive(int pid) {
@@ -533,8 +534,13 @@ long yam_connection_write(YamConnection *connection, const void *bytes,
                           unsigned long length) {
   if (!connection || (!bytes && length != 0))
     return -1;
+  const size_t limit = connection->write_limit == 0
+                           ? (size_t)length
+                           : connection->write_limit < (size_t)length
+                                 ? connection->write_limit
+                                 : (size_t)length;
   for (;;) {
-    const ssize_t count = write(connection->fd, bytes, (size_t)length);
+    const ssize_t count = write(connection->fd, bytes, limit);
     if (count >= 0)
       return count;
     if (errno == EINTR)
@@ -543,6 +549,12 @@ long yam_connection_write(YamConnection *connection, const void *bytes,
       return 0;
     return -1;
   }
+}
+
+void yam_connection_set_write_limit(YamConnection *connection,
+                                    unsigned long limit) {
+  if (connection)
+    connection->write_limit = (size_t)limit;
 }
 
 void yam_connection_destroy(YamConnection *connection) {

@@ -67,6 +67,9 @@ long yam_connection_read(YamConnection *connection, void *bytes,
                          unsigned long length);
 long yam_connection_write(YamConnection *connection, const void *bytes,
                           unsigned long length);
+/// Test-only write cap used to exercise partial nonblocking frame delivery.
+void yam_connection_set_write_limit(YamConnection *connection,
+                                    unsigned long limit);
 void yam_connection_destroy(YamConnection *connection);
 void yam_listener_destroy(YamListener *listener);
 

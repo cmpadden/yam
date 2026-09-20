@@ -181,21 +181,21 @@ fn sendAttach(connection: *transport.Connection, size: attachment.Size) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
     try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(size.columns, size.rows), &bytes, std.heap.c_allocator);
-    if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+    try connection.writeAll(bytes.items, 5_000);
 }
 
 fn sendResize(connection: *transport.Connection, size: attachment.Size) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
     try protocol.encodeFixed(protocol.Resize, .resize, .{ .columns_le = size.columns, .rows_le = size.rows }, &bytes, std.heap.c_allocator);
-    if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+    try connection.writeAll(bytes.items, 5_000);
 }
 
 fn send(connection: *transport.Connection, tag: protocol.Tag, payload: []const u8) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
     try protocol.encodeBytes(tag, payload, &bytes, std.heap.c_allocator);
-    if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+    try connection.writeAll(bytes.items, 5_000);
 }
 
 fn awaitAccepted(connection: *transport.Connection, received: *std.ArrayListUnmanaged(u8)) !void {
