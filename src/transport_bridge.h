@@ -2,6 +2,7 @@
 #define YAM_TRANSPORT_BRIDGE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /// Owner-only AF_UNIX listener/stream wrappers. Paths are filesystem sockets;
 /// the listener removes its path during teardown.
@@ -45,6 +46,9 @@ bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
 /// Appends a complete record to an owner-only journal, optionally fsyncing it.
 bool yam_state_append(const char *path, const void *bytes, unsigned long length,
                       bool strict);
+/// Reads and validates contiguous event sequence numbers without loading the
+/// complete append-only journal. Returns false for an empty or invalid log.
+bool yam_state_last_event_sequence(const char *path, uint64_t *sequence);
 /// Atomically replaces a checkpoint in the configured Yam state root.
 bool yam_state_write_checkpoint(const char *path, const void *bytes,
                                 unsigned long length);

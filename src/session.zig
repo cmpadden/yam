@@ -23,10 +23,16 @@ pub const Session = struct {
     paste_buffer: std.ArrayListUnmanaged(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) !Session {
-        var value: Session = .{ .allocator = allocator, .journal = journal.Log.init(allocator) };
+        var value = initForRestore(allocator);
         errdefer value.journal.deinit();
         _ = try value.journal.append(.session_created, .{}, .none);
         return value;
+    }
+
+    /// Checkpoint restoration must not invent a second session-created event;
+    /// its journal is attached to the existing durable sequence separately.
+    pub fn initForRestore(allocator: std.mem.Allocator) Session {
+        return .{ .allocator = allocator, .journal = journal.Log.init(allocator) };
     }
 
     pub fn deinit(self: *Session) void {

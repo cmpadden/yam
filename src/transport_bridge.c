@@ -117,6 +117,66 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
   return close(fd) == 0 && ok;
 }
 
+bool yam_state_last_event_sequence(const char *path, uint64_t *sequence) {
+  if (!path || !sequence) return false;
+  const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return false;
+  struct stat value;
+  if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) ||
+      value.st_uid != geteuid()) { (void)close(fd); return false; }
+
+  unsigned char bytes[4096];
+  uint64_t current = 0;
+  uint64_t previous = 0;
+  bool at_line_start = true;
+  bool parsing_sequence = false;
+  bool saw_digit = false;
+  bool found = false;
+  for (;;) {
+    ssize_t count;
+    do { count = read(fd, bytes, sizeof(bytes)); } while (count < 0 && errno == EINTR);
+    if (count < 0) { (void)close(fd); return false; }
+    if (count == 0) break;
+    for (ssize_t index = 0; index < count; index++) {
+      const unsigned char byte = bytes[index];
+      if (at_line_start) {
+        current = 0;
+        saw_digit = false;
+        parsing_sequence = true;
+        at_line_start = false;
+      }
+      if (parsing_sequence) {
+        if (byte >= '0' && byte <= '9') {
+          const uint64_t digit = (uint64_t)(byte - '0');
+          if (current > (UINT64_MAX - digit) / 10) {
+            (void)close(fd);
+            return false;
+          }
+          current = current * 10 + digit;
+          saw_digit = true;
+        } else if (byte == '\t' && saw_digit && current != 0 &&
+                   (!found || current == previous + 1)) {
+          previous = current;
+          found = true;
+          parsing_sequence = false;
+        } else {
+          (void)close(fd);
+          return false;
+        }
+      }
+      if (byte == '\n') {
+        if (parsing_sequence) { (void)close(fd); return false; }
+        at_line_start = true;
+      }
+    }
+  }
+  const bool complete = found && at_line_start;
+  const bool closed = close(fd) == 0;
+  if (!complete || !closed) return false;
+  *sequence = previous;
+  return true;
+}
+
 bool yam_state_write_checkpoint(const char *path, const void *bytes,
                                 unsigned long length) {
   if (!path || (!bytes && length != 0)) return false;

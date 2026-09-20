@@ -94,11 +94,26 @@ pub const Log = struct {
     }
 
     pub fn enableDurability(self: *Log, path: [:0]const u8) !void {
+        try self.setDurablePath(path);
+        for (self.events.items) |event| try self.appendDurable(event);
+    }
+
+    /// Continues an existing append-only journal without replaying it into
+    /// memory. Restored sessions retain only new-process events in memory, but
+    /// their first new event follows the validated durable tail.
+    pub fn resumeDurability(self: *Log, path: [:0]const u8) !void {
+        if (self.events.items.len != 0 or self.durable_events_path_len != null) return error.JournalAlreadyInitialized;
+        const last_sequence = try durability.lastEventSequence(path.ptr);
+        if (last_sequence == std.math.maxInt(u64)) return error.JournalSequenceExhausted;
+        try self.setDurablePath(path);
+        self.next_sequence = last_sequence + 1;
+    }
+
+    fn setDurablePath(self: *Log, path: [:0]const u8) !void {
         if (path.len >= self.durable_events_path.len) return error.JournalPathTooLong;
         @memcpy(self.durable_events_path[0..path.len], path);
         self.durable_events_path[path.len] = 0;
         self.durable_events_path_len = path.len;
-        for (self.events.items) |event| try self.appendDurable(event);
     }
 
     fn appendDurable(self: *const Log, event: Event) !void {
