@@ -7,7 +7,10 @@ build:
 
 test:
     zig build test
-    zig build benchmark
+
+# Compare the current checkout against a base revision (default: main).
+benchmark base="main":
+    scripts/benchmark.sh {{base}}
 
 install:
     zig build -Doptimize=ReleaseFast --prefix ~/.local
