@@ -83,24 +83,50 @@ pub const Presentation = struct {
         self.* = undefined;
     }
 
-    pub fn resize(self: *Presentation, allocator: std.mem.Allocator, size: attachment.Size) !void {
+    pub const PreparedResize = struct {
+        desired: frame.Frame,
+        presented: frame.Frame,
+        damage: frame.Damage,
+        overlay_damage: frame.Damage,
+        separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
+
+        pub fn deinit(self: *PreparedResize, allocator: std.mem.Allocator) void {
+            self.desired.deinit();
+            self.presented.deinit();
+            self.damage.deinit();
+            self.overlay_damage.deinit();
+            self.separators.deinit(allocator);
+            self.* = undefined;
+        }
+    };
+
+    pub fn prepareResize(allocator: std.mem.Allocator, size: attachment.Size) !PreparedResize {
         var desired = try frame.Frame.init(allocator, size.columns, size.rows);
         errdefer desired.deinit();
         var presented = try frame.Frame.init(allocator, size.columns, size.rows);
         errdefer presented.deinit();
         var damage = try frame.Damage.init(allocator, size.rows);
         errdefer damage.deinit();
-        var overlay_damage = try frame.Damage.init(allocator, size.rows);
-        errdefer overlay_damage.deinit();
+        return .{
+            .desired = desired,
+            .presented = presented,
+            .damage = damage,
+            .overlay_damage = try frame.Damage.init(allocator, size.rows),
+        };
+    }
 
+    pub fn commitResize(self: *Presentation, allocator: std.mem.Allocator, prepared: *PreparedResize) void {
         self.desired.deinit();
         self.presented.deinit();
         self.damage.deinit();
         self.overlay_damage.deinit();
-        self.desired = desired;
-        self.presented = presented;
-        self.damage = damage;
-        self.overlay_damage = overlay_damage;
+        self.separators.deinit(allocator);
+        self.desired = prepared.desired;
+        self.presented = prepared.presented;
+        self.damage = prepared.damage;
+        self.overlay_damage = prepared.overlay_damage;
+        self.separators = prepared.separators;
+        prepared.* = undefined;
         self.title_valid = false;
         self.frame_dirty = true;
     }
@@ -309,23 +335,32 @@ pub const Server = struct {
     pub fn attach(self: *Server, client: attachment.Attachment) !void {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
         const size_changed = client.size.columns != self.size.columns or client.size.rows != self.size.rows;
+        if (size_changed) {
+            var prepared: ?Presentation.PreparedResize = try self.prepareResize(client.size);
+            defer if (prepared) |*value| value.deinit(self.allocator);
+            // Once the resize event is durable, commit its detached geometry.
+            // A later attach-event failure leaves a coherent resized session,
+            // but never installs a client whose handshake returned an error.
+            self.session.record(.resized, .{}, .{ .resize = .{ .columns = client.size.columns, .rows = client.size.rows } }) catch |err| {
+                try self.rollbackRelayout();
+                return err;
+            };
+            self.presentation.commitResize(self.allocator, &prepared.?);
+            prepared = null;
+            self.size = client.size;
+        }
+        try self.session.record(.client_attached, .{}, .none);
         self.attachment.attach(client, &self.presentation.output);
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
         self.ui.resetForAttach();
-        self.size = client.size;
-        if (size_changed) {
-            try self.presentation.resize(self.allocator, client.size);
-            try self.relayout();
-            try self.session.record(.resized, .{}, .{ .resize = .{ .columns = self.size.columns, .rows = self.size.rows } });
-        } else {
+        if (!size_changed) {
             // The retained frames and pane geometry already have this size.
             // Attachment requests a full redraw independently, so rebuilding
             // all frame/row storage here only adds handshake latency.
             self.presentation.title_valid = false;
             self.presentation.frame_dirty = true;
         }
-        try self.session.record(.client_attached, .{}, .none);
         self.notifyLifecycle();
     }
 
@@ -693,12 +728,17 @@ pub const Server = struct {
     /// Returns whether a layout/render invalidation was required.
     pub fn resize(self: *Server, size: attachment.Size) !bool {
         if (size.columns == self.size.columns and size.rows == self.size.rows) return false;
+        var prepared: ?Presentation.PreparedResize = try self.prepareResize(size);
+        defer if (prepared) |*value| value.deinit(self.allocator);
+        self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
+            try self.rollbackRelayout();
+            return err;
+        };
+        self.presentation.commitResize(self.allocator, &prepared.?);
+        prepared = null;
         self.size = size;
         self.ui.clearRepeat();
         self.ui.clearLabels();
-        try self.presentation.resize(self.allocator, size);
-        try self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } });
-        try self.relayout();
         return true;
     }
 
@@ -733,15 +773,40 @@ pub const Server = struct {
         self.closed_panes.clearRetainingCapacity();
     }
 
+    fn prepareResize(self: *Server, size: attachment.Size) !Presentation.PreparedResize {
+        if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
+        var prepared = try Presentation.prepareResize(self.allocator, size);
+        errdefer prepared.deinit(self.allocator);
+        self.relayoutAt(size, &prepared.separators) catch |err| {
+            self.rollbackRelayout() catch {
+                self.stop();
+                return error.RelayoutRollbackFailed;
+            };
+            return err;
+        };
+        return prepared;
+    }
+
+    fn rollbackRelayout(self: *Server) !void {
+        self.relayoutAt(self.size, &self.presentation.separators) catch {
+            self.stop();
+            return error.RelayoutRollbackFailed;
+        };
+    }
+
     /// Applies retained server geometry to all panes. This is server work even
     /// while detached; only ANSI presentation belongs to an attachment.
     pub fn relayout(self: *Server) !void {
+        try self.relayoutAt(self.size, &self.presentation.separators);
+    }
+
+    fn relayoutAt(self: *Server, size: attachment.Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         for (&self.session.windows, 0..) |*maybe_window, index| {
             if (maybe_window.*) |*window| {
                 var scratch: std.ArrayListUnmanaged(layout.Separator) = .empty;
                 defer scratch.deinit(self.allocator);
-                const separators = if (index == self.session.active_window) &self.presentation.separators else &scratch;
-                try window.computeRects(.{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, separators);
+                const separators = if (index == self.session.active_window) active_separators else &scratch;
+                try window.computeRects(.{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, separators);
                 var iterator = window.panes.valueIterator();
                 while (iterator.next()) |pane| try pane.resizeHandle(pane.rect.width, pane.rect.height);
             }
@@ -1299,15 +1364,16 @@ pub const Server = struct {
                 if (self.socket_client == null) terminalSize(client.resize_fd) catch self.size else self.size
             else
                 self.size;
-            if (try self.resize(new_size)) {
+            const geometry_resized = try self.resize(new_size);
+            if (geometry_resized) {
                 size = self.size;
                 layout_changed = true;
             }
-            // Tree mutations and window selection change retained pane
-            // rectangles even if the outer terminal did not resize. Apply
-            // them before composing this same presentation transaction.
+            // A resize prepares the current tree at its new geometry before
+            // committing. Other tree mutations still require an ordinary
+            // relayout before composing this presentation transaction.
             if (layout_changed) {
-                try self.relayout();
+                if (!geometry_resized) try self.relayout();
                 redraw = true;
             }
             // A detached daemon keeps draining PTYs but has no outer terminal to
@@ -1572,6 +1638,73 @@ test "server relayout applies split geometry to both pane PTYs" {
     const added = window.panes.get(new_pane) orelse unreachable;
     try std.testing.expectEqual(@as(u16, 80), added.rect.width);
     try std.testing.expect(added.rect.height > 1);
+}
+
+test "failed attach preparation leaves the server detached at its retained size" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var server = try Server.initDetached(failing.allocator(), .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const original_cells = server.presentation.desired.cells.ptr;
+    failing.fail_index = failing.alloc_index;
+
+    try std.testing.expectError(error.OutOfMemory, server.attach(.{
+        .input_fd = 3,
+        .output_fd = 4,
+        .resize_fd = 3,
+        .size = .{ .columns = 120, .rows = 40 },
+    }));
+    try std.testing.expect(!server.attachment.attached());
+    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
+    try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
+}
+
+test "failed attach journal write does not install the client" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/dev/null/events.log"));
+
+    try std.testing.expectError(error.JournalAppendFailed, server.attach(.{
+        .input_fd = 3,
+        .output_fd = 4,
+        .resize_fd = 3,
+        .size = .{ .columns = 80, .rows = 24 },
+    }));
+    try std.testing.expect(!server.attachment.attached());
+}
+
+test "failed resize journal write rolls back prepared geometry" {
+    var server = try Server.init(std.testing.allocator, .{
+        .input_fd = 1,
+        .output_fd = 2,
+        .resize_fd = 1,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    defer server.deinit();
+    const original_cells = server.presentation.desired.cells.ptr;
+    try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/dev/null/events.log"));
+
+    try std.testing.expectError(error.JournalAppendFailed, server.resize(.{ .columns = 120, .rows = 40 }));
+    try std.testing.expect(server.attachment.attached());
+    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
+    try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
+}
+
+test "failed resize preparation retains attachment and geometry" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var server = try Server.init(failing.allocator(), .{
+        .input_fd = 1,
+        .output_fd = 2,
+        .resize_fd = 1,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    defer server.deinit();
+    const original_cells = server.presentation.desired.cells.ptr;
+    failing.fail_index = failing.alloc_index;
+
+    try std.testing.expectError(error.OutOfMemory, server.resize(.{ .columns = 120, .rows = 40 }));
+    try std.testing.expect(server.attachment.attached());
+    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
+    try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
 }
 
 test "detached server accepts its first client" {
