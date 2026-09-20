@@ -74,7 +74,7 @@ pub fn run(socket_path: [*:0]const u8) !void {
         fds[count] = .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
         const socket_index = count;
-        fds[count] = .{ .fd = connection.fd(), .events = c.POLLIN | if (outgoing.pending() != 0) c.POLLOUT else 0, .revents = 0 };
+        fds[count] = .{ .fd = connection.fd(), .events = @intCast(c.POLLIN | if (outgoing.pending() != 0) c.POLLOUT else 0), .revents = 0 };
         count += 1;
         const output_index: ?usize = if (output_start < pending_output.items.len) index: {
             fds[count] = .{ .fd = stdout_fd, .events = c.POLLOUT, .revents = 0 };
