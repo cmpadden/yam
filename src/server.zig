@@ -55,6 +55,9 @@ pub const Presentation = struct {
     title_len: usize = 0,
     title_valid: bool = false,
     frame_dirty: bool = false,
+    /// A structural layout change must not fall back to a damaged update when
+    /// an earlier output transaction delays its presentation.
+    full_redraw_pending: bool = false,
     last_render_ms: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, size: attachment.Size) !Presentation {
@@ -1376,6 +1379,7 @@ pub const Server = struct {
             // A detached daemon keeps draining PTYs but has no outer terminal to
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
+            if (layout_changed) self.presentation.full_redraw_pending = true;
             self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or redraw);
             // A completed socket frame makes room for exactly one following
             // chunk before considering a newer semantic presentation.
@@ -1389,6 +1393,7 @@ pub const Server = struct {
             // flight; while it drains, retain the newest semantic frame instead
             // of queueing stale intermediate scroll states.
             if (session.openCount() != 0 and self.presentationDue()) {
+                const full = self.presentation.full_redraw_pending or attachment_slot.takeRedraw();
                 self.render(
                     config.pane_active_border,
                     if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
@@ -1397,11 +1402,12 @@ pub const Server = struct {
                     if (ui.scrolling) copyCursor(session, ui) else null,
                     ui.picker,
                     ui.session_details,
-                    layout_changed or attachment_slot.takeRedraw(),
+                    full,
                 ) catch |err| switch (err) {
                     error.Backpressure, error.MessageTooLarge => try self.detach(),
                     else => return err,
                 };
+                self.presentation.full_redraw_pending = false;
                 self.markPresentedNow();
             }
         }
