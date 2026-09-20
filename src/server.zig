@@ -675,6 +675,28 @@ pub const Server = struct {
         self.poll_targets.clearRetainingCapacity();
     }
 
+    const AttachmentPoll = struct { input: ?usize = null, output: ?usize = null };
+
+    /// Registers each descriptor once. Socket attachments use one descriptor
+    /// for both directions, preventing two entries from producing stale events
+    /// after one side disconnects the shared attachment.
+    fn registerAttachmentPoll(self: *Server) !AttachmentPoll {
+        const client = self.attachment.value orelse return .{};
+        const output_pending = self.presentation.output.pending() != 0;
+        const shared_fd = client.input_fd == client.output_fd;
+        const input_events: c_short = @intCast(c.POLLIN | if (shared_fd and output_pending) c.POLLOUT else 0);
+        try self.poll_fds.append(self.allocator, .{ .fd = client.input_fd, .events = input_events, .revents = 0 });
+        try self.poll_targets.append(self.allocator, null);
+        const input_index = self.poll_fds.items.len - 1;
+        if (!output_pending) return .{ .input = input_index };
+        if (shared_fd) return .{ .input = input_index, .output = input_index };
+
+        try self.poll_fds.append(self.allocator, .{ .fd = client.output_fd, .events = c.POLLOUT, .revents = 0 });
+        errdefer _ = self.poll_fds.pop();
+        try self.poll_targets.append(self.allocator, null);
+        return .{ .input = input_index, .output = self.poll_fds.items.len - 1 };
+    }
+
     pub fn resetClosedPanes(self: *Server) void {
         self.closed_panes.clearRetainingCapacity();
     }
@@ -838,16 +860,7 @@ pub const Server = struct {
                 try targets.append(allocator, null);
                 break :index poll_fds.items.len - 1;
             } else null;
-            const input_poll_index: ?usize = if (attachment_slot.value) |client| index: {
-                try poll_fds.append(allocator, .{ .fd = client.input_fd, .events = c.POLLIN, .revents = 0 });
-                try targets.append(allocator, null);
-                break :index poll_fds.items.len - 1;
-            } else null;
-            const stdout_poll_index: ?usize = if (attachment_slot.value != null and self.presentation.output.pending() != 0) index: {
-                try poll_fds.append(allocator, .{ .fd = attachment_slot.value.?.output_fd, .events = c.POLLOUT, .revents = 0 });
-                try targets.append(allocator, null);
-                break :index poll_fds.items.len - 1;
-            } else null;
+            const attachment_poll = try self.registerAttachmentPoll();
             for (&session.windows, 0..) |*maybe_window, window_index| {
                 if (maybe_window.*) |*window| {
                     var iterator = window.panes.iterator();
@@ -879,19 +892,7 @@ pub const Server = struct {
             }
             _ = self.expirePendingHandshake(monotonicMilliseconds());
 
-            if (stdout_poll_index) |index| {
-                if (attachment_slot.value) |client| {
-                    if ((poll_fds.items[index].revents & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-                        try self.clientDisconnected(disconnect_policy == .retain_session);
-                    } else if ((poll_fds.items[index].revents & c.POLLOUT) != 0) {
-                        _ = self.presentation.output.flush(allocator, client.output_fd) catch {
-                            try self.clientDisconnected(disconnect_policy == .retain_session);
-                        };
-                    }
-                }
-            }
-
-            if (input_poll_index) |input_index| {
+            if (attachment_poll.input) |input_index| {
                 // A single kernel read can contain several frames. Continue
                 // dispatching a complete buffered suffix even after the peer
                 // has no further POLLIN readiness.
@@ -904,7 +905,7 @@ pub const Server = struct {
                         socket_input = try self.advanceSocket();
                         break :input socket_input orelse &.{};
                     } else input: {
-                        const client = attachment_slot.value orelse unreachable;
+                        const client = attachment_slot.value orelse break :input &.{};
                         const count = c.read(client.input_fd, &raw_input, raw_input.len);
                         if (count <= 0) {
                             try self.clientDisconnected(disconnect_policy == .retain_session);
@@ -1188,6 +1189,21 @@ pub const Server = struct {
                 }
             }
 
+            // Input can detach the client, so output readiness from the same
+            // poll snapshot is handled afterward and only for a still-current
+            // attachment. A socket uses one combined poll entry for both.
+            if (attachment_poll.output) |index| {
+                if (attachment_slot.value) |client| {
+                    if ((poll_fds.items[index].revents & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                        try self.clientDisconnected(disconnect_policy == .retain_session);
+                    } else if ((poll_fds.items[index].revents & c.POLLOUT) != 0) {
+                        _ = self.presentation.output.flush(allocator, client.output_fd) catch {
+                            try self.clientDisconnected(disconnect_policy == .retain_session);
+                        };
+                    }
+                }
+            }
+
             // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
             // stay readable and are picked up by the next poll turn.
             var drain_budget: usize = 256 * 1024;
@@ -1440,6 +1456,30 @@ test "ordinary pane input is batched up to the next prefix" {
     try std.testing.expectEqual(@as(usize, 7), ordinaryInputEnd("echo hi\x01c", 1, 0x01));
     try std.testing.expectEqual(@as(usize, 7), ordinaryInputEnd("payload", 1, 0x01));
     try std.testing.expectEqual(@as(usize, 1), ordinaryInputEnd("x\x01c", 1, 0x01));
+}
+
+test "attachment polling deduplicates a shared socket descriptor" {
+    var server = try Server.init(std.testing.allocator, .{
+        .input_fd = 42,
+        .output_fd = 42,
+        .resize_fd = 42,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    defer server.deinit();
+    try server.presentation.output.append(std.testing.allocator, "pending");
+
+    server.resetPollSet();
+    const indices = try server.registerAttachmentPoll();
+    try std.testing.expectEqual(indices.input, indices.output);
+    try std.testing.expectEqual(@as(usize, 1), server.poll_fds.items.len);
+    try std.testing.expect((server.poll_fds.items[indices.input.?].events & c.POLLIN) != 0);
+    try std.testing.expect((server.poll_fds.items[indices.input.?].events & c.POLLOUT) != 0);
+
+    server.attachment.value.?.output_fd = 43;
+    server.resetPollSet();
+    const split_indices = try server.registerAttachmentPoll();
+    try std.testing.expect(split_indices.input != split_indices.output);
+    try std.testing.expectEqual(@as(usize, 2), server.poll_fds.items.len);
 }
 
 test "server relayout applies split geometry to both pane PTYs" {
