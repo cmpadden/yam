@@ -170,6 +170,25 @@ pub const Discovery = struct {
     liveness: Liveness,
 };
 
+/// Refuses to reuse a live or potentially live session identity. A confirmed
+/// stale record authorizes removal of its owner-owned socket before restore;
+/// listener creation itself never unlinks an existing path.
+pub fn prepareRestore(id: transport.SessionId) !void {
+    const paths = try Paths.init(id);
+    const record = read(paths.metadataPath().ptr) catch |err| switch (err) {
+        error.RegistryReadFailed => return,
+        else => return err,
+    };
+    if (!std.mem.eql(u8, record.id.slice(), id.slice())) return error.InvalidRegistry;
+    switch (liveness(&paths, record)) {
+        .live, .indeterminate => return error.SessionAlreadyLive,
+        .stale => {
+            try transport.removeStaleSocket(paths.socketPath().ptr);
+            try remove(paths.metadataPath().ptr);
+        },
+    }
+}
+
 /// Reads every trusted metadata file under the runtime root, probes the
 /// authoritative socket, and removes only records whose socket is unavailable
 /// and whose recorded process is confirmed dead. A live-but-unreachable PID is
@@ -185,7 +204,8 @@ pub fn discover(allocator: std.mem.Allocator) ![]Discovery {
         const paths = Paths.init(record.id) catch continue;
         const state = liveness(&paths, record);
         if (state == .stale) {
-            remove(paths.metadataPath().ptr) catch {};
+            transport.removeStaleSocket(paths.socketPath().ptr) catch continue;
+            remove(paths.metadataPath().ptr) catch continue;
             continue;
         }
         try results.append(allocator, .{ .record = record, .liveness = state });

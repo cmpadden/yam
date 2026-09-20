@@ -31,6 +31,9 @@ bool yam_registry_list(const char *root, char *destination,
 /// True when PID still exists or access is denied; false only for a confirmed
 /// dead/nonexistent process.
 bool yam_process_alive(int pid);
+/// Removes an owner-owned filesystem socket after its daemon has been proven
+/// dead. Missing paths are already clean; non-sockets and foreign owners fail.
+bool yam_socket_remove_stale(const char *path);
 
 /// Creates owner-only XDG_STATE_HOME/yam/sessions/<id> paths and writes each
 /// NUL-terminated result into caller-provided buffers.
@@ -54,6 +57,7 @@ bool yam_state_list_checkpoints(const char *root, char *destination,
 /// Removes one test-only session directory; production callers never use it.
 bool yam_state_remove_session(const char *path);
 
+/// Creates a listener without replacing an existing filesystem entry.
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);
 int yam_listener_fd(const YamListener *listener);

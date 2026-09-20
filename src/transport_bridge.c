@@ -45,6 +45,17 @@ bool yam_process_alive(int pid) {
   return errno == EPERM;
 }
 
+bool yam_socket_remove_stale(const char *path) {
+  if (!path)
+    return false;
+  struct stat value;
+  if (lstat(path, &value) != 0)
+    return errno == ENOENT;
+  if (!S_ISSOCK(value.st_mode) || value.st_uid != geteuid())
+    return false;
+  return unlink(path) == 0 || errno == ENOENT;
+}
+
 static bool ensure_private_directory(const char *path) {
   if (mkdir(path, S_IRWXU) != 0 && errno != EEXIST)
     return false;
@@ -422,9 +433,13 @@ YamListener *yam_listener_create(const char *path) {
   const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
     return NULL;
-  (void)unlink(path);
-  if (bind(fd, (const struct sockaddr *)&address, length) != 0 ||
-      chmod(path, S_IRUSR | S_IWUSR) != 0 || listen(fd, 16) != 0 ||
+  // Existing socket paths are never replaced here. Stale removal requires a
+  // separate registry/PID liveness decision before listener creation.
+  if (bind(fd, (const struct sockaddr *)&address, length) != 0) {
+    (void)close(fd);
+    return NULL;
+  }
+  if (chmod(path, S_IRUSR | S_IWUSR) != 0 || listen(fd, 16) != 0 ||
       !set_nonblocking(fd)) {
     (void)close(fd);
     (void)unlink(path);
