@@ -12,6 +12,12 @@ pub fn processAlive(pid: c_int) bool {
     return c.yam_process_alive(pid);
 }
 
+/// Removes a filesystem socket only after its registry owner has been proven
+/// dead. Listener creation itself never replaces an existing path.
+pub fn removeStaleSocket(path: [*:0]const u8) !void {
+    if (!c.yam_socket_remove_stale(path)) return error.StaleSocketRemoveFailed;
+}
+
 /// Performs the complete same-UID registry probe. A bare successful connect
 /// is insufficient: the daemon must accept an empty `.ping` and return an
 /// empty `.accepted` frame before the bounded deadline.
@@ -184,10 +190,14 @@ test "session IDs are opaque, stable values with bounded runtime paths" {
 
 test "owner-only Unix listener accepts a nonblocking local connection" {
     const path = "/tmp/yam-transport-test.sock";
+    removeStaleSocket(path) catch {};
     var listener = try Listener.create(path);
     defer listener.deinit();
     var client = try Connection.connect(path);
     defer client.deinit();
+    try std.testing.expectError(error.ListenFailed, Listener.create(path));
+    var second_client = try Connection.connect(path);
+    defer second_client.deinit();
 
     var accepted: ?Connection = null;
     for (0..100) |_| {

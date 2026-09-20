@@ -72,6 +72,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.AmbiguousSessionName => "session name is ambiguous; use its generated ID from `yam sessions list`",
         error.InvalidSessionId => "invalid internal session ID",
         error.MultipleSessions => "multiple live sessions; use `yam sessions list` then `yam session attach <id>`",
+        error.SessionAlreadyLive => "session is still live; attach to it instead of restoring its checkpoint",
         error.NotATerminal => "this command requires a terminal",
         error.ConnectFailed => "session is not reachable",
         error.ForeignSession => "refusing to connect to a session owned by another user",

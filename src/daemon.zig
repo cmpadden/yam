@@ -67,6 +67,7 @@ pub const Daemon = struct {
     /// Rehydrates only Yam-owned metadata from a checkpoint. The server will
     /// spawn fresh shells for its restored panes when its loop starts.
     pub fn restore(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId) !Daemon {
+        try registry.prepareRestore(id);
         const paths = try durability.Paths.init(id);
         var bytes: [64 * 1024]u8 = undefined;
         const saved = try durability.readCheckpoint(paths.checkpointPath().ptr, &bytes);
@@ -391,6 +392,16 @@ test "last window shutdown removes runtime and event state" {
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
     var events: [128]u8 = undefined;
     try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
+}
+
+test "restore refuses to replace a live session listener" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+
+    try std.testing.expectError(error.SessionAlreadyLive, Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, daemon.paths.id));
+    var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer client.deinit();
+    try std.testing.expect((try registry.read(daemon.paths.metadataPath().ptr)).pid == registry.currentPid());
 }
 
 test "daemon publishes listener-backed session metadata" {
