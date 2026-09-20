@@ -204,6 +204,21 @@ bool yam_state_write_checkpoint(const char *path, const void *bytes,
   return ok && chmod(path, S_IRUSR | S_IWUSR) == 0;
 }
 
+bool yam_errno_is_eintr(void) { return errno == EINTR; }
+
+int yam_state_open_readonly(const char *path) {
+  if (!path) return -1;
+  const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return -1;
+  struct stat value;
+  if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) ||
+      value.st_uid != geteuid()) {
+    (void)close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 long yam_state_read_checkpoint(const char *path, void *bytes,
                                unsigned long capacity) {
   if (!path || !bytes || capacity == 0) return -1;

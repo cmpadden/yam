@@ -75,8 +75,8 @@ pub const Daemon = struct {
     pub fn restore(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId) !Daemon {
         try registry.prepareRestore(id);
         const paths = try durability.Paths.init(id);
-        var bytes: [64 * 1024]u8 = undefined;
-        const saved = try durability.readCheckpoint(paths.checkpointPath().ptr, &bytes);
+        const saved = try durability.readCheckpoint(paths.checkpointPath().ptr, allocator);
+        defer allocator.free(saved);
         var value = try createUnpublished(allocator, size, id, "restored", true);
         errdefer value.deinit();
         const summary = try checkpoint.restoreBytes(saved, &value.server.session);
@@ -230,12 +230,13 @@ fn expectRuntimeRemoved(daemon: *const Daemon) !void {
 test "daemon persists canonical events before exposing its server" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
-    var bytes: [4096]u8 = undefined;
-    const initial = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, &bytes);
+    const initial = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(initial);
     try std.testing.expect(std.mem.indexOf(u8, initial, "\tsession_created\t") != null);
 
     try daemon.server.session.record(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } });
-    const updated = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, &bytes);
+    const updated = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(updated);
     try std.testing.expect(std.mem.indexOf(u8, updated, "\tresized\t") != null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "\tresize:120x40\n") != null);
 }
@@ -259,8 +260,8 @@ test "restored daemon continues its durable journal sequence" {
     try std.testing.expectEqual(@as(usize, 0), restored.server.session.journal.events.items.len);
     try std.testing.expectEqual(next_sequence, try restored.server.session.journal.append(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } }));
 
-    var bytes: [4096]u8 = undefined;
-    const events = try durability.readEvents(restored.durability_paths.eventsPath().ptr, &bytes);
+    const events = try durability.readEvents(restored.durability_paths.eventsPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(events);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, events, "\tsession_created\t"));
     var prefix: [32]u8 = undefined;
     const sequence_prefix = try std.fmt.bufPrint(&prefix, "{d}\t", .{next_sequence});
@@ -401,8 +402,7 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try expectRuntimeRemoved(&daemon);
     runner.join();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
-    var events: [128]u8 = undefined;
-    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
+    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator));
 }
 
 test "last window shutdown removes runtime and event state" {
@@ -428,8 +428,7 @@ test "last window shutdown removes runtime and event state" {
     try expectRuntimeRemoved(&daemon);
     runner.join();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
-    var events: [128]u8 = undefined;
-    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
+    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator));
 }
 
 test "restore refuses to replace a live session listener" {
