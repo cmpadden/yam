@@ -3,6 +3,7 @@ const transport = @import("transport.zig");
 
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
+    @cInclude("errno.h");
     @cInclude("fcntl.h");
     @cInclude("transport_bridge.h");
     @cInclude("unistd.h");
@@ -81,21 +82,36 @@ pub fn writeCheckpoint(path: [*:0]const u8, bytes: []const u8) !void {
     if (!c.yam_state_write_checkpoint(path, bytes.ptr, bytes.len)) return error.CheckpointWriteFailed;
 }
 
-pub fn readCheckpoint(path: [*:0]const u8, destination: []u8) ![]const u8 {
-    const count = c.yam_state_read_checkpoint(path, destination.ptr, destination.len);
-    if (count < 0) return error.CheckpointReadFailed;
-    if (@as(usize, @intCast(count)) == destination.len) return error.CheckpointTooLarge;
-    return destination[0..@intCast(count)];
+pub const max_checkpoint_bytes = 4 * 1024 * 1024;
+pub const max_journal_bytes = 16 * 1024 * 1024;
+
+pub fn readCheckpoint(path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+    return readFile(path, allocator, max_checkpoint_bytes, error.CheckpointReadFailed, error.CheckpointTooLarge);
 }
 
-pub fn readEvents(path: [*:0]const u8, destination: []u8) ![]const u8 {
-    const fd = c.open(path, c.O_RDONLY);
-    if (fd < 0) return error.JournalReadFailed;
+pub fn readEvents(path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+    return readFile(path, allocator, max_journal_bytes, error.JournalReadFailed, error.JournalTooLarge);
+}
+
+fn readFile(path: [*:0]const u8, allocator: std.mem.Allocator, max_bytes: usize, comptime read_error: anyerror, comptime too_large_error: anyerror) ![]u8 {
+    const fd = c.yam_state_open_readonly(path);
+    if (fd < 0) return read_error;
     defer _ = c.close(fd);
-    const count = c.read(fd, destination.ptr, destination.len);
-    if (count < 0) return error.JournalReadFailed;
-    if (@as(usize, @intCast(count)) == destination.len) return error.JournalTooLarge;
-    return destination[0..@intCast(count)];
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer bytes.deinit(allocator);
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const count = c.read(fd, &chunk, chunk.len);
+        if (count < 0) {
+            if (c.yam_errno_is_eintr()) continue;
+            return read_error;
+        }
+        if (count == 0) break;
+        const length: usize = @intCast(count);
+        if (length > max_bytes -| bytes.items.len) return too_large_error;
+        try bytes.appendSlice(allocator, chunk[0..length]);
+    }
+    return bytes.toOwnedSlice(allocator);
 }
 
 test "durable journal tail rejects duplicate sequences" {

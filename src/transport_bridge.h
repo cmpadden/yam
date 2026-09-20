@@ -55,6 +55,9 @@ bool yam_state_write_checkpoint(const char *path, const void *bytes,
 /// Reads a checkpoint, returning its byte count or -1 on failure.
 long yam_state_read_checkpoint(const char *path, void *bytes,
                                unsigned long capacity);
+/// Opens an owner-owned regular state file without following symlinks.
+int yam_state_open_readonly(const char *path);
+bool yam_errno_is_eintr(void);
 /// Lists state-directory IDs that contain an owner-owned checkpoint.
 bool yam_state_list_checkpoints(const char *root, char *destination,
                                 unsigned long capacity);
