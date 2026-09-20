@@ -1,6 +1,5 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
-const config_mod = @import("config.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
@@ -16,37 +15,6 @@ const c = @cImport({
 const stdin_fd = 0;
 const stdout_fd = 1;
 const max_pending_output_bytes: usize = 64 * 1024;
-
-const InputFilter = struct {
-    prefix: u8,
-    pending: bool = false,
-
-    /// Returns true only for the client-owned detach chord. Every other byte,
-    /// including a literal/double prefix, is forwarded unchanged to the mux.
-    fn filter(self: *InputFilter, source: []const u8, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !bool {
-        for (source) |byte| {
-            if (self.pending) {
-                self.pending = false;
-                if (byte == 'd') return true;
-                try destination.append(allocator, self.prefix);
-                try destination.append(allocator, byte);
-                continue;
-            }
-            if (byte == self.prefix) {
-                self.pending = true;
-            } else {
-                try destination.append(allocator, byte);
-            }
-        }
-        return false;
-    }
-
-    fn flushPending(self: *InputFilter, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-        if (!self.pending) return;
-        self.pending = false;
-        try destination.append(allocator, self.prefix);
-    }
-};
 
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
@@ -92,7 +60,6 @@ pub fn run(socket_path: [*:0]const u8) !void {
     var pending_output: std.ArrayListUnmanaged(u8) = .empty;
     defer pending_output.deinit(std.heap.c_allocator);
     var output_start: usize = 0;
-    var input_filter = InputFilter{ .prefix = config_mod.load().prefix };
     while (true) {
         var fds: [3]c.pollfd = undefined;
         var count: usize = 0;
@@ -133,13 +100,10 @@ pub fn run(socket_path: [*:0]const u8) !void {
             var input: [4096]u8 = undefined;
             const read = c.read(stdin_fd, &input, input.len);
             if (read <= 0) break;
-            var forwarded: std.ArrayListUnmanaged(u8) = .empty;
-            defer forwarded.deinit(std.heap.c_allocator);
-            if (try input_filter.filter(input[0..@intCast(read)], &forwarded, std.heap.c_allocator)) {
-                try send(&connection, .detach, "");
-                return;
-            }
-            if (forwarded.items.len != 0) try send(&connection, .input, forwarded.items);
+            // Prefix and modal bindings belong to the server so configured
+            // bindings, literal prefixes, and future commands have one
+            // interpretation regardless of how the client disconnects.
+            try send(&connection, .input, input[0..@intCast(read)]);
         }
         const current_size = terminalSize(stdin_fd) catch size;
         if (current_size.columns != size.columns or current_size.rows != size.rows) {
@@ -149,32 +113,16 @@ pub fn run(socket_path: [*:0]const u8) !void {
     }
     // EOF and all client-side failures are a detach boundary. The daemon owns
     // the session and intentionally treats its peer close as the same action.
-    var final_input: std.ArrayListUnmanaged(u8) = .empty;
-    defer final_input.deinit(std.heap.c_allocator);
-    input_filter.flushPending(&final_input, std.heap.c_allocator) catch {};
-    if (final_input.items.len != 0) send(&connection, .input, final_input.items) catch {};
     send(&connection, .detach, "") catch {};
 }
 
-test "client input filter reserves only the detach chord" {
-    var filter = InputFilter{ .prefix = 0x01 };
-    var forwarded: std.ArrayListUnmanaged(u8) = .empty;
-    defer forwarded.deinit(std.testing.allocator);
-    try std.testing.expect(!try filter.filter("a\x01v\x01\x01", &forwarded, std.testing.allocator));
-    try std.testing.expectEqualStrings("a\x01v\x01\x01", forwarded.items);
-    forwarded.clearRetainingCapacity();
-    try std.testing.expect(try filter.filter("\x01d", &forwarded, std.testing.allocator));
-    try std.testing.expectEqual(@as(usize, 0), forwarded.items.len);
-}
-
-test "client input filter retains a trailing prefix until the next read" {
-    var filter = InputFilter{ .prefix = 0x01 };
-    var forwarded: std.ArrayListUnmanaged(u8) = .empty;
-    defer forwarded.deinit(std.testing.allocator);
-    try std.testing.expect(!try filter.filter("\x01", &forwarded, std.testing.allocator));
-    try std.testing.expectEqual(@as(usize, 0), forwarded.items.len);
-    try std.testing.expect(!try filter.filter("v", &forwarded, std.testing.allocator));
-    try std.testing.expectEqualStrings("\x01v", forwarded.items);
+test "client frames prefix bytes without interpreting bindings" {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try encode(.input, "\x01d\x01\x01", &bytes, std.testing.allocator);
+    const message = (try protocol.decode(&bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.input, message.tag);
+    try std.testing.expectEqualStrings("\x01d\x01\x01", message.payload);
 }
 
 fn sendAttach(connection: *transport.Connection, size: attachment.Size) !void {
@@ -194,8 +142,12 @@ fn sendResize(connection: *transport.Connection, size: attachment.Size) !void {
 fn send(connection: *transport.Connection, tag: protocol.Tag, payload: []const u8) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
-    try protocol.encodeBytes(tag, payload, &bytes, std.heap.c_allocator);
+    try encode(tag, payload, &bytes, std.heap.c_allocator);
     if (try connection.write(bytes.items) != bytes.items.len) return error.TransportBackpressure;
+}
+
+fn encode(tag: protocol.Tag, payload: []const u8, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    try protocol.encodeBytes(tag, payload, destination, allocator);
 }
 
 fn awaitAccepted(connection: *transport.Connection, received: *std.ArrayListUnmanaged(u8)) !void {
