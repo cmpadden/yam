@@ -102,6 +102,56 @@ pub const Tree = struct {
         return self.resizeNode(root, pane, direction, bounds, @max(amount, 1)) == .resized;
     }
 
+    pub const Validation = struct {
+        pane_ids: []PaneId,
+
+        pub fn deinit(self: *Validation, allocator: std.mem.Allocator) void {
+            allocator.free(self.pane_ids);
+            self.* = undefined;
+        }
+    };
+
+    /// Validates a serialized tree iteratively so malformed cycles cannot
+    /// recurse into the process stack. Every node must have exactly one path
+    /// from the root and every pane ID must remain below next_pane_id.
+    pub fn validate(self: *const Tree, allocator: std.mem.Allocator) !Validation {
+        const root = self.root orelse return error.InvalidTree;
+        if (self.nodes.items.len == 0 or @as(usize, root) >= self.nodes.items.len) return error.InvalidTree;
+        const visited = try allocator.alloc(bool, self.nodes.items.len);
+        defer allocator.free(visited);
+        @memset(visited, false);
+        var stack: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, root);
+        var panes: std.ArrayListUnmanaged(PaneId) = .empty;
+        errdefer panes.deinit(allocator);
+        var seen_panes: std.AutoHashMapUnmanaged(PaneId, void) = .empty;
+        defer seen_panes.deinit(allocator);
+
+        var visited_count: usize = 0;
+        var maximum_pane: PaneId = 0;
+        while (stack.pop()) |node_id| {
+            if (@as(usize, node_id) >= self.nodes.items.len or visited[node_id]) return error.InvalidTree;
+            visited[node_id] = true;
+            visited_count += 1;
+            switch (self.nodes.items[node_id]) {
+                .pane => |pane| {
+                    if (seen_panes.contains(pane)) return error.InvalidTree;
+                    try seen_panes.put(allocator, pane, {});
+                    try panes.append(allocator, pane);
+                    maximum_pane = @max(maximum_pane, pane);
+                },
+                .split => |split| {
+                    if (split.first_per_mille == 0 or split.first_per_mille >= 1000) return error.InvalidTree;
+                    try stack.append(allocator, split.second);
+                    try stack.append(allocator, split.first);
+                },
+            }
+        }
+        if (visited_count != self.nodes.items.len or panes.items.len == 0 or self.next_pane_id <= maximum_pane) return error.InvalidTree;
+        return .{ .pane_ids = try panes.toOwnedSlice(allocator) };
+    }
+
     fn allocatePane(self: *Tree) PaneId {
         const pane = self.next_pane_id;
         self.next_pane_id += 1;
