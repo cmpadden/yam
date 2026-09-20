@@ -255,16 +255,24 @@ pub const Server = struct {
     /// It still needs a nonzero retained geometry to create the initial PTY;
     /// the first attach replaces it and forces a complete redraw.
     pub fn initDetached(allocator: std.mem.Allocator, size: attachment.Size) !Server {
+        return initDetachedWithSession(allocator, size, try session_mod.Session.init(allocator));
+    }
+
+    pub fn initDetachedForRestore(allocator: std.mem.Allocator, size: attachment.Size) !Server {
+        return initDetachedWithSession(allocator, size, session_mod.Session.initForRestore(allocator));
+    }
+
+    fn initDetachedWithSession(allocator: std.mem.Allocator, size: attachment.Size, session: session_mod.Session) !Server {
+        var owned_session = session;
+        errdefer owned_session.deinit();
         if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
-        var value: Server = .{
+        return .{
             .allocator = allocator,
-            .session = try session_mod.Session.init(allocator),
+            .session = owned_session,
             .attachment = .{ .value = null },
             .presentation = try Presentation.init(allocator, size),
             .size = size,
         };
-        errdefer value.session.deinit();
-        return value;
     }
 
     pub fn setSessionId(self: *Server, id: transport.SessionId) void {

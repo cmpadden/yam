@@ -49,6 +49,15 @@ pub fn appendEvent(path: [*:0]const u8, bytes: []const u8, strict: bool) !void {
     if (!c.yam_state_append(path, bytes.ptr, bytes.len, strict)) return error.JournalAppendFailed;
 }
 
+/// Finds the durable journal tail without imposing the event replay command's
+/// bounded display buffer on daemon recovery. The C boundary also validates
+/// that every stored sequence is contiguous.
+pub fn lastEventSequence(path: [*:0]const u8) !u64 {
+    var sequence: u64 = 0;
+    if (!c.yam_state_last_event_sequence(path, &sequence)) return error.InvalidJournal;
+    return sequence;
+}
+
 /// Removes one complete session event-state directory after normal delete or
 /// last-window shutdown. The C boundary accepts only the configured Yam root.
 pub fn removeSession(events_path: [*:0]const u8) void {
@@ -87,6 +96,13 @@ pub fn readEvents(path: [*:0]const u8, destination: []u8) ![]const u8 {
     if (count < 0) return error.JournalReadFailed;
     if (@as(usize, @intCast(count)) == destination.len) return error.JournalTooLarge;
     return destination[0..@intCast(count)];
+}
+
+test "durable journal tail rejects duplicate sequences" {
+    const paths = try Paths.init(try transport.SessionId.generate());
+    defer removeSession(paths.eventsPath().ptr);
+    try appendEvent(paths.eventsPath().ptr, "1\tevent\n1\tevent\n", false);
+    try std.testing.expectError(error.InvalidJournal, lastEventSequence(paths.eventsPath().ptr));
 }
 
 test "durability paths use a private state directory" {

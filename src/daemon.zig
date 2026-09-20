@@ -32,21 +32,27 @@ pub const Daemon = struct {
     }
 
     pub fn createWithId(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
-        var value = try createUnpublished(allocator, size, id, name);
+        var value = try createUnpublished(allocator, size, id, name, false);
         errdefer value.deinit();
         try value.publish();
         return value;
     }
 
-    fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
+    fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8, restoring: bool) !Daemon {
         const paths = try registry.Paths.init(id);
         var listener = try transport.Listener.create(paths.socketPath().ptr);
         errdefer listener.deinit();
         const durability_paths = try durability.Paths.init(id);
-        var server = try server_mod.Server.initDetached(allocator, size);
+        var server = if (restoring)
+            try server_mod.Server.initDetachedForRestore(allocator, size)
+        else
+            try server_mod.Server.initDetached(allocator, size);
         errdefer server.deinit();
         server.setSessionId(id);
-        try server.session.journal.enableDurability(durability_paths.eventsPath());
+        if (restoring)
+            try server.session.journal.resumeDurability(durability_paths.eventsPath())
+        else
+            try server.session.journal.enableDurability(durability_paths.eventsPath());
         if (name.len == 0 or name.len > 63 or std.mem.indexOfAny(u8, name, "\n\r\t") != null) return error.InvalidSessionName;
         var value: Daemon = .{
             .paths = paths,
@@ -70,7 +76,7 @@ pub const Daemon = struct {
         const paths = try durability.Paths.init(id);
         var bytes: [64 * 1024]u8 = undefined;
         const saved = try durability.readCheckpoint(paths.checkpointPath().ptr, &bytes);
-        var value = try createUnpublished(allocator, size, id, "restored");
+        var value = try createUnpublished(allocator, size, id, "restored", true);
         errdefer value.deinit();
         const summary = try checkpoint.restoreBytes(saved, &value.server.session);
         @memcpy(value.name[0..summary.name_len], summary.name[0..summary.name_len]);
@@ -231,6 +237,38 @@ test "daemon persists canonical events before exposing its server" {
     const updated = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, &bytes);
     try std.testing.expect(std.mem.indexOf(u8, updated, "\tresized\t") != null);
     try std.testing.expect(std.mem.indexOf(u8, updated, "\tresize:120x40\n") != null);
+}
+
+test "restored daemon continues its durable journal sequence" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    const next_sequence = original.server.session.journal.next_sequence;
+
+    // Model a crashed daemon while preserving its durable state for recovery.
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original = undefined;
+
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(next_sequence, restored.server.session.journal.next_sequence);
+    try std.testing.expectEqual(@as(usize, 0), restored.server.session.journal.events.items.len);
+    try std.testing.expectEqual(next_sequence, try restored.server.session.journal.append(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } }));
+
+    var bytes: [4096]u8 = undefined;
+    const events = try durability.readEvents(restored.durability_paths.eventsPath().ptr, &bytes);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, events, "\tsession_created\t"));
+    var prefix: [32]u8 = undefined;
+    const sequence_prefix = try std.fmt.bufPrint(&prefix, "{d}\t", .{next_sequence});
+    var matching_lines: usize = 0;
+    var lines = std.mem.splitScalar(u8, events, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, sequence_prefix)) {
+        matching_lines += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), matching_lines);
 }
 
 test "daemon promotes a listener client and refreshes attached metadata" {
