@@ -67,11 +67,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-metadata
-          path: |
-            CHANGELOG.md
-            RELEASE_NOTES.md
-            LICENSE
-            THIRD_PARTY_NOTICES
+          path: RELEASE_NOTES.md
 
   build:
     name: Build ${{ matrix.platform }}
@@ -148,16 +144,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Create checksums
-        working-directory: dist
-        run: sha256sum yam-*.tar.gz > SHA256SUMS
-
       - name: Create GitHub release
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" yam-*.tar.gz SHA256SUMS CHANGELOG.md \
+          gh release create "$TAG" yam-*.tar.gz \
             --repo "$GITHUB_REPOSITORY" \
             --title "yam $TAG" \
             --notes-file RELEASE_NOTES.md \
