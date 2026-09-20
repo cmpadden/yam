@@ -1,4 +1,5 @@
 const std = @import("std");
+const protocol = @import("protocol.zig");
 
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
@@ -7,7 +8,10 @@ const c = @cImport({
 
 /// One complete presentation transaction is the most a client may hold. A
 /// slow client is detached rather than allowing it to grow daemon memory.
-pub const max_pending_bytes: usize = 64 * 1024;
+/// A socket queue contains one complete framed protocol message, including
+/// its envelope. Larger presentations are streamed as consecutive output
+/// frames by Server rather than requiring one oversized allocation.
+pub const max_pending_bytes: usize = protocol.Header.bytes_len + protocol.max_payload_bytes;
 
 /// Ordered, bounded bytes waiting for the outer terminal. Rendering may append
 /// only complete ANSI transactions; flushing never blocks PTY I/O or input.
