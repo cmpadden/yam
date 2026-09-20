@@ -72,21 +72,49 @@ pub fn writeCheckpoint(path: [*:0]const u8, bytes: []const u8) !void {
     if (!c.yam_state_write_checkpoint(path, bytes.ptr, bytes.len)) return error.CheckpointWriteFailed;
 }
 
-pub fn readCheckpoint(path: [*:0]const u8, destination: []u8) ![]const u8 {
-    const count = c.yam_state_read_checkpoint(path, destination.ptr, destination.len);
-    if (count < 0) return error.CheckpointReadFailed;
-    if (@as(usize, @intCast(count)) == destination.len) return error.CheckpointTooLarge;
-    return destination[0..@intCast(count)];
+pub const max_checkpoint_bytes = 4 * 1024 * 1024;
+pub const max_journal_bytes = 16 * 1024 * 1024;
+
+pub fn readCheckpoint(path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+    return readFile(path, allocator, max_checkpoint_bytes, error.CheckpointReadFailed, error.CheckpointTooLarge);
 }
 
-pub fn readEvents(path: [*:0]const u8, destination: []u8) ![]const u8 {
+pub fn readEvents(path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+    return readFile(path, allocator, max_journal_bytes, error.JournalReadFailed, error.JournalTooLarge);
+}
+
+/// Reads durable data until EOF rather than assuming one `read` returns the
+/// complete file. The explicit limits bound recovery memory even for corrupt
+/// or externally modified state files.
+fn readFile(path: [*:0]const u8, allocator: std.mem.Allocator, max_bytes: usize, comptime read_error: anyerror, comptime too_large_error: anyerror) ![]u8 {
     const fd = c.open(path, c.O_RDONLY);
-    if (fd < 0) return error.JournalReadFailed;
+    if (fd < 0) return read_error;
     defer _ = c.close(fd);
-    const count = c.read(fd, destination.ptr, destination.len);
-    if (count < 0) return error.JournalReadFailed;
-    if (@as(usize, @intCast(count)) == destination.len) return error.JournalTooLarge;
-    return destination[0..@intCast(count)];
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer bytes.deinit(allocator);
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const count = c.read(fd, &chunk, chunk.len);
+        if (count < 0) return read_error;
+        if (count == 0) break;
+        const length: usize = @intCast(count);
+        if (length > max_bytes -| bytes.items.len) return too_large_error;
+        try bytes.appendSlice(allocator, chunk[0..length]);
+    }
+    return bytes.toOwnedSlice(allocator);
+}
+
+test "durable readers stream files beyond the former fixed buffer" {
+    const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
+    defer removeSession(paths.eventsPath().ptr);
+    const source = try std.testing.allocator.alloc(u8, 80 * 1024);
+    defer std.testing.allocator.free(source);
+    @memset(source, 'x');
+    try writeCheckpoint(paths.checkpointPath().ptr, source);
+
+    const loaded = try readCheckpoint(paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(loaded);
+    try std.testing.expectEqualSlices(u8, source, loaded);
 }
 
 test "durability paths use a private state directory" {

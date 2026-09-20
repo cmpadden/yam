@@ -46,8 +46,8 @@ pub fn write(path: [*:0]const u8, session: *const session_mod.Session, name: []c
 }
 
 pub fn summary(path: [*:0]const u8) !Summary {
-    var bytes: [64 * 1024]u8 = undefined;
-    const content = try durability.readCheckpoint(path, &bytes);
+    const content = try durability.readCheckpoint(path, std.heap.c_allocator);
+    defer std.heap.c_allocator.free(content);
     var lines = std.mem.splitScalar(u8, content, '\n');
     if (!std.mem.eql(u8, lines.next() orelse return error.InvalidCheckpoint, Header)) return error.InvalidCheckpoint;
     const name = try field(lines.next() orelse return error.InvalidCheckpoint, "name", 1);
@@ -63,8 +63,9 @@ pub fn summary(path: [*:0]const u8) !Summary {
 }
 
 pub fn restore(path: [*:0]const u8, session: *session_mod.Session) !Summary {
-    var bytes: [64 * 1024]u8 = undefined;
-    return restoreBytes(try durability.readCheckpoint(path, &bytes), session);
+    const content = try durability.readCheckpoint(path, session.allocator);
+    defer session.allocator.free(content);
+    return restoreBytes(content, session);
 }
 
 pub fn restoreBytes(content: []const u8, session: *session_mod.Session) !Summary {

@@ -148,8 +148,8 @@ fn eventsCommand(args: anytype) !void {
     }
     const record = try resolveSession(id_text orelse return error.InvalidCommand);
     const paths = try durability.Paths.init(record.id);
-    var bytes: [64 * 1024]u8 = undefined;
-    const events = try durability.readEvents(paths.eventsPath().ptr, &bytes);
+    const events = try durability.readEvents(paths.eventsPath().ptr, std.heap.c_allocator);
+    defer std.heap.c_allocator.free(events);
     var table = try table_mod.Table.init(std.heap.c_allocator, &.{ "SEQUENCE", "TIME", "EVENT", "WINDOW", "PANE", "DETAIL" }, &.{ .right, .left, .left, .right, .right, .left });
     defer table.deinit();
     var lines = std.mem.splitScalar(u8, events, '\n');
