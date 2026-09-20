@@ -758,7 +758,7 @@ pub const Server = struct {
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
         if (!self.presentation.title_valid or !std.mem.eql(u8, self.presentation.title[0..self.presentation.title_len], active_title)) {
-            try queueTitle(self.session.active(), &self.presentation.render_bytes);
+            try queueTitle(self.allocator, self.session.active(), &self.presentation.render_bytes);
             @memset(&self.presentation.title, 0);
             @memcpy(self.presentation.title[0..active_title.len], active_title);
             self.presentation.title_len = active_title.len;
@@ -773,7 +773,7 @@ pub const Server = struct {
             try self.presentation.render_bytes.appendSlice(self.allocator, bytes);
         } else if (if (overlay) |value| value.hidesCursor() else false) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
-        } else try queueCursor(&self.session, &self.presentation.render_bytes);
+        } else try queueCursor(self.allocator, &self.session, &self.presentation.render_bytes);
         // The in-process terminal attachment receives ANSI directly. Socket
         // clients receive the same transaction inside one protocol frame so
         // control messages and presentation bytes never share an ambiguous
@@ -1387,26 +1387,26 @@ fn monotonicMilliseconds() u64 {
     return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
 }
 
-fn queueTitle(window: *const window_mod.Window, output: *ansi.Buffer) !void {
-    try output.appendSlice(std.heap.c_allocator, "\x1b]2;yam: ");
-    try output.appendSlice(std.heap.c_allocator, window.nameSlice());
-    try output.appendSlice(std.heap.c_allocator, "\x1b\\");
+fn queueTitle(allocator: std.mem.Allocator, window: *const window_mod.Window, output: *ansi.Buffer) !void {
+    try output.appendSlice(allocator, "\x1b]2;yam: ");
+    try output.appendSlice(allocator, window.nameSlice());
+    try output.appendSlice(allocator, "\x1b\\");
 }
 
-fn queueCursor(session: *session_mod.Session, output: *ansi.Buffer) !void {
+fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, output: *ansi.Buffer) !void {
     const window = session.active();
     const pane = window.panes.get(window.focused_pane orelse return) orelse return;
     const handle = pane.handle orelse return;
     const cursor = handle.cursor() orelse return;
     if (!cursor.visible or pane.rect.width == 0 or pane.rect.height == 0) {
-        try output.appendSlice(std.heap.c_allocator, "\x1b[?25l");
+        try output.appendSlice(allocator, "\x1b[?25l");
         return;
     }
     const x = pane.rect.x + @min(cursor.x, pane.rect.width - 1);
     const y = pane.rect.y + @min(cursor.y, pane.rect.height - 1);
     var sequence: [48]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
-    try output.appendSlice(std.heap.c_allocator, bytes);
+    try output.appendSlice(allocator, bytes);
 }
 
 test "repeatable resize bindings refresh and expire after 500 ms" {
