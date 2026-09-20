@@ -1,9 +1,0 @@
-yam includes and statically links libghostty-vt from the Ghostty project.
-
-libghostty-vt
-Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
-License: MIT
-Source: https://github.com/ghostty-org/ghostty
-Pinned revision: d4c88d8069912b653d707191388ca98e24751f12
-
-The complete libghostty-vt license is available in deps/ghostty/LICENSE.
