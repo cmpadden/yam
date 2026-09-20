@@ -361,6 +361,9 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
     try expectRuntimeRemoved(&daemon);
     runner.join();
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+    var events: [128]u8 = undefined;
+    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
 }
 
 test "last window shutdown removes runtime and event state" {
@@ -382,31 +385,6 @@ test "last window shutdown removes runtime and event state" {
     // Ctrl-a x removes the only pane, which closes its last window and ends
     // the daemon without an explicit delete request.
     try protocol.encodeBytes(.input, "\x01x", &message, std.testing.allocator);
-    _ = try client.write(message.items);
-    try expectRuntimeRemoved(&daemon);
-    runner.join();
-    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
-    var events: [128]u8 = undefined;
-    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
-}
-
-test "normal daemon delete removes runtime and event state" {
-    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
-    defer daemon.deinit();
-    const shell = "/bin/sh";
-    var runner = TestDaemonThread{ .daemon = &daemon };
-    try runner.start(shell.ptr);
-    defer runner.stopAndJoin();
-    var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
-    defer client.deinit();
-    var message: std.ArrayListUnmanaged(u8) = .empty;
-    defer message.deinit(std.testing.allocator);
-    const protocol = @import("protocol.zig");
-    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(80, 24), &message, std.testing.allocator);
-    _ = try client.write(message.items);
-    try expectAccepted(&client);
-    message.clearRetainingCapacity();
-    try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
     _ = try client.write(message.items);
     try expectRuntimeRemoved(&daemon);
     runner.join();
