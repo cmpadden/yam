@@ -22,6 +22,11 @@ pub const Daemon = struct {
     name: [63]u8 = [_]u8{0} ** 63,
     name_len: u8 = 0,
     durability_paths: durability.Paths,
+    /// Lifecycle callbacks cannot return errors through Server's event loop.
+    /// Retain publication failures and retry them on later loop turns instead
+    /// of silently leaving discovery metadata and checkpoints stale.
+    publish_pending: bool = false,
+    last_publish_error: ?anyerror = null,
 
     pub fn create(allocator: std.mem.Allocator, size: attachment.Size) !Daemon {
         return createNamed(allocator, size, "session");
@@ -97,7 +102,7 @@ pub const Daemon = struct {
     /// An optional cancellation flag is used by integration tests so a failed
     /// assertion cannot leave a daemon thread running indefinitely.
     pub fn runUntil(self: *Daemon, shell: [*:0]const u8, stop_requested: ?*const std.atomic.Value(bool)) !void {
-        self.server.observeLifecycle(self, publishLifecycle);
+        self.server.observeLifecycle(self, publishLifecycle, retryPublicationLifecycle);
         try self.server.runWithListener(shell, .retain_session, &self.listener, stop_requested);
         // A normal delete or final-window shutdown has no live session to
         // retain. Crash paths do not execute this cleanup and leave only the
@@ -110,7 +115,25 @@ pub const Daemon = struct {
 
     fn publishLifecycle(context: *anyopaque, _: *const server_mod.Server) void {
         const self: *Daemon = @ptrCast(@alignCast(context));
-        self.publish() catch {};
+        self.publish_pending = true;
+        self.retryPublication();
+    }
+
+    fn retryPublicationLifecycle(context: *anyopaque, _: *const server_mod.Server) void {
+        const self: *Daemon = @ptrCast(@alignCast(context));
+        self.retryPublication();
+    }
+
+    /// Exposes the last asynchronous persistence failure to embedders and
+    /// retries a dirty publication without inventing a new session mutation.
+    pub fn retryPublication(self: *Daemon) void {
+        if (!self.publish_pending) return;
+        self.publish() catch |err| {
+            self.last_publish_error = err;
+            return;
+        };
+        self.publish_pending = false;
+        self.last_publish_error = null;
     }
 
     /// Advances listener-side lifecycle work. The later server tick will call
@@ -218,6 +241,18 @@ fn expectRuntimeRemoved(daemon: *const Daemon) !void {
         } else |_| return;
     }
     return error.TestExpectedRuntimeRemoval;
+}
+
+test "daemon retries a pending lifecycle publication" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    daemon.publish_pending = true;
+    daemon.last_publish_error = error.JournalAppendFailed;
+
+    daemon.retryPublication();
+    try std.testing.expect(!daemon.publish_pending);
+    try std.testing.expect(daemon.last_publish_error == null);
+    _ = try registry.read(daemon.paths.metadataPath().ptr);
 }
 
 test "daemon persists canonical events before exposing its server" {
