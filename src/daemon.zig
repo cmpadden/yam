@@ -91,8 +91,14 @@ pub const Daemon = struct {
     /// daemon still owns and drains its panes; socket client disconnects only
     /// remove the attachment.
     pub fn run(self: *Daemon, shell: [*:0]const u8) !void {
+        return self.runUntil(shell, null);
+    }
+
+    /// An optional cancellation flag is used by integration tests so a failed
+    /// assertion cannot leave a daemon thread running indefinitely.
+    pub fn runUntil(self: *Daemon, shell: [*:0]const u8, stop_requested: ?*const std.atomic.Value(bool)) !void {
         self.server.observeLifecycle(self, publishLifecycle);
-        try self.server.runWithListener(shell, .retain_session, &self.listener);
+        try self.server.runWithListener(shell, .retain_session, &self.listener, stop_requested);
         // A normal delete or final-window shutdown has no live session to
         // retain. Crash paths do not execute this cleanup and leave only the
         // persistent diagnostic record; registry discovery never calls it.
@@ -143,12 +149,43 @@ pub const Daemon = struct {
     }
 };
 
-fn runDaemonForTest(daemon: *Daemon, shell: [*:0]const u8) void {
-    daemon.run(shell) catch |err| std.debug.panic("daemon loop failed: {t}", .{err});
+const test_timeout_ns = 5 * std.time.ns_per_s;
+
+fn monotonicNanoseconds() u64 {
+    var value: std.c.timespec = undefined;
+    std.debug.assert(std.c.clock_gettime(.MONOTONIC, &value) == 0);
+    return @as(u64, @intCast(value.sec)) * std.time.ns_per_s + @as(u64, @intCast(value.nsec));
+}
+
+const TestDaemonThread = struct {
+    daemon: *Daemon,
+    stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+
+    fn start(self: *TestDaemonThread, shell: [*:0]const u8) !void {
+        self.thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ self.daemon, shell, &self.stop_requested });
+    }
+
+    fn join(self: *TestDaemonThread) void {
+        if (self.thread) |thread| {
+            thread.join();
+            self.thread = null;
+        }
+    }
+
+    fn stopAndJoin(self: *TestDaemonThread) void {
+        self.stop_requested.store(true, .release);
+        self.join();
+    }
+};
+
+fn runDaemonForTest(daemon: *Daemon, shell: [*:0]const u8, stop_requested: *const std.atomic.Value(bool)) void {
+    daemon.runUntil(shell, stop_requested) catch |err| std.debug.panic("daemon loop failed: {t}", .{err});
 }
 
 fn expectMetadata(daemon: *const Daemon, attached: bool, windows: usize) !void {
-    for (0..100) |_| {
+    const deadline = monotonicNanoseconds() + test_timeout_ns;
+    while (monotonicNanoseconds() < deadline) {
         if (registry.read(daemon.paths.metadataPath().ptr)) |record| {
             if (record.attached == attached and record.window_count == windows) return;
         } else |_| {}
@@ -161,7 +198,8 @@ fn expectAccepted(connection: *transport.Connection) !void {
     const protocol = @import("protocol.zig");
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.testing.allocator);
-    for (0..100) |_| {
+    const deadline = monotonicNanoseconds() + test_timeout_ns;
+    while (monotonicNanoseconds() < deadline) {
         _ = connection.readInto(&received, std.testing.allocator) catch return error.TestPeerClosed;
         if (try protocol.decode(&received)) |message| {
             if (message.tag == .accepted and message.payload.len == 0) return;
@@ -170,6 +208,16 @@ fn expectAccepted(connection: *transport.Connection) !void {
         _ = c.usleep(1_000);
     }
     return error.TestExpectedAccepted;
+}
+
+fn expectRuntimeRemoved(daemon: *const Daemon) !void {
+    const deadline = monotonicNanoseconds() + test_timeout_ns;
+    while (monotonicNanoseconds() < deadline) {
+        if (registry.read(daemon.paths.metadataPath().ptr)) |_| {
+            _ = c.usleep(1_000);
+        } else |_| return;
+    }
+    return error.TestExpectedRuntimeRemoval;
 }
 
 test "daemon persists canonical events before exposing its server" {
@@ -272,7 +320,9 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
     const shell = "/bin/sh";
-    const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
     try std.testing.expect(transport.reachable(daemon.paths.socketPath().ptr));
 
     var first = try transport.Connection.connect(daemon.paths.socketPath().ptr);
@@ -309,13 +359,17 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     message.clearRetainingCapacity();
     try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
-    thread.join();
+    try expectRuntimeRemoved(&daemon);
+    runner.join();
 }
 
 test "last window shutdown removes runtime and event state" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
     const shell = "/bin/sh";
-    const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
     var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
     defer client.deinit();
     var message: std.ArrayListUnmanaged(u8) = .empty;
@@ -329,17 +383,20 @@ test "last window shutdown removes runtime and event state" {
     // the daemon without an explicit delete request.
     try protocol.encodeBytes(.input, "\x01x", &message, std.testing.allocator);
     _ = try client.write(message.items);
-    thread.join();
+    try expectRuntimeRemoved(&daemon);
+    runner.join();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
     var events: [128]u8 = undefined;
     try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
-    daemon.deinit();
 }
 
 test "normal daemon delete removes runtime and event state" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
     const shell = "/bin/sh";
-    const thread = try std.Thread.spawn(.{}, runDaemonForTest, .{ &daemon, shell.ptr });
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
     var client = try transport.Connection.connect(daemon.paths.socketPath().ptr);
     defer client.deinit();
     var message: std.ArrayListUnmanaged(u8) = .empty;
@@ -351,11 +408,11 @@ test "normal daemon delete removes runtime and event state" {
     message.clearRetainingCapacity();
     try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
     _ = try client.write(message.items);
-    thread.join();
+    try expectRuntimeRemoved(&daemon);
+    runner.join();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
     var events: [128]u8 = undefined;
     try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, &events));
-    daemon.deinit();
 }
 
 test "daemon publishes listener-backed session metadata" {

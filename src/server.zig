@@ -789,13 +789,13 @@ pub const Server = struct {
     /// Runs all live mux work for an in-process attachment. Terminal setup and
     /// restoration are deliberately outside this loop in runtime.
     pub fn run(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy) !void {
-        return self.runWithListener(shell, disconnect_policy, null);
+        return self.runWithListener(shell, disconnect_policy, null, null);
     }
 
     /// Runs live mux work while polling a Unix listener, pending handshake,
     /// active client, and every pane PTY in one poll set. This is also the
     /// daemon entry point; a null listener retains the in-process client mode.
-    pub fn runWithListener(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy, listener: ?*transport.Listener) !void {
+    pub fn runWithListener(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy, listener: ?*transport.Listener, stop_requested: ?*const std.atomic.Value(bool)) !void {
         const allocator = self.allocator;
         const config = config_mod.load();
         const launch_shell = config.shell(shell);
@@ -824,7 +824,7 @@ pub const Server = struct {
         // A delete response is the sole terminal acknowledgement that must
         // outlive deletion itself; keep polling until that bounded frame has
         // been accepted by the socket kernel buffer.
-        while (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0)) {
+        while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0))) {
             self.resetPollSet();
             const poll_fds = &self.poll_fds;
             const targets = &self.poll_targets;
