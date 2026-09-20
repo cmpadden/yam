@@ -36,7 +36,14 @@ pub const Pane = struct {
     pub fn resizeHandle(self: *Pane, columns: u16, rows: u16) !void {
         if (self.applied_columns == columns and self.applied_rows == rows) return;
         const handle = self.handle orelse return;
-        try handle.resize(columns, rows);
+        handle.resize(columns, rows) catch |err| {
+            // The bridge may fail after changing libghostty but before applying
+            // the PTY size. Mark the attempted geometry so transaction rollback
+            // always reissues the previous size instead of skipping it.
+            self.applied_columns = columns;
+            self.applied_rows = rows;
+            return err;
+        };
         self.applied_columns = columns;
         self.applied_rows = rows;
     }
