@@ -114,7 +114,7 @@ jobs:
           mkdir -p "$stage"
           mv "$stage/prefix/bin/yam" "$stage/yam"
           rmdir "$stage/prefix/bin" "$stage/prefix"
-          cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES "$stage/"
+          cp README.md CHANGELOG.md LICENSE "$stage/"
           tar -C stage -czf "yam-${TAG}-${{ matrix.platform }}.tar.gz" "yam-${TAG}-${{ matrix.platform }}"
 
       - name: Smoke test archive binary

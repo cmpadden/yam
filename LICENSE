@@ -1,6 +1,11 @@
 MIT License
 
 Copyright (c) 2026 Colton Padden, yam contributors
+Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
+
+This distribution includes the statically linked libghostty-vt library from
+https://github.com/ghostty-org/ghostty (pinned revision
+d4c88d8069912b653d707191388ca98e24751f12).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
