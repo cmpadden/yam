@@ -122,6 +122,10 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
   return close(fd) == 0 && ok;
 }
 
+// Parses only the leading `<sequence>\t` field of each journal line. The full
+// record layout is owned by `journal.record_format` in src/journal.zig; the
+// Zig writer and this reader must change together, and the round-trip test
+// "durable journal tail matches the last appended sequence" guards that.
 bool yam_state_last_event_sequence(const char *path, uint64_t *sequence) {
   if (!path || !sequence) return false;
   const int fd = open(path, O_RDONLY | O_NOFOLLOW);
