@@ -858,10 +858,12 @@ pub const Server = struct {
         copy_cursor: ?compositor.CopyCursor = null,
         picker: ?modal.Picker = null,
         session_details: bool = false,
+        config: *const config_mod.Config,
 
         pub fn fromConfig(config: *const config_mod.Config, full: bool) RenderOptions {
             return .{
                 .separator_color = config.pane_active_border,
+                .config = config,
                 .modal_theme = .{
                     .foreground = config.modal_foreground,
                     .background = config.modal_background,
@@ -908,6 +910,14 @@ pub const Server = struct {
             }
         }
         var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
+        var binding_names: [config_mod.Action.help_actions.len][32]u8 = undefined;
+        var binding_hints: [config_mod.Action.help_actions.len]compositor.BindingHint = undefined;
+        for (config_mod.Action.help_actions, 0..) |action, index| {
+            binding_hints[index] = .{
+                .keys = options.config.formatBinding(action, &binding_names[index]) catch "?",
+                .label = action.label(),
+            };
+        }
         const active_window = self.session.active();
         var overlay: ?compositor.Overlay = if (rename) |name|
             .{ .rename = name }
@@ -921,6 +931,7 @@ pub const Server = struct {
                 .active_name = active_window.nameSlice(),
                 .window_count = self.session.openCount(),
                 .pane_count = active_window.panes.count(),
+                .bindings = &binding_hints,
                 .diagnostics = if (self.diagnostics.any()) .{
                     .handshake_failures = self.diagnostics.handshake.count,
                     .handshake_error = self.diagnostics.handshake.last_error,
@@ -1331,7 +1342,7 @@ pub const Server = struct {
                 window.focused_pane = pane_id;
                 if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
             }
-        } else if (!config.pane_label_cancel.matches(byte)) {
+        } else if (!config.matches(.pane_label_cancel, byte)) {
             try writeFocused(session, &.{byte});
         }
         effects.redraw = true;
@@ -1340,41 +1351,41 @@ pub const Server = struct {
     fn handlePickerByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
         const session = &self.session;
         const picker = &self.ui.picker.?;
-        if (config.picker_cancel.matches(byte)) {
+        if (config.matches(.picker_cancel, byte)) {
             picker.deinit();
             self.ui.picker = null;
-        } else if (config.picker_select.matches(byte)) {
+        } else if (config.matches(.picker_select, byte)) {
             if (picker.selectedId()) |id| {
                 try session.selectWindow(id);
                 picker.deinit();
                 self.ui.picker = null;
                 effects.layout_changed = true;
             }
-        } else if (config.picker_backspace.matches(byte)) {
+        } else if (config.matches(.picker_backspace, byte)) {
             picker.backspace(session);
-        } else if (config.picker_next.matches(byte)) {
+        } else if (config.matches(.picker_next, byte)) {
             picker.move(1);
-        } else if (config.picker_previous.matches(byte)) {
+        } else if (config.matches(.picker_previous, byte)) {
             picker.move(-1);
         } else if (isPrintable(byte)) picker.append(byte, session) catch {};
         effects.redraw = true;
     }
 
     fn handleSessionDetailsByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) void {
-        if (byte == config.prefix or config.session_details.matches(byte) or config.picker_cancel.matches(byte)) self.ui.session_details = false;
+        if (byte == config.prefix or config.matches(.session_details, byte) or config.matches(.picker_cancel, byte)) self.ui.session_details = false;
         effects.redraw = true;
     }
 
     fn handleRenameByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
         const ui = &self.ui;
-        if (config.rename_accept.matches(byte)) {
+        if (config.matches(.rename_accept, byte)) {
             try setWindowName(&self.session, ui.rename_buffer[0..ui.rename_length]);
             ui.renaming = false;
             // A checkpoint records window names as mux metadata.
             effects.layout_changed = true;
-        } else if (config.rename_cancel.matches(byte)) {
+        } else if (config.matches(.rename_cancel, byte)) {
             ui.renaming = false;
-        } else if (config.rename_backspace.matches(byte) and ui.rename_length > 0) {
+        } else if (config.matches(.rename_backspace, byte) and ui.rename_length > 0) {
             ui.rename_length -= 1;
         } else if (isPrintable(byte) and ui.rename_length < ui.rename_buffer.len - 1) {
             ui.rename_buffer[ui.rename_length] = byte;
@@ -1394,18 +1405,18 @@ pub const Server = struct {
         const previous_offset = ui.scroll_offset;
         const height = pane.rect.height;
         const width = pane.rect.width;
-        if (config.scroll_select.matches(byte)) {
+        if (config.matches(.scroll_select, byte)) {
             handle.clearSelection();
             ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
             ui.copy_rectangle = false;
-        } else if (config.scroll_select_line.matches(byte)) {
+        } else if (config.matches(.scroll_select_line, byte)) {
             handle.clearSelection();
             ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
             ui.copy_cursor_x = @intCast(width -| 1);
             ui.copy_rectangle = false;
-        } else if (config.scroll_select_rectangle.matches(byte)) {
+        } else if (config.matches(.scroll_select_rectangle, byte)) {
             if (ui.copy_anchor != null) ui.copy_rectangle = !ui.copy_rectangle;
-        } else if (config.scroll_yank.matches(byte)) {
+        } else if (config.matches(.scroll_yank, byte)) {
             if (ui.copy_anchor != null) {
                 const copied = try handle.copySelection(self.allocator);
                 defer self.allocator.free(copied);
@@ -1414,36 +1425,36 @@ pub const Server = struct {
                 ui.copy_rectangle = false;
                 handle.clearSelection();
             }
-        } else if (config.scroll_clear_selection.matches(byte)) {
+        } else if (config.matches(.scroll_clear_selection, byte)) {
             ui.copy_anchor = null;
             ui.copy_rectangle = false;
             handle.clearSelection();
-        } else if (config.scroll_half_up.matches(byte)) {
+        } else if (config.matches(.scroll_half_up, byte)) {
             const amount: u16 = @intCast(@max(1, height / 2));
             if (ui.copy_cursor_y < amount) ui.scroll_offset = handle.scroll(-@as(i64, @intCast(amount - ui.copy_cursor_y))) else ui.copy_cursor_y -= amount;
-        } else if (config.scroll_half_down.matches(byte)) {
+        } else if (config.matches(.scroll_half_down, byte)) {
             const amount: u16 = @intCast(@max(1, height / 2));
             if (ui.copy_cursor_y + amount >= height) ui.scroll_offset = handle.scroll(@intCast(ui.copy_cursor_y + amount - (height - 1))) else ui.copy_cursor_y += amount;
-        } else if (config.scroll_up.matches(byte)) {
+        } else if (config.matches(.scroll_up, byte)) {
             if (ui.copy_cursor_y == 0) ui.scroll_offset = handle.scroll(-1) else ui.copy_cursor_y -= 1;
-        } else if (config.scroll_down.matches(byte)) {
+        } else if (config.matches(.scroll_down, byte)) {
             if (ui.copy_cursor_y + 1 >= height) ui.scroll_offset = handle.scroll(1) else ui.copy_cursor_y += 1;
-        } else if (config.scroll_left.matches(byte) and ui.copy_cursor_x > 0) {
+        } else if (config.matches(.scroll_left, byte) and ui.copy_cursor_x > 0) {
             ui.copy_cursor_x -= 1;
-        } else if (config.scroll_right.matches(byte) and ui.copy_cursor_x + 1 < width) {
+        } else if (config.matches(.scroll_right, byte) and ui.copy_cursor_x + 1 < width) {
             ui.copy_cursor_x += 1;
-        } else if (config.scroll_line_start.matches(byte)) {
+        } else if (config.matches(.scroll_line_start, byte)) {
             ui.copy_cursor_x = 0;
-        } else if (config.scroll_line_end.matches(byte) and width != 0) {
+        } else if (config.matches(.scroll_line_end, byte) and width != 0) {
             ui.copy_cursor_x = @intCast(width - 1);
-        } else if (config.scroll_history_top.matches(byte)) {
+        } else if (config.matches(.scroll_history_top, byte)) {
             ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
             ui.copy_cursor_y = 0;
-        } else if (config.scroll_history_bottom.matches(byte)) {
+        } else if (config.matches(.scroll_history_bottom, byte)) {
             handle.scrollBottom();
             ui.scroll_offset = 0;
             ui.copy_cursor_y = @intCast(height -| 1);
-        } else if (config.scroll_cancel.matches(byte)) {
+        } else if (config.matches(.scroll_cancel, byte)) {
             handle.clearSelection();
             ui.copy_anchor = null;
             ui.copy_rectangle = false;
@@ -1478,9 +1489,9 @@ pub const Server = struct {
         const ui = &self.ui;
         if (byte == config.prefix) {
             try writeFocused(session, &.{byte});
-        } else if (config.detach.matches(byte)) {
+        } else if (config.matches(.detach, byte)) {
             try self.clientDisconnected(context.disconnect_policy == .retain_session);
-        } else if (config.new_window.matches(byte)) {
+        } else if (config.matches(.new_window, byte)) {
             var name: [32]u8 = undefined;
             const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
             const id = createWindow(session, context.shell, context.command, self.size, value, self.sessionId()) catch |err| {
@@ -1489,26 +1500,26 @@ pub const Server = struct {
             };
             try session.selectWindow(id);
             effects.layout_changed = true;
-        } else if (config.next_window.matches(byte)) {
+        } else if (config.matches(.next_window, byte)) {
             try session.nextWindow(1);
             effects.layout_changed = true;
-        } else if (config.previous_window.matches(byte)) {
+        } else if (config.matches(.previous_window, byte)) {
             try session.nextWindow(-1);
             effects.layout_changed = true;
-        } else if (config.rename_window.matches(byte)) {
+        } else if (config.matches(.rename_window, byte)) {
             ui.renaming = true;
             ui.rename_length = 0;
             effects.redraw = true;
-        } else if (config.picker.matches(byte)) {
+        } else if (config.matches(.picker, byte)) {
             ui.picker = modal.Picker.init(self.allocator, session);
             effects.redraw = true;
-        } else if (config.session_details.matches(byte)) {
+        } else if (config.matches(.session_details, byte)) {
             ui.session_details = true;
             effects.redraw = true;
-        } else if (config.pane_labels.matches(byte)) {
+        } else if (config.matches(.pane_labels, byte)) {
             self.activatePaneLabels(now_ms);
             effects.redraw = ui.pane_label_count != 0;
-        } else if (config.scroll_mode.matches(byte)) {
+        } else if (config.matches(.scroll_mode, byte)) {
             const window = session.active();
             const pane = window.panes.get(window.focused_pane orelse return) orelse return;
             const handle = pane.handle orelse return;
@@ -1521,30 +1532,30 @@ pub const Server = struct {
             handle.clearSelection();
             ui.scrolling = true;
             effects.redraw = true;
-        } else if (config.paste.matches(byte)) {
+        } else if (config.matches(.paste, byte)) {
             try writeFocused(session, session.paste_buffer.items);
         } else if (config.spawnBinding(byte)) |binding| {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
-        } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {
-            const direction: layout.SplitDirection = if (config.split_vertical.matches(byte)) .vertical else .horizontal;
+        } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
+            const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
             if (try self.splitFocusedPane(context, direction, context.command, null)) effects.layout_changed = true;
-        } else if (config.focus_next.matches(byte)) {
+        } else if (config.matches(.focus_next, byte)) {
             const window = session.active();
             const previous = window.focused_pane;
             window.focusNext();
             try self.recordFocusChange(previous, effects);
             effects.redraw = true;
-        } else if (config.focus_left.matches(byte) or config.focus_down.matches(byte) or config.focus_up.matches(byte) or config.focus_right.matches(byte)) {
+        } else if (config.matches(.focus_left, byte) or config.matches(.focus_down, byte) or config.matches(.focus_up, byte) or config.matches(.focus_right, byte)) {
             const window = session.active();
             const previous = window.focused_pane;
-            const direction: window_mod.Direction = if (config.focus_left.matches(byte)) .left else if (config.focus_down.matches(byte)) .down else if (config.focus_up.matches(byte)) .up else .right;
+            const direction: window_mod.Direction = if (config.matches(.focus_left, byte)) .left else if (config.matches(.focus_down, byte)) .down else if (config.matches(.focus_up, byte)) .up else .right;
             window.focusDirection(direction);
             try self.recordFocusChange(previous, effects);
             effects.redraw = true;
         } else if (resizeDirection(config.*, byte) != null) {
             if (try resizeFocusedPane(session, self.size, config.*, byte)) effects.layout_changed = true;
             ui.startRepeat(.resize, now_ms);
-        } else if (config.close_pane.matches(byte)) {
+        } else if (config.matches(.close_pane, byte)) {
             const window = session.active();
             if (window.focused_pane) |pane| {
                 if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
@@ -1623,10 +1634,10 @@ fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.Cop
 }
 
 fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
-    if (config.resize_left.matches(byte)) return .left;
-    if (config.resize_down.matches(byte)) return .down;
-    if (config.resize_up.matches(byte)) return .up;
-    if (config.resize_right.matches(byte)) return .right;
+    if (config.matches(.resize_left, byte)) return .left;
+    if (config.matches(.resize_down, byte)) return .down;
+    if (config.matches(.resize_up, byte)) return .up;
+    if (config.matches(.resize_right, byte)) return .right;
     return null;
 }
 
@@ -2236,7 +2247,7 @@ test "prefix split creates a pane with its own process and prefix close removes 
     const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
 
     var effects = Server.InputEffects{};
-    try server.handleInput(&context, &.{ config.prefix, config.split_vertical.keys[0] }, &effects);
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
     try std.testing.expect(effects.layout_changed);
     const window = server.session.active();
     try std.testing.expectEqual(@as(usize, 2), window.paneCount());
@@ -2245,7 +2256,7 @@ test "prefix split creates a pane with its own process and prefix close removes 
     try std.testing.expectEqual(@as(u32, 0), server.diagnostics.spawn.count);
 
     effects = .{};
-    try server.handleInput(&context, &.{ config.prefix, config.close_pane.keys[0] }, &effects);
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.close_pane).keys[0] }, &effects);
     try std.testing.expect(effects.layout_changed);
     try std.testing.expectEqual(@as(usize, 1), window.paneCount());
 }
@@ -2264,7 +2275,7 @@ test "failed split leaves the tree unchanged and records a diagnostic" {
     window.focused_pane = null;
     defer window.focused_pane = focused;
     var effects = Server.InputEffects{};
-    try server.handleInput(&context, &.{ config.prefix, config.split_vertical.keys[0] }, &effects);
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
     try std.testing.expect(!effects.layout_changed);
     try std.testing.expectEqual(@as(usize, 1), window.paneCount());
     try std.testing.expectEqual(@as(u32, 1), server.diagnostics.spawn.count);

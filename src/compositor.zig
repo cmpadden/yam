@@ -92,11 +92,19 @@ pub const DiagnosticsView = struct {
     spawn_error: ?anyerror = null,
 };
 
+/// A user-visible binding provided by the input configuration. The compositor
+/// only renders this data; it deliberately does not know about config actions.
+pub const BindingHint = struct {
+    keys: []const u8,
+    label: []const u8,
+};
+
 pub const SessionDetailsView = struct {
     active_window: u16,
     active_name: []const u8,
     window_count: usize,
     pane_count: usize,
+    bindings: []const BindingHint = &.{},
     diagnostics: ?DiagnosticsView = null,
 };
 
@@ -245,17 +253,14 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         lines[line_count] = .{ .text = line };
         line_count += 1;
     }
-    for ([_]Line{
-        .{ .text = "" },
-        .{ .text = "Bindings", .heading = true },
-        .{ .text = "?  close this modal" },
-        .{ .text = "w  window picker" },
-        .{ .text = "q  pane labels" },
-        .{ .text = "d  detach" },
-        .{ .text = "[  copy mode" },
-        .{ .text = "c  new window" },
-    }) |line| {
+    for ([_]Line{ .{ .text = "" }, .{ .text = "Bindings", .heading = true } }) |line| {
         lines[line_count] = line;
+        line_count += 1;
+    }
+    var binding_lines: [6][96]u8 = undefined;
+    for (view.bindings, 0..) |binding, index| {
+        if (index == binding_lines.len) break;
+        lines[line_count] = .{ .text = try std.fmt.bufPrint(&binding_lines[index], "{s}  {s}", .{ binding.keys, binding.label }) };
         line_count += 1;
     }
     for (lines[0..line_count], 0..) |line, index| {
