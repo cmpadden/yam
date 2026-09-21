@@ -1,8 +1,12 @@
 const std = @import("std");
+const package_version = @import("build.zig.zon").version;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const version = b.option([]const u8, "version", "Version string embedded in yam") orelse package_version;
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
     const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize });
 
     const yam = b.addExecutable(.{
@@ -14,6 +18,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    yam.root_module.addOptions("build_options", build_options);
     yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
@@ -61,6 +66,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    frame_tests.root_module.addOptions("build_options", build_options);
     frame_tests.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },

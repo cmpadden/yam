@@ -122,6 +122,7 @@ jobs:
         run: |
           tar -xzf "yam-${TAG}-${{ matrix.platform }}.tar.gz"
           "yam-${TAG}-${{ matrix.platform }}/yam" --help >/dev/null
+          test "$("yam-${TAG}-${{ matrix.platform }}/yam" --version)" = "yam ${TAG#v}"
           config_home="$(mktemp -d)"
           XDG_CONFIG_HOME="$config_home" "yam-${TAG}-${{ matrix.platform }}/yam" config init
           XDG_CONFIG_HOME="$config_home" "yam-${TAG}-${{ matrix.platform }}/yam" config list >/dev/null
