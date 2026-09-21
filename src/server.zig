@@ -235,10 +235,37 @@ pub const PendingAttachment = struct {
     }
 };
 
+/// Errors the event loop deliberately tolerates rather than propagates: a
+/// failed peer handshake or a dropped pane write must not take down the
+/// session. A daemon has no stderr and an in-process server's stderr is the
+/// user's terminal, so instead of logging, the loop records the most recent
+/// failure here and surfaces it in the session-details modal.
+pub const Diagnostics = struct {
+    pub const Failure = struct {
+        count: u32 = 0,
+        last_error: ?anyerror = null,
+
+        fn record(self: *Failure, err: anyerror) void {
+            self.count +|= 1;
+            self.last_error = err;
+        }
+    };
+
+    /// Listener accept or handshake advancement failed.
+    handshake: Failure = .{},
+    /// A pane's queued PTY input could not be flushed.
+    pane_input: Failure = .{},
+
+    pub fn any(self: *const Diagnostics) bool {
+        return self.handshake.count != 0 or self.pane_input.count != 0;
+    }
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
     attachment: attachment.Slot,
+    diagnostics: Diagnostics = .{},
     /// A socket attachment owns its accepted connection here. Stdio clients
     /// leave this null because their descriptors are owned by the wrapper.
     socket_client: ?transport.Connection = null,
@@ -849,6 +876,12 @@ pub const Server = struct {
                 .active_name = active_window.nameSlice(),
                 .window_count = self.session.openCount(),
                 .pane_count = active_window.panes.count(),
+                .diagnostics = if (self.diagnostics.any()) .{
+                    .handshake_failures = self.diagnostics.handshake.count,
+                    .handshake_error = self.diagnostics.handshake.last_error,
+                    .pane_input_failures = self.diagnostics.pane_input.count,
+                    .pane_input_error = self.diagnostics.pane_input.last_error,
+                } else null,
             } }
         else
             null;
@@ -981,12 +1014,12 @@ pub const Server = struct {
 
             if (listener_poll_index) |index| {
                 if ((poll_fds.items[index].revents & c.POLLIN) != 0) {
-                    _ = self.acceptPending(listener.?) catch {};
+                    _ = self.acceptPending(listener.?) catch |err| self.diagnostics.handshake.record(err);
                 }
             }
             if (pending_poll_index) |index| {
                 if ((poll_fds.items[index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-                    _ = self.advanceHandshake() catch {};
+                    _ = self.advanceHandshake() catch |err| self.diagnostics.handshake.record(err);
                 }
             }
             _ = self.expirePendingHandshake(monotonicMilliseconds());
@@ -1312,7 +1345,7 @@ pub const Server = struct {
                 const window = &(session.windows[target.window] orelse continue);
                 const pane = window.panes.getPtr(target.pane) orelse continue;
                 const handle = pane.handle orelse continue;
-                if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch {};
+                if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch |err| self.diagnostics.pane_input.record(err);
                 // One bounded VT write per pane per poll turn gives stdin and
                 // other panes a scheduling point even while a command floods us.
                 switch (handle.drain()) {
@@ -1990,4 +2023,15 @@ test "server retains session state while replacing its sole attachment" {
     try std.testing.expectEqual(@as(c_int, 4), server.attachment.value.?.output_fd);
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
     try std.testing.expectEqual(@as(u16, 40), server.size.rows);
+}
+
+test "diagnostics count tolerated failures and retain the latest error" {
+    var diagnostics = Diagnostics{};
+    try std.testing.expect(!diagnostics.any());
+    diagnostics.handshake.record(error.First);
+    diagnostics.handshake.record(error.Second);
+    try std.testing.expect(diagnostics.any());
+    try std.testing.expectEqual(@as(u32, 2), diagnostics.handshake.count);
+    try std.testing.expectEqual(error.Second, diagnostics.handshake.last_error.?);
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.pane_input.count);
 }
