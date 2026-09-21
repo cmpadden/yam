@@ -88,6 +88,8 @@ pub const DiagnosticsView = struct {
     handshake_error: ?anyerror,
     pane_input_failures: u32,
     pane_input_error: ?anyerror,
+    spawn_failures: u32 = 0,
+    spawn_error: ?anyerror = null,
 };
 
 pub const SessionDetailsView = struct {
@@ -271,6 +273,7 @@ fn formatDiagnostics(view: DiagnosticsView, buffer: []u8) ![]const u8 {
     const entries = [_]struct { label: []const u8, count: u32, err: ?anyerror }{
         .{ .label = "handshake", .count = view.handshake_failures, .err = view.handshake_error },
         .{ .label = "pane input", .count = view.pane_input_failures, .err = view.pane_input_error },
+        .{ .label = "spawn", .count = view.spawn_failures, .err = view.spawn_error },
     };
     for (entries) |entry| {
         if (entry.count == 0) continue;
