@@ -3,7 +3,7 @@ const std = @import("std");
 pub const Alignment = enum { left, right };
 pub const MaxColumns = 8;
 
-/// A small ASCII table formatter for Yam's human-facing reports. It measures
+/// A small ASCII table formatter for yam's human-facing reports. It measures
 /// byte width deliberately: current report fields are ASCII IDs, timestamps,
 /// and event names. Add terminal-cell-width handling before using arbitrary
 /// Unicode values here.

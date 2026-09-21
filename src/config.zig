@@ -20,7 +20,7 @@ pub const Binding = struct {
     len: u8 = 0,
 
     pub fn init(comptime values: []const u8) Binding {
-        if (values.len > 4) @compileError("a Yam binding supports at most four keys");
+        if (values.len > 4) @compileError("a yam binding supports at most four keys");
         var binding = Binding{};
         for (values, 0..) |value, index| binding.keys[index] = value;
         binding.len = values.len;
@@ -399,7 +399,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 }
 
 pub const DefaultFile =
-    \\# Yam configuration
+    \\# yam configuration
     \\prefix = ctrl-a
     \\# default-shell =
     \\# default-command =

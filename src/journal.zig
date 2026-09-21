@@ -5,7 +5,7 @@ const c = @cImport({
     @cInclude("time.h");
 });
 
-/// A monotonically ordered record of Yam-domain operations. The session server
+/// A monotonically ordered record of yam-domain operations. The session server
 /// is its sole writer; clients never mutate session state directly.
 ///
 /// This first implementation is deliberately in-memory. It establishes the

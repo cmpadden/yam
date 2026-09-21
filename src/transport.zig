@@ -208,7 +208,7 @@ pub const Connection = struct {
     }
 };
 
-test "runtime root resolves beneath an owner-specific Yam directory" {
+test "runtime root resolves beneath an owner-specific yam directory" {
     var buffer: [108]u8 = undefined;
     const root = try runtimeRoot(&buffer);
     try std.testing.expect(std.mem.endsWith(u8, root, "/yam") or std.mem.indexOf(u8, root, "/yam-") != null);

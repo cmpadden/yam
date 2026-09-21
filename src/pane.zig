@@ -129,7 +129,7 @@ pub const DrainResult = union(enum) {
     failed,
 };
 
-test "pane child receives its Yam session ID" {
+test "pane child receives its yam session ID" {
     const shell = "/bin/sh";
     const session_id = "test-session-id";
     var handle = try Handle.spawnInSession(shell, null, null, 80, 24, session_id);

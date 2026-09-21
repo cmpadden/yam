@@ -1016,7 +1016,7 @@ pub const Server = struct {
             try session.selectWindow(first_window);
             self.notifyLifecycle();
         }
-        // A recovered checkpoint restores Yam's tree and panes, but never the
+        // A recovered checkpoint restores yam's tree and panes, but never the
         // former processes. Give each restored pane a fresh shell before it
         // enters the ordinary PTY poll loop.
         try self.spawnMissingPanes(context.shell, context.command);

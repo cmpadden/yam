@@ -49,7 +49,7 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
 /// Reads and validates contiguous event sequence numbers without loading the
 /// complete append-only journal. Returns false for an empty or invalid log.
 bool yam_state_last_event_sequence(const char *path, uint64_t *sequence);
-/// Atomically replaces a checkpoint in the configured Yam state root.
+/// Atomically replaces a checkpoint in the configured yam state root.
 bool yam_state_write_checkpoint(const char *path, const void *bytes,
                                 unsigned long length);
 /// Reads a checkpoint, returning its byte count or -1 on failure.

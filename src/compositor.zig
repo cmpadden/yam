@@ -113,7 +113,7 @@ pub const CopyCursor = struct { x: u16, y: u16 };
 pub const ScrollStatus = struct {
     offset: u64,
     maximum: u64,
-    /// Pane-local logical copy cursor. It is painted by Yam, so it remains
+    /// Pane-local logical copy cursor. It is painted by yam, so it remains
     /// visible while the application's physical cursor is hidden.
     cursor: ?CopyCursor = null,
 };

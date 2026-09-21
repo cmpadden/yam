@@ -60,7 +60,7 @@ pub fn lastEventSequence(path: [*:0]const u8) !u64 {
 }
 
 /// Removes one complete session event-state directory after normal delete or
-/// last-window shutdown. The C boundary accepts only the configured Yam root.
+/// last-window shutdown. The C boundary accepts only the configured yam root.
 pub fn removeSession(events_path: [*:0]const u8) void {
     _ = c.yam_state_remove_session(events_path);
 }

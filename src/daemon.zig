@@ -74,7 +74,7 @@ pub const Daemon = struct {
         return self.name[0..self.name_len];
     }
 
-    /// Rehydrates only Yam-owned metadata from a checkpoint. The server will
+    /// Rehydrates only yam-owned metadata from a checkpoint. The server will
     /// spawn fresh shells for its restored panes when its loop starts.
     pub fn restore(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId) !Daemon {
         try registry.prepareRestore(id);

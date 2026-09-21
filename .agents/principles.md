@@ -1,6 +1,6 @@
-# Yam architecture: simplicity over convenience
+# yam architecture: simplicity over convenience
 
-Yam should be simple in Rich Hickey's sense: decomplected, value-oriented,
+yam should be simple in Rich Hickey's sense: decomplected, value-oriented,
 explicit about time and effects, and small enough to understand locally.
 "Simple" is not few lines, few types, or abstraction for its own sake.
 
@@ -76,7 +76,7 @@ These are binding design constraints for production code and reviews.
 
 ## 6. Preserve boundedness and explain tradeoffs
 
-- Yam deliberately uses fixed maxima for windows, panes, nodes, frames, and
+- yam deliberately uses fixed maxima for windows, panes, nodes, frames, and
   protocol payloads. New work must preserve a clear bound on memory, queueing,
   input work, and recovery work—or document and test the new bound.
 - Optimize only a measured hot path. Keep correctness, ownership, and a simple
