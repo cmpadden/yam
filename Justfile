@@ -13,4 +13,4 @@ benchmark base="main":
     scripts/benchmark.sh {{base}}
 
 install:
-    zig build -Doptimize=ReleaseFast --prefix ~/.local
+    revision="$(git rev-parse --short=12 HEAD)"; dirty=""; test -z "$(git status --porcelain --untracked-files=no)" || dirty=".dirty"; zig build -Doptimize=ReleaseFast -Dversion="dev+${revision}${dirty}" --prefix ~/.local

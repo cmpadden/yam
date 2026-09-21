@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const checkpoint = @import("checkpoint.zig");
 const config_mod = @import("config.zig");
 const client = @import("client.zig");
@@ -32,6 +33,10 @@ fn run(init: std.process.Init) !void {
         if (args.next() != null) return error.InvalidCommand;
         return printHelp();
     }
+    if (isVersionFlag(command.?)) {
+        if (args.next() != null) return error.InvalidCommand;
+        return printVersion();
+    }
     if (std.mem.eql(u8, command.?, "sessions") and equal(args.next(), "list") and args.next() == null) return listSessions();
     if (std.mem.eql(u8, command.?, "session")) return sessionCommand(init, &args);
     if (std.mem.eql(u8, command.?, "config")) return configCommand(&args);
@@ -56,10 +61,24 @@ fn printHelp() void {
         \\
         \\Options:
         \\  -h, --help                                    Show this help
+        \\  --version                                     Show the version
     ,
         .{},
     );
     std.debug.print("\n", .{});
+}
+
+fn printVersion() !void {
+    try writeStdout("yam " ++ build_options.version ++ "\n");
+}
+
+fn isVersionFlag(argument: []const u8) bool {
+    return std.mem.eql(u8, argument, "--version");
+}
+
+test "version flag is recognized" {
+    try std.testing.expect(isVersionFlag("--version"));
+    try std.testing.expect(!isVersionFlag("version"));
 }
 
 fn errorMessage(err: anyerror) []const u8 {
