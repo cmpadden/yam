@@ -75,7 +75,7 @@ pub const Summary = struct {
     }
 };
 
-/// Persists only Yam-owned mux metadata. Pane processes and terminal contents
+/// Persists only yam-owned mux metadata. Pane processes and terminal contents
 /// are deliberately absent: recovery creates fresh interactive shells.
 pub fn write(path: [*:0]const u8, session: *const session_mod.Session, name: []const u8) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;

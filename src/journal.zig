@@ -5,7 +5,7 @@ const c = @cImport({
     @cInclude("time.h");
 });
 
-/// A monotonically ordered record of Yam-domain operations. The session server
+/// A monotonically ordered record of yam-domain operations. The session server
 /// is its sole writer; clients never mutate session state directly.
 ///
 /// This first implementation is deliberately in-memory. It establishes the
@@ -35,6 +35,18 @@ pub const Target = struct {
     window: ?u16 = null,
     pane: ?u32 = null,
 };
+
+/// Durable journal wire format, one record per line:
+///
+///     <sequence>\t<schema>\t<monotonic_ns>\t<wall_seconds>\t<kind>\t<window>\t<pane>\t<detail>\n
+///
+/// Two parsers depend on this layout and must change together:
+///   - `Log.appendDurable` writes it (Zig).
+///   - `yam_state_last_event_sequence` in transport_bridge.c reads only the
+///     leading `<sequence>\t` prefix to recover the tail on daemon restore.
+/// `test "durable journal tail matches the last appended sequence"` guards the
+/// round trip.
+pub const record_format = "{d}\t{d}\t{d}\t{d}\t{s}\t{?}\t{?}\t{s}\n";
 
 pub const Event = struct {
     pub const schema_version: u16 = 1;
@@ -122,7 +134,7 @@ pub const Log = struct {
         var detail: [128]u8 = undefined;
         const detail_text = try formatDetail(event.detail, &detail);
         var bytes: [512]u8 = undefined;
-        const line = try std.fmt.bufPrint(&bytes, "{d}\t{d}\t{d}\t{d}\t{s}\t{?}\t{?}\t{s}\n", .{ event.sequence, event.schema, event.monotonic_ns, event.wall_seconds, @tagName(event.kind), event.target.window, event.target.pane, detail_text });
+        const line = try std.fmt.bufPrint(&bytes, record_format, .{ event.sequence, event.schema, event.monotonic_ns, event.wall_seconds, @tagName(event.kind), event.target.window, event.target.pane, detail_text });
         try durability.appendEvent(path.ptr, line, false);
     }
 
@@ -212,6 +224,27 @@ test "journal replay includes its lower bound and excludes its next sequence" {
     try std.testing.expectEqual(@as(u64, 2), replay[0].sequence);
     try std.testing.expectEqual(@as(u64, 3), replay[1].sequence);
     try std.testing.expectEqual(@as(usize, 0), log.eventsSince(4).len);
+}
+
+test "durable journal tail matches the last appended sequence" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    try log.enableDurability(paths.eventsPath());
+    _ = try log.append(.session_created, .{}, .none);
+    _ = try log.append(.window_created, .{ .window = 1 }, .{ .window_name = .fromSlice("main") });
+    const last = try log.append(.pane_input_accepted, .{ .window = 1, .pane = 2 }, .{ .bytes = 42 });
+
+    // The C tail parser must agree with the Zig writer about `record_format`.
+    try std.testing.expectEqual(last, try durability.lastEventSequence(paths.eventsPath().ptr));
+
+    var resumed = Log.init(std.testing.allocator);
+    defer resumed.deinit();
+    try resumed.resumeDurability(paths.eventsPath());
+    try std.testing.expectEqual(last + 1, resumed.next_sequence);
 }
 
 test "journal detail formatting is bounded and preserves each event shape" {

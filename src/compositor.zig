@@ -81,11 +81,31 @@ pub const PickerItem = struct { id: u16, name: []const u8, selected: bool };
 pub const PickerView = struct { query: []const u8, items: []const PickerItem };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct { items: []const PaneLabel };
+/// Tolerated event-loop failures worth showing the user. Null when none have
+/// occurred so the modal stays uncluttered in the common case.
+pub const DiagnosticsView = struct {
+    handshake_failures: u32,
+    handshake_error: ?anyerror,
+    pane_input_failures: u32,
+    pane_input_error: ?anyerror,
+    spawn_failures: u32 = 0,
+    spawn_error: ?anyerror = null,
+};
+
+/// A user-visible binding provided by the input configuration. The compositor
+/// only renders this data; it deliberately does not know about config actions.
+pub const BindingHint = struct {
+    keys: []const u8,
+    label: []const u8,
+};
+
 pub const SessionDetailsView = struct {
     active_window: u16,
     active_name: []const u8,
     window_count: usize,
     pane_count: usize,
+    bindings: []const BindingHint = &.{},
+    diagnostics: ?DiagnosticsView = null,
 };
 
 pub const CopyCursor = struct { x: u16, y: u16 };
@@ -93,7 +113,7 @@ pub const CopyCursor = struct { x: u16, y: u16 };
 pub const ScrollStatus = struct {
     offset: u64,
     maximum: u64,
-    /// Pane-local logical copy cursor. It is painted by Yam, so it remains
+    /// Pane-local logical copy cursor. It is painted by yam, so it remains
     /// visible while the application's physical cursor is hidden.
     cursor: ?CopyCursor = null,
 };
@@ -213,26 +233,61 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
 
     var active: [128]u8 = undefined;
     var counts: [128]u8 = undefined;
+    var diagnostics: [160]u8 = undefined;
     const active_line = try std.fmt.bufPrint(&active, "Active window: {d}  {s}", .{ view.active_window, view.active_name });
     const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}  Panes in active window: {d}", .{ view.window_count, view.pane_count });
-    const lines = [_][]const u8{
-        "Session details",
-        active_line,
-        count_line,
-        "",
-        "Bindings",
-        "?  close this modal",
-        "w  window picker",
-        "q  pane labels",
-        "d  detach",
-        "[  copy mode",
-        "c  new window",
-    };
-    for (lines, 0..) |line, index| {
-        if (index + 1 >= rect.height - 1) break;
-        const style = if (index == 0 or index == 4) frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true } else text_style;
-        try asciiAt(desired, rect.x + 2, rect.y + 1 + index, rect.x + rect.width - 2, line, style);
+    const diagnostics_line: ?[]const u8 = if (view.diagnostics) |value| try formatDiagnostics(value, &diagnostics) else null;
+    const heading_style = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
+    const Line = struct { text: []const u8, heading: bool = false };
+    var lines: [13]Line = undefined;
+    var line_count: usize = 0;
+    for ([_]Line{
+        .{ .text = "Session details", .heading = true },
+        .{ .text = active_line },
+        .{ .text = count_line },
+    }) |line| {
+        lines[line_count] = line;
+        line_count += 1;
     }
+    if (diagnostics_line) |line| {
+        lines[line_count] = .{ .text = line };
+        line_count += 1;
+    }
+    for ([_]Line{ .{ .text = "" }, .{ .text = "Bindings", .heading = true } }) |line| {
+        lines[line_count] = line;
+        line_count += 1;
+    }
+    var binding_lines: [6][96]u8 = undefined;
+    for (view.bindings, 0..) |binding, index| {
+        if (index == binding_lines.len) break;
+        lines[line_count] = .{ .text = try std.fmt.bufPrint(&binding_lines[index], "{s}  {s}", .{ binding.keys, binding.label }) };
+        line_count += 1;
+    }
+    for (lines[0..line_count], 0..) |line, index| {
+        if (index + 1 >= rect.height - 1) break;
+        try asciiAt(desired, rect.x + 2, rect.y + 1 + index, rect.x + rect.width - 2, line.text, if (line.heading) heading_style else text_style);
+    }
+}
+
+/// One compact line, e.g. `Failures: handshake 2 (error.HandshakeTimeout), pane input 1 (error.WouldBlock)`.
+/// Categories with zero failures are omitted.
+fn formatDiagnostics(view: DiagnosticsView, buffer: []u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    try writer.writeAll("Failures:");
+    var first = true;
+    const entries = [_]struct { label: []const u8, count: u32, err: ?anyerror }{
+        .{ .label = "handshake", .count = view.handshake_failures, .err = view.handshake_error },
+        .{ .label = "pane input", .count = view.pane_input_failures, .err = view.pane_input_error },
+        .{ .label = "spawn", .count = view.spawn_failures, .err = view.spawn_error },
+    };
+    for (entries) |entry| {
+        if (entry.count == 0) continue;
+        try writer.writeAll(if (first) " " else ", ");
+        first = false;
+        try writer.print("{s} {d}", .{ entry.label, entry.count });
+        if (entry.err) |err| try writer.print(" ({s})", .{@errorName(err)});
+    }
+    return writer.buffered();
 }
 
 fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !void {
@@ -380,4 +435,18 @@ test "picker leaves frames smaller than its minimum untouched" {
     try composePicker(.{ .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired, .{});
     try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(0, 0).*, 0));
     try std.testing.expectEqual(@as(usize, 1), desired.grapheme_rows[0].items.len);
+}
+
+test "session details omit diagnostics until a failure is recorded" {
+    var buffer: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Failures: handshake 2 (HandshakeTimeout)",
+        try formatDiagnostics(.{ .handshake_failures = 2, .handshake_error = error.HandshakeTimeout, .pane_input_failures = 0, .pane_input_error = null }, &buffer),
+    );
+    try std.testing.expectEqualStrings(
+        "Failures: handshake 1 (Refused), pane input 3 (WouldBlock)",
+        try formatDiagnostics(.{ .handshake_failures = 1, .handshake_error = error.Refused, .pane_input_failures = 3, .pane_input_error = error.WouldBlock }, &buffer),
+    );
+    const view = SessionDetailsView{ .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1 };
+    try std.testing.expect(view.diagnostics == null);
 }

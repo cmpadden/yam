@@ -21,7 +21,7 @@ const lifecycle_iterations: u64 = 20;
 const shell = "/bin/sh";
 
 pub fn main() !void {
-    std.debug.print("## Yam performance benchmarks\n\n", .{});
+    std.debug.print("## yam performance benchmarks\n\n", .{});
     std.debug.print("ReleaseFast · {d} hot-path / {d} render-pipeline / {d} lifecycle iterations · comparative results only (not a shared-CI latency SLO).\n\n", .{ hot_path_iterations, render_iterations, lifecycle_iterations });
     std.debug.print("| Benchmark | ns/op | ops/s |\n| --- | ---: | ---: |\n", .{});
 

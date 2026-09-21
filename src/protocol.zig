@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// Wire protocol version for local Yam daemon connections. Interactive
+/// Wire protocol version for local yam daemon connections. Interactive
 /// connections start with `.attach`; same-UID registry probes may instead send
 /// an empty `.ping` and receive `.accepted` without mutating session state.
 pub const version: u16 = 1;

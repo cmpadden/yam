@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Combine repeated Yam benchmark reports into a before/after table."""
+"""Combine repeated yam benchmark reports into a before/after table."""
 
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ def main() -> None:
     sample_counts = sorted({len(result.ns) for result in (*before.values(), *after.values())})
     count_text = "/".join(str(count) for count in sample_counts)
 
-    print("## Yam performance benchmarks: before and after")
+    print("## yam performance benchmarks: before and after")
     print()
     if context:
         print(context)

@@ -20,7 +20,7 @@ pub const Binding = struct {
     len: u8 = 0,
 
     pub fn init(comptime values: []const u8) Binding {
-        if (values.len > 4) @compileError("a Yam binding supports at most four keys");
+        if (values.len > 4) @compileError("a yam binding supports at most four keys");
         var binding = Binding{};
         for (values, 0..) |value, index| binding.keys[index] = value;
         binding.len = values.len;
@@ -32,6 +32,195 @@ pub const Binding = struct {
         return false;
     }
 };
+
+pub const Action = enum(u8) {
+    detach,
+    new_window,
+    next_window,
+    previous_window,
+    rename_window,
+    picker,
+    session_details,
+    pane_labels,
+    scroll_mode,
+    paste,
+    split_vertical,
+    split_horizontal,
+    focus_next,
+    focus_left,
+    focus_down,
+    focus_up,
+    focus_right,
+    close_pane,
+    resize_left,
+    resize_down,
+    resize_up,
+    resize_right,
+    pane_label_cancel,
+    picker_cancel,
+    picker_select,
+    picker_backspace,
+    picker_next,
+    picker_previous,
+    rename_accept,
+    rename_cancel,
+    rename_backspace,
+    scroll_half_up,
+    scroll_half_down,
+    scroll_up,
+    scroll_down,
+    scroll_left,
+    scroll_right,
+    scroll_line_start,
+    scroll_line_end,
+    scroll_history_top,
+    scroll_history_bottom,
+    scroll_select,
+    scroll_select_line,
+    scroll_select_rectangle,
+    scroll_clear_selection,
+    scroll_yank,
+    scroll_cancel,
+    _count,
+
+    pub const count: usize = @intFromEnum(Action._count);
+    /// Actions displayed by the session-details modal. Their names and current
+    /// bindings come from this registry, never a separately maintained help string.
+    pub const help_actions = [_]Action{ .session_details, .picker, .pane_labels, .detach, .scroll_mode, .new_window };
+
+    const config_names = [_][]const u8{
+        "detach",
+        "new-window",
+        "next-window",
+        "previous-window",
+        "rename-window",
+        "picker",
+        "session-details",
+        "pane-labels",
+        "scroll-mode",
+        "paste",
+        "split-vertical",
+        "split-horizontal",
+        "focus-next",
+        "focus-left",
+        "focus-down",
+        "focus-up",
+        "focus-right",
+        "close-pane",
+        "resize-left",
+        "resize-down",
+        "resize-up",
+        "resize-right",
+        "pane-label-cancel",
+        "picker-cancel",
+        "picker-select",
+        "picker-backspace",
+        "picker-next",
+        "picker-previous",
+        "rename-accept",
+        "rename-cancel",
+        "rename-backspace",
+        "scroll-half-up",
+        "scroll-half-down",
+        "scroll-up",
+        "scroll-down",
+        "scroll-left",
+        "scroll-right",
+        "scroll-line-start",
+        "scroll-line-end",
+        "scroll-history-top",
+        "scroll-history-bottom",
+        "scroll-select",
+        "scroll-select-line",
+        "scroll-select-rectangle",
+        "scroll-clear-selection",
+        "scroll-yank",
+        "scroll-cancel",
+    };
+
+    pub fn configName(self: Action) []const u8 {
+        return config_names[@intFromEnum(self)];
+    }
+
+    pub fn label(self: Action) []const u8 {
+        return switch (self) {
+            .session_details => "close this modal",
+            .picker => "window picker",
+            .pane_labels => "pane labels",
+            .detach => "detach",
+            .scroll_mode => "copy mode",
+            .new_window => "new window",
+            else => self.configName(),
+        };
+    }
+
+    pub fn defaultBinding(self: Action) Binding {
+        return switch (self) {
+            .detach => Binding.init(&.{'d'}),
+            .new_window => Binding.init(&.{'c'}),
+            .next_window => Binding.init(&.{'n'}),
+            .previous_window => Binding.init(&.{'p'}),
+            .rename_window => Binding.init(&.{','}),
+            .picker => Binding.init(&.{'w'}),
+            .session_details => Binding.init(&.{'?'}),
+            .pane_labels => Binding.init(&.{'q'}),
+            .scroll_mode => Binding.init(&.{'['}),
+            .paste => Binding.init(&.{']'}),
+            .split_vertical => Binding.init(&.{'v'}),
+            .split_horizontal => Binding.init(&.{'s'}),
+            .focus_next => Binding.init(&.{'o'}),
+            .focus_left => Binding.init(&.{'h'}),
+            .focus_down => Binding.init(&.{'j'}),
+            .focus_up => Binding.init(&.{'k'}),
+            .focus_right => Binding.init(&.{'l'}),
+            .close_pane => Binding.init(&.{'x'}),
+            .resize_left => Binding.init(&.{'H'}),
+            .resize_down => Binding.init(&.{'J'}),
+            .resize_up => Binding.init(&.{'K'}),
+            .resize_right => Binding.init(&.{'L'}),
+            .pane_label_cancel => Binding.init(&.{0x1b}),
+            .picker_cancel => Binding.init(&.{ 'q', 0x1b, 0x07 }),
+            .picker_select => Binding.init(&.{ '\r', '\n' }),
+            .picker_backspace => Binding.init(&.{ 0x08, 0x7f }),
+            .picker_next => Binding.init(&.{0x0e}),
+            .picker_previous => Binding.init(&.{0x10}),
+            .rename_accept => Binding.init(&.{ '\r', '\n' }),
+            .rename_cancel => Binding.init(&.{ 0x1b, 0x03 }),
+            .rename_backspace => Binding.init(&.{ 0x08, 0x7f }),
+            .scroll_half_up => Binding.init(&.{0x15}),
+            .scroll_half_down => Binding.init(&.{0x04}),
+            .scroll_up => Binding.init(&.{'k'}),
+            .scroll_down => Binding.init(&.{'j'}),
+            .scroll_left => Binding.init(&.{'h'}),
+            .scroll_right => Binding.init(&.{'l'}),
+            .scroll_line_start => Binding.init(&.{'0'}),
+            .scroll_line_end => Binding.init(&.{'$'}),
+            .scroll_history_top => Binding.init(&.{'g'}),
+            .scroll_history_bottom => Binding.init(&.{'G'}),
+            .scroll_select => Binding.init(&.{ 'v', ' ' }),
+            .scroll_select_line => Binding.init(&.{'V'}),
+            .scroll_select_rectangle => Binding.init(&.{0x16}),
+            .scroll_clear_selection => Binding.init(&.{0x1b}),
+            .scroll_yank => Binding.init(&.{'y'}),
+            .scroll_cancel => Binding.init(&.{'q'}),
+            ._count => unreachable,
+        };
+    }
+
+    pub fn fromConfigName(name: []const u8) ?Action {
+        inline for (0..count) |index| {
+            const action: Action = @enumFromInt(index);
+            if (std.mem.eql(u8, name, action.configName())) return action;
+        }
+        return null;
+    }
+};
+
+fn defaultBindings() [Action.count]Binding {
+    var result: [Action.count]Binding = undefined;
+    inline for (0..Action.count) |index| result[index] = (@as(Action, @enumFromInt(index))).defaultBinding();
+    return result;
+}
 
 pub const SpawnBinding = struct {
     key: Binding,
@@ -76,54 +265,7 @@ pub const Config = struct {
     modal_border: frame.Color = .default,
     modal_accent: frame.Color = .default,
 
-    detach: Binding = Binding.init(&.{'d'}),
-    new_window: Binding = Binding.init(&.{'c'}),
-    next_window: Binding = Binding.init(&.{'n'}),
-    previous_window: Binding = Binding.init(&.{'p'}),
-    rename_window: Binding = Binding.init(&.{','}),
-    picker: Binding = Binding.init(&.{'w'}),
-    session_details: Binding = Binding.init(&.{'?'}),
-    pane_labels: Binding = Binding.init(&.{'q'}),
-    scroll_mode: Binding = Binding.init(&.{'['}),
-    paste: Binding = Binding.init(&.{']'}),
-    split_vertical: Binding = Binding.init(&.{'v'}),
-    split_horizontal: Binding = Binding.init(&.{'s'}),
-    focus_next: Binding = Binding.init(&.{'o'}),
-    focus_left: Binding = Binding.init(&.{'h'}),
-    focus_down: Binding = Binding.init(&.{'j'}),
-    focus_up: Binding = Binding.init(&.{'k'}),
-    focus_right: Binding = Binding.init(&.{'l'}),
-    close_pane: Binding = Binding.init(&.{'x'}),
-    resize_left: Binding = Binding.init(&.{'H'}),
-    resize_down: Binding = Binding.init(&.{'J'}),
-    resize_up: Binding = Binding.init(&.{'K'}),
-    resize_right: Binding = Binding.init(&.{'L'}),
-
-    pane_label_cancel: Binding = Binding.init(&.{0x1b}),
-    picker_cancel: Binding = Binding.init(&.{ 'q', 0x1b, 0x07 }),
-    picker_select: Binding = Binding.init(&.{ '\r', '\n' }),
-    picker_backspace: Binding = Binding.init(&.{ 0x7f, 0x08 }),
-    picker_next: Binding = Binding.init(&.{0x0e}),
-    picker_previous: Binding = Binding.init(&.{0x10}),
-    rename_accept: Binding = Binding.init(&.{ '\r', '\n' }),
-    rename_cancel: Binding = Binding.init(&.{ 0x1b, 0x03 }),
-    rename_backspace: Binding = Binding.init(&.{ 0x7f, 0x08 }),
-    scroll_half_up: Binding = Binding.init(&.{0x15}),
-    scroll_half_down: Binding = Binding.init(&.{0x04}),
-    scroll_up: Binding = Binding.init(&.{'k'}),
-    scroll_down: Binding = Binding.init(&.{'j'}),
-    scroll_left: Binding = Binding.init(&.{'h'}),
-    scroll_right: Binding = Binding.init(&.{'l'}),
-    scroll_line_start: Binding = Binding.init(&.{'0'}),
-    scroll_line_end: Binding = Binding.init(&.{'$'}),
-    scroll_history_top: Binding = Binding.init(&.{'g'}),
-    scroll_history_bottom: Binding = Binding.init(&.{'G'}),
-    scroll_select: Binding = Binding.init(&.{ 'v', ' ' }),
-    scroll_select_line: Binding = Binding.init(&.{'V'}),
-    scroll_select_rectangle: Binding = Binding.init(&.{0x16}),
-    scroll_clear_selection: Binding = Binding.init(&.{0x1b}),
-    scroll_yank: Binding = Binding.init(&.{'y'}),
-    scroll_cancel: Binding = Binding.init(&.{'q'}),
+    bindings: [Action.count]Binding = defaultBindings(),
 
     /// Falls back to the invoking process's SHELL when unset.
     pub fn shell(self: *const Config, fallback: [*:0]const u8) [*:0]const u8 {
@@ -134,8 +276,31 @@ pub const Config = struct {
         return if (self.default_command_len == 0) null else self.default_command[0..self.default_command_len :0].ptr;
     }
 
+    pub fn binding(self: *const Config, action: Action) Binding {
+        return self.bindings[@intFromEnum(action)];
+    }
+
+    pub fn matches(self: *const Config, action: Action, byte: u8) bool {
+        return self.binding(action).matches(byte);
+    }
+
+    /// Formats all aliases as user-facing names, e.g. `enter, ctrl-j`.
+    pub fn formatBinding(self: *const Config, action: Action, buffer: []u8) ![]const u8 {
+        var writer = std.Io.Writer.fixed(buffer);
+        const selected = self.binding(action);
+        for (selected.keys[0..selected.len], 0..) |key, index| {
+            if (index != 0) try writer.writeAll(", ");
+            if (key >= 0x01 and key <= 0x1a) {
+                try writer.print("ctrl-{c}", .{key + 'a' - 1});
+            } else {
+                try writer.writeAll(keyName(key));
+            }
+        }
+        return writer.buffered();
+    }
+
     pub fn spawnBinding(self: *const Config, byte: u8) ?*const SpawnBinding {
-        for (self.spawn_bindings[0..self.spawn_binding_len]) |*binding| if (binding.matches(byte)) return binding;
+        for (self.spawn_bindings[0..self.spawn_binding_len]) |*spawn| if (spawn.matches(byte)) return spawn;
         return null;
     }
 };
@@ -234,7 +399,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 }
 
 pub const DefaultFile =
-    \\# Yam configuration
+    \\# yam configuration
     \\prefix = ctrl-a
     \\# default-shell =
     \\# default-command =
@@ -375,36 +540,41 @@ fn commentStart(line: []const u8) ?usize {
 }
 
 fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
-    const binding = parseBinding(value) orelse return;
-    inline for (.{
-        .{ "detach", "detach" },                                 .{ "new-window", "new_window" },               .{ "next-window", "next_window" },               .{ "previous-window", "previous_window" },
-        .{ "rename-window", "rename_window" },                   .{ "picker", "picker" },                       .{ "session-details", "session_details" },       .{ "pane-labels", "pane_labels" },
-        .{ "scroll-mode", "scroll_mode" },                       .{ "paste", "paste" },                         .{ "split-vertical", "split_vertical" },         .{ "split-horizontal", "split_horizontal" },
-        .{ "focus-next", "focus_next" },                         .{ "focus-left", "focus_left" },               .{ "focus-down", "focus_down" },                 .{ "focus-up", "focus_up" },
-        .{ "focus-right", "focus_right" },                       .{ "close-pane", "close_pane" },               .{ "resize-left", "resize_left" },               .{ "resize-down", "resize_down" },
-        .{ "resize-up", "resize_up" },                           .{ "resize-right", "resize_right" },           .{ "pane-label-cancel", "pane_label_cancel" },   .{ "picker-cancel", "picker_cancel" },
-        .{ "picker-select", "picker_select" },                   .{ "picker-backspace", "picker_backspace" },   .{ "picker-next", "picker_next" },               .{ "picker-previous", "picker_previous" },
-        .{ "rename-accept", "rename_accept" },                   .{ "rename-cancel", "rename_cancel" },         .{ "rename-backspace", "rename_backspace" },     .{ "scroll-half-up", "scroll_half_up" },
-        .{ "scroll-half-down", "scroll_half_down" },             .{ "scroll-up", "scroll_up" },                 .{ "scroll-down", "scroll_down" },               .{ "scroll-left", "scroll_left" },
-        .{ "scroll-right", "scroll_right" },                     .{ "scroll-line-start", "scroll_line_start" }, .{ "scroll-line-end", "scroll_line_end" },       .{ "scroll-history-top", "scroll_history_top" },
-        .{ "scroll-history-bottom", "scroll_history_bottom" },   .{ "scroll-select", "scroll_select" },         .{ "scroll-select-line", "scroll_select_line" }, .{ "scroll-select-rectangle", "scroll_select_rectangle" },
-        .{ "scroll-clear-selection", "scroll_clear_selection" }, .{ "scroll-yank", "scroll_yank" },             .{ "scroll-cancel", "scroll_cancel" },
-    }) |entry| {
-        if (std.mem.eql(u8, name, entry[0])) {
-            @field(config, entry[1]) = binding;
-            return;
-        }
-    }
+    const action = Action.fromConfigName(name) orelse return;
+    config.bindings[@intFromEnum(action)] = parseBinding(value) orelse return;
+}
+
+fn keyName(key: u8) []const u8 {
+    return switch (key) {
+        0x08 => "delete",
+        0x1b => "escape",
+        0x7f => "backspace",
+        ' ' => "space",
+        '\r' => "enter",
+        '\n' => "ctrl-j",
+        else => &.{key},
+    };
 }
 
 fn parseBinding(value: []const u8) ?Binding {
     var binding = Binding{};
     var parts = std.mem.splitScalar(u8, value, ',');
     while (parts.next()) |raw_part| {
-        const key = parseKey(std.mem.trim(u8, raw_part, " \t")) orelse return null;
-        if (binding.len == binding.keys.len) return null;
-        binding.keys[binding.len] = key;
-        binding.len += 1;
+        const part = std.mem.trim(u8, raw_part, " \t");
+        // A terminal may send either CR or LF for Enter. Keep the default's
+        // aliases when users write the natural `enter` spelling in a binding.
+        if (std.mem.eql(u8, part, "enter")) {
+            for ([_]u8{ '\r', '\n' }) |key| {
+                if (binding.len == binding.keys.len) return null;
+                binding.keys[binding.len] = key;
+                binding.len += 1;
+            }
+        } else {
+            const key = parseKey(part) orelse return null;
+            if (binding.len == binding.keys.len) return null;
+            binding.keys[binding.len] = key;
+            binding.len += 1;
+        }
     }
     return if (binding.len == 0) null else binding;
 }
@@ -463,19 +633,56 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expectEqualStrings("ssh devbox", config.spawnBinding('d').?.commandSlice());
     try std.testing.expectEqualStrings("/tmp", config.spawnBinding('p').?.cwd[0..config.spawnBinding('p').?.cwd_len]);
     try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x10, .g = 0x20, .b = 0x30 } }, config.modal_background);
-    try std.testing.expect(config.new_window.matches('n'));
-    try std.testing.expect(config.detach.matches('z'));
-    try std.testing.expect(!config.detach.matches('d'));
-    try std.testing.expect(config.picker_cancel.matches(0x1b));
-    try std.testing.expect(config.picker_cancel.matches(0x03));
-    try std.testing.expect(!config.picker_cancel.matches('q'));
-    try std.testing.expect(config.session_details.matches('?'));
-    try std.testing.expect(config.resize_right.matches('r'));
+    try std.testing.expect(config.matches(.new_window, 'n'));
+    try std.testing.expect(config.matches(.detach, 'z'));
+    try std.testing.expect(!config.matches(.detach, 'd'));
+    try std.testing.expect(config.matches(.picker_cancel, 0x1b));
+    try std.testing.expect(config.matches(.picker_cancel, 0x03));
+    try std.testing.expect(!config.matches(.picker_cancel, 'q'));
+    try std.testing.expect(config.matches(.session_details, '?'));
+    try std.testing.expect(config.matches(.resize_right, 'r'));
 }
 
 test "invalid bindings retain their defaults" {
     var config: Config = .{};
     parseLine(&config, "bind-detach = ctrl-1");
     parseLine(&config, "bind-detach = a,b,c,d,e");
-    try std.testing.expect(config.detach.matches('d'));
+    try std.testing.expect(config.matches(.detach, 'd'));
+}
+
+test "action registry owns config names, defaults, and help bindings" {
+    var configured: Config = .{};
+    parseLine(&configured, "bind-new-window = ctrl-n, N");
+    parseLine(&configured, "bind-picker = P");
+
+    try std.testing.expectEqual(Action.new_window, Action.fromConfigName("new-window").?);
+    try std.testing.expectEqual(Action.scroll_select_rectangle, Action.fromConfigName("scroll-select-rectangle").?);
+    try std.testing.expect(Action.fromConfigName("not-an-action") == null);
+    try std.testing.expectEqualStrings("new window", Action.new_window.label());
+    try std.testing.expectEqualStrings("copy mode", Action.scroll_mode.label());
+
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("ctrl-n, N", try configured.formatBinding(.new_window, &buffer));
+    try std.testing.expectEqualStrings("P", try configured.formatBinding(.picker, &buffer));
+    try std.testing.expectEqual(@as(usize, 6), Action.help_actions.len);
+
+    // There is no hand-maintained string-to-field table: every enum member is
+    // accepted by the parser through its registry-owned config name.
+    inline for (0..Action.count) |index| {
+        const action: Action = @enumFromInt(index);
+        const line = try std.fmt.bufPrint(&buffer, "bind-{s} = Z", .{action.configName()});
+        parseLine(&configured, line);
+        try std.testing.expect(configured.matches(action, 'Z'));
+        try std.testing.expect(std.mem.indexOf(u8, DefaultFile, try std.fmt.bufPrint(&buffer, "bind-{s}", .{action.configName()})) != null);
+    }
+}
+
+test "default config file agrees with the action registry" {
+    var parsed: Config = .{};
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&parsed, line);
+    inline for (0..Action.count) |index| {
+        const action: Action = @enumFromInt(index);
+        try std.testing.expectEqualDeep(action.defaultBinding(), parsed.binding(action));
+    }
 }

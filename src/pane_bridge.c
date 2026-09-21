@@ -121,7 +121,7 @@ static void terminate_and_reap(YamPane *pane) {
   (void)kill(pane->child, SIGKILL);
   // Never let teardown block on a wedged shell or platform PTY state. Give
   // SIGKILL a short bounded interval to become waitable; if it does not, the
-  // exiting Yam process hands the already-killed child to the system reaper.
+  // exiting yam process hands the already-killed child to the system reaper.
   const struct timespec pause = {.tv_sec = 0, .tv_nsec = 5000000};
   for (unsigned int attempt = 0; attempt < 20; attempt++) {
     const pid_t result = waitpid(pane->child, NULL, WNOHANG);
@@ -220,7 +220,7 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
   // libghostty normally reflows primary-screen rows on a width change. That
   // moves a shell's already rendered prompt, then SIGWINCH makes the shell
   // draw another prompt relative to the moved cursor. tmux leaves prompt
-  // redraw to the shell, so Yam's PTY panes need resize-without-reflow.
+  // redraw to the shell, so yam's PTY panes need resize-without-reflow.
   //
   // libghostty does not currently expose reflow as a resize option; it derives
   // it from DEC wraparound mode. Preserve the application's original mode
@@ -310,7 +310,7 @@ bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
   GhosttyGridRef cursor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
   // Once installed, Ghostty owns tracked selection endpoints. Read a fresh
   // anchor snapshot before replacing the selection so scrolling or incoming
-  // PTY output cannot turn Yam's old viewport coordinates into a new anchor.
+  // PTY output cannot turn yam's old viewport coordinates into a new anchor.
   GhosttySelection existing = GHOSTTY_INIT_SIZED(GhosttySelection);
   const bool has_existing = ghostty_terminal_get(
       pane->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &existing) == GHOSTTY_SUCCESS;

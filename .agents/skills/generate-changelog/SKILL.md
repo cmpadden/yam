@@ -53,7 +53,7 @@ git diff --stat <range>
 
 For material changes, inspect the commit diff and related PR metadata with `gh pr view` or `gh pr list` when available. Merge commits, benchmarks, refactors, test-only changes, and dependency mechanics are not automatically changelog entries.
 
-Write for Yam users, not contributors:
+Write for yam users, not contributors:
 
 - Combine related implementation commits into one entry.
 - Describe behavior and commands, not source files or commit hashes.
@@ -82,7 +82,7 @@ Return Markdown in Keep a Changelog format:
 
 Use only non-empty sections from this set: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`.
 
-For an initial release, include a short opening sentence after the version heading identifying it as Yam's initial experimental release, then categorize all user-visible capabilities. Do not use an `Unreleased` heading in generated output; that is maintained in `CHANGELOG.md` around the generated section.
+For an initial release, include a short opening sentence after the version heading identifying it as yam's initial experimental release, then categorize all user-visible capabilities. Do not use an `Unreleased` heading in generated output; that is maintained in `CHANGELOG.md` around the generated section.
 
 After the section, include a short **Review notes** list containing:
 

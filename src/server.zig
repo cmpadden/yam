@@ -235,10 +235,40 @@ pub const PendingAttachment = struct {
     }
 };
 
+/// Errors the event loop deliberately tolerates rather than propagates: a
+/// failed peer handshake or a dropped pane write must not take down the
+/// session. A daemon has no stderr and an in-process server's stderr is the
+/// user's terminal, so instead of logging, the loop records the most recent
+/// failure here and surfaces it in the session-details modal.
+pub const Diagnostics = struct {
+    pub const Failure = struct {
+        count: u32 = 0,
+        last_error: ?anyerror = null,
+
+        fn record(self: *Failure, err: anyerror) void {
+            self.count +|= 1;
+            self.last_error = err;
+        }
+    };
+
+    /// Listener accept or handshake advancement failed.
+    handshake: Failure = .{},
+    /// A pane's queued PTY input could not be flushed.
+    pane_input: Failure = .{},
+    /// A new window or split could not get a process; the tree was rolled
+    /// back and the session kept running.
+    spawn: Failure = .{},
+
+    pub fn any(self: *const Diagnostics) bool {
+        return self.handshake.count != 0 or self.pane_input.count != 0 or self.spawn.count != 0;
+    }
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
     attachment: attachment.Slot,
+    diagnostics: Diagnostics = .{},
     /// A socket attachment owns its accepted connection here. Stdio clients
     /// leave this null because their descriptors are owned by the wrapper.
     socket_client: ?transport.Connection = null,
@@ -814,41 +844,102 @@ pub const Server = struct {
 
     /// Builds one complete client presentation from durable session state.
     /// Callers use this for the first attach and after geometry changes.
-    pub fn render(self: *Server, separator_color: u8, rename: ?[]const u8, scrolling: bool, scroll_offset: u64, copy_cursor: ?compositor.CopyCursor, picker: ?modal.Picker, session_details: bool, full: bool) !void {
+    /// Everything one presentation transaction needs beyond the session tree.
+    /// Overlay fields default to "no overlay"; `fromUi` derives them from the
+    /// live modal state.
+    pub const RenderOptions = struct {
+        separator_color: u8,
+        modal_theme: compositor.ModalTheme,
+        /// Repaint every cell instead of only damaged rows.
+        full: bool,
+        rename: ?[]const u8 = null,
+        scrolling: bool = false,
+        scroll_offset: u64 = 0,
+        copy_cursor: ?compositor.CopyCursor = null,
+        picker: ?modal.Picker = null,
+        session_details: bool = false,
+        config: *const config_mod.Config,
+
+        pub fn fromConfig(config: *const config_mod.Config, full: bool) RenderOptions {
+            return .{
+                .separator_color = config.pane_active_border,
+                .config = config,
+                .modal_theme = .{
+                    .foreground = config.modal_foreground,
+                    .background = config.modal_background,
+                    .border = config.modal_border,
+                    .accent = config.modal_accent,
+                },
+                .full = full,
+            };
+        }
+
+        pub fn fromUi(config: *const config_mod.Config, session: *session_mod.Session, ui: *const UiState, full: bool) RenderOptions {
+            var options = fromConfig(config, full);
+            options.rename = if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null;
+            options.scrolling = ui.scrolling;
+            options.scroll_offset = ui.scroll_offset;
+            options.copy_cursor = if (ui.scrolling) copyCursor(session, ui) else null;
+            options.picker = ui.picker;
+            options.session_details = ui.session_details;
+            return options;
+        }
+    };
+
+    pub fn render(self: *Server, options: RenderOptions) !void {
+        const rename = options.rename;
+        const full = options.full;
         var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
         var picker_view: ?compositor.PickerView = null;
-        if (picker) |value| {
+        if (options.picker) |value| {
             for (value.matches[0..value.match_count], 0..) |id, index| {
                 picker_items[index] = .{ .id = id, .name = self.session.windows[id].?.nameSlice(), .selected = index == value.selected };
             }
             picker_view = .{ .query = value.query.items, .items = picker_items[0..value.match_count] };
         }
         var scroll_status: ?compositor.ScrollStatus = null;
-        if (scrolling) {
+        if (options.scrolling) {
             const window = self.session.active();
             if (window.panes.get(window.focused_pane orelse return)) |pane| {
                 if (pane.handle) |handle| {
                     if (handle.scrollbar()) |scrollbar| scroll_status = .{
-                        .offset = scroll_offset,
+                        .offset = options.scroll_offset,
                         .maximum = scrollbar.total -| scrollbar.visible_rows,
                     };
                 }
             }
         }
         var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
+        var binding_names: [config_mod.Action.help_actions.len][32]u8 = undefined;
+        var binding_hints: [config_mod.Action.help_actions.len]compositor.BindingHint = undefined;
+        for (config_mod.Action.help_actions, 0..) |action, index| {
+            binding_hints[index] = .{
+                .keys = options.config.formatBinding(action, &binding_names[index]) catch "?",
+                .label = action.label(),
+            };
+        }
         const active_window = self.session.active();
         var overlay: ?compositor.Overlay = if (rename) |name|
             .{ .rename = name }
         else if (scroll_status) |status|
-            .{ .scroll = .{ .offset = status.offset, .maximum = status.maximum, .cursor = copy_cursor } }
+            .{ .scroll = .{ .offset = status.offset, .maximum = status.maximum, .cursor = options.copy_cursor } }
         else if (picker_view) |view|
             .{ .picker = view }
-        else if (session_details)
+        else if (options.session_details)
             .{ .session_details = .{
                 .active_window = self.session.active_window,
                 .active_name = active_window.nameSlice(),
                 .window_count = self.session.openCount(),
                 .pane_count = active_window.panes.count(),
+                .bindings = &binding_hints,
+                .diagnostics = if (self.diagnostics.any()) .{
+                    .handshake_failures = self.diagnostics.handshake.count,
+                    .handshake_error = self.diagnostics.handshake.last_error,
+                    .pane_input_failures = self.diagnostics.pane_input.count,
+                    .pane_input_error = self.diagnostics.pane_input.last_error,
+                    .spawn_failures = self.diagnostics.spawn.count,
+                    .spawn_error = self.diagnostics.spawn.last_error,
+                } else null,
             } }
         else
             null;
@@ -862,16 +953,10 @@ pub const Server = struct {
             }
             overlay = .{ .pane_labels = .{ .items = label_items[0..label_count] } };
         }
-        const theme_config = config_mod.load();
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, separator_color, .{
-            .foreground = theme_config.modal_foreground,
-            .background = theme_config.modal_background,
-            .border = theme_config.modal_border,
-            .accent = theme_config.modal_accent,
-        }, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
@@ -918,25 +1003,27 @@ pub const Server = struct {
     pub fn runWithListener(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy, listener: ?*transport.Listener, stop_requested: ?*const std.atomic.Value(bool)) !void {
         const allocator = self.allocator;
         const config = config_mod.load();
-        const launch_shell = config.shell(shell);
-        const launch_command = config.command();
+        const context = InputContext{
+            .config = &config,
+            .shell = config.shell(shell),
+            .command = config.command(),
+            .disconnect_policy = disconnect_policy,
+        };
         const session = &self.session;
         const attachment_slot = &self.attachment;
-        const ui = &self.ui;
-        var size = self.size;
         if (session.openCount() == 0) {
-            const first_window = try createWindow(session, launch_shell, launch_command, size, "main", self.sessionId());
+            const first_window = try createWindow(session, context.shell, context.command, self.size, "main", self.sessionId());
             try session.selectWindow(first_window);
             self.notifyLifecycle();
         }
-        // A recovered checkpoint restores Yam's tree and panes, but never the
+        // A recovered checkpoint restores yam's tree and panes, but never the
         // former processes. Give each restored pane a fresh shell before it
         // enters the ordinary PTY poll loop.
-        try self.spawnMissingPanes(launch_shell, launch_command);
+        try self.spawnMissingPanes(context.shell, context.command);
         try self.relayout();
         if (attachment_slot.attached()) {
             try session.record(.client_attached, .{}, .none);
-            try self.render(config.pane_active_border, null, false, 0, null, null, false, true);
+            try self.render(RenderOptions.fromConfig(&config, true));
             self.presentation.frame_dirty = false;
             self.last_render_ms = 0;
         }
@@ -945,53 +1032,19 @@ pub const Server = struct {
         // outlive deletion itself; keep polling until that bounded frame has
         // been accepted by the socket kernel buffer.
         while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0))) {
-            self.resetPollSet();
+            const poll_set = try self.buildPollSet(listener);
             const poll_fds = &self.poll_fds;
-            const targets = &self.poll_targets;
-            const listener_poll_index: ?usize = if (listener) |value| index: {
-                try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
-                try targets.append(allocator, null);
-                break :index poll_fds.items.len - 1;
-            } else null;
-            const pending_poll_index: ?usize = if (self.pending_attachment) |pending| index: {
-                try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLIN, .revents = 0 });
-                try targets.append(allocator, null);
-                break :index poll_fds.items.len - 1;
-            } else null;
-            const attachment_poll = try self.registerAttachmentPoll();
-            for (&session.windows, 0..) |*maybe_window, window_index| {
-                if (maybe_window.*) |*window| {
-                    var iterator = window.panes.iterator();
-                    while (iterator.next()) |entry| {
-                        const handle = entry.value_ptr.handle orelse continue;
-                        const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
-                        try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = events, .revents = 0 });
-                        try targets.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
-                    }
-                }
-            }
 
             const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
             if (poll_result < 0) continue;
-            if (self.lifecycle_context) |context| if (self.lifecycle_retry_callback) |callback| callback(context, self);
+            if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx, self);
             const now_ms = monotonicMilliseconds();
             self.expireRepeat(now_ms);
-            var redraw = self.expirePaneLabels(now_ms);
-            var layout_changed = false;
+            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) };
 
-            if (listener_poll_index) |index| {
-                if ((poll_fds.items[index].revents & c.POLLIN) != 0) {
-                    _ = self.acceptPending(listener.?) catch {};
-                }
-            }
-            if (pending_poll_index) |index| {
-                if ((poll_fds.items[index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-                    _ = self.advanceHandshake() catch {};
-                }
-            }
-            _ = self.expirePendingHandshake(monotonicMilliseconds());
+            self.serviceListener(listener, poll_set);
 
-            if (attachment_poll.input) |input_index| {
+            if (poll_set.attachment.input) |input_index| {
                 // A single kernel read can contain several frames. Continue
                 // dispatching a complete buffered suffix even after the peer
                 // has no further POLLIN readiness.
@@ -1013,274 +1066,7 @@ pub const Server = struct {
                         }
                         break :input raw_input[0..@intCast(count)];
                     };
-                    var byte_index: usize = 0;
-                    while (byte_index < input.len) {
-                        const byte = input[byte_index];
-                        byte_index += 1;
-                        if (ui.labelsActive(monotonicMilliseconds())) {
-                            const selected = ui.labelPane(byte);
-                            ui.clearLabels();
-                            if (selected) |pane_id| {
-                                const window = session.active();
-                                if (window.panes.contains(pane_id)) {
-                                    const previous = window.focused_pane;
-                                    window.focused_pane = pane_id;
-                                    if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
-                                }
-                            } else if (!config.pane_label_cancel.matches(byte)) {
-                                // Match the original modal behavior: an
-                                // unbound key dismisses labels and reaches the
-                                // previously focused pane.
-                                try writeFocused(session, &.{byte});
-                            }
-                            redraw = true;
-                            continue;
-                        }
-                        if (ui.picker) |*value| {
-                            if (config.picker_cancel.matches(byte)) {
-                                value.deinit();
-                                ui.picker = null;
-                            } else if (config.picker_select.matches(byte)) {
-                                if (value.selectedId()) |id| {
-                                    try session.selectWindow(id);
-                                    value.deinit();
-                                    ui.picker = null;
-                                    layout_changed = true;
-                                }
-                            } else if (config.picker_backspace.matches(byte)) {
-                                value.backspace(session);
-                            } else if (config.picker_next.matches(byte)) {
-                                value.move(1);
-                            } else if (config.picker_previous.matches(byte)) {
-                                value.move(-1);
-                            } else if (byte >= 0x20 and byte < 0x7f) value.append(byte, session) catch {};
-                            redraw = true;
-                            continue;
-                        }
-                        if (ui.session_details) {
-                            if (byte == config.prefix or config.session_details.matches(byte) or config.picker_cancel.matches(byte)) ui.session_details = false;
-                            redraw = true;
-                            continue;
-                        }
-                        if (ui.renaming) {
-                            if (config.rename_accept.matches(byte)) {
-                                try setWindowName(session, ui.rename_buffer[0..ui.rename_length]);
-                                ui.renaming = false;
-                                // A checkpoint records window names as mux metadata.
-                                layout_changed = true;
-                            } else if (config.rename_cancel.matches(byte)) {
-                                ui.renaming = false;
-                            } else if (config.rename_backspace.matches(byte) and ui.rename_length > 0) {
-                                ui.rename_length -= 1;
-                            } else if (byte >= 0x20 and byte < 0x7f and ui.rename_length < ui.rename_buffer.len - 1) {
-                                ui.rename_buffer[ui.rename_length] = byte;
-                                ui.rename_length += 1;
-                            }
-                            redraw = true;
-                            continue;
-                        }
-                        if (ui.scrolling) {
-                            const window = session.active();
-                            const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
-                            const handle = pane.handle orelse continue;
-                            const previous_offset = ui.scroll_offset;
-                            const height = pane.rect.height;
-                            const width = pane.rect.width;
-                            if (config.scroll_select.matches(byte)) {
-                                handle.clearSelection();
-                                ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
-                                ui.copy_rectangle = false;
-                            } else if (config.scroll_select_line.matches(byte)) {
-                                handle.clearSelection();
-                                ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
-                                ui.copy_cursor_x = @intCast(width -| 1);
-                                ui.copy_rectangle = false;
-                            } else if (config.scroll_select_rectangle.matches(byte)) {
-                                if (ui.copy_anchor != null) {
-                                    ui.copy_rectangle = !ui.copy_rectangle;
-                                }
-                            } else if (config.scroll_yank.matches(byte)) {
-                                if (ui.copy_anchor != null) {
-                                    const copied = try handle.copySelection(allocator);
-                                    defer allocator.free(copied);
-                                    try session.replacePasteBuffer(copied);
-                                    ui.copy_anchor = null;
-                                    ui.copy_rectangle = false;
-                                    handle.clearSelection();
-                                }
-                            } else if (config.scroll_clear_selection.matches(byte)) {
-                                ui.copy_anchor = null;
-                                ui.copy_rectangle = false;
-                                handle.clearSelection();
-                            } else if (config.scroll_half_up.matches(byte)) {
-                                const amount: u16 = @intCast(@max(1, height / 2));
-                                if (ui.copy_cursor_y < amount) ui.scroll_offset = handle.scroll(-@as(i64, @intCast(amount - ui.copy_cursor_y))) else ui.copy_cursor_y -= amount;
-                            } else if (config.scroll_half_down.matches(byte)) {
-                                const amount: u16 = @intCast(@max(1, height / 2));
-                                if (ui.copy_cursor_y + amount >= height) ui.scroll_offset = handle.scroll(@intCast(ui.copy_cursor_y + amount - (height - 1))) else ui.copy_cursor_y += amount;
-                            } else if (config.scroll_up.matches(byte)) {
-                                if (ui.copy_cursor_y == 0) ui.scroll_offset = handle.scroll(-1) else ui.copy_cursor_y -= 1;
-                            } else if (config.scroll_down.matches(byte)) {
-                                if (ui.copy_cursor_y + 1 >= height) ui.scroll_offset = handle.scroll(1) else ui.copy_cursor_y += 1;
-                            } else if (config.scroll_left.matches(byte) and ui.copy_cursor_x > 0) {
-                                ui.copy_cursor_x -= 1;
-                            } else if (config.scroll_right.matches(byte) and ui.copy_cursor_x + 1 < width) {
-                                ui.copy_cursor_x += 1;
-                            } else if (config.scroll_line_start.matches(byte)) {
-                                ui.copy_cursor_x = 0;
-                            } else if (config.scroll_line_end.matches(byte) and width != 0) {
-                                ui.copy_cursor_x = @intCast(width - 1);
-                            } else if (config.scroll_history_top.matches(byte)) {
-                                ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
-                                ui.copy_cursor_y = 0;
-                            } else if (config.scroll_history_bottom.matches(byte)) {
-                                handle.scrollBottom();
-                                ui.scroll_offset = 0;
-                                ui.copy_cursor_y = @intCast(height -| 1);
-                            } else if (config.scroll_cancel.matches(byte)) {
-                                handle.clearSelection();
-                                ui.copy_anchor = null;
-                                ui.copy_rectangle = false;
-                                handle.scrollBottom();
-                                ui.scroll_offset = 0;
-                                ui.scrolling = false;
-                            }
-                            if (ui.copy_anchor) |anchor| {
-                                try handle.setSelection(anchor, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, ui.copy_rectangle);
-                            }
-                            if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
-                            redraw = true;
-                            continue;
-                        }
-                        const input_now_ms = monotonicMilliseconds();
-                        if (ui.repeatActive(input_now_ms)) {
-                            if (ui.repeat.?.table == .resize and resizeDirection(config, byte) != null) {
-                                if (try resizeFocusedPane(session, self.size, config, byte)) layout_changed = true;
-                                ui.refreshRepeat(input_now_ms);
-                                continue;
-                            }
-                            ui.clearRepeat();
-                        }
-                        if (!ui.prefix_pending) {
-                            if (byte == config.prefix) {
-                                ui.prefix_pending = true;
-                            } else {
-                                // Forward the longest ordinary run as one PTY
-                                // write and one accepted-input event. A paste
-                                // must not become thousands of writes, file
-                                // opens, clock reads, and journal entries.
-                                const start = byte_index - 1;
-                                byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
-                                try writeFocused(session, input[start..byte_index]);
-                            }
-                            continue;
-                        }
-                        ui.prefix_pending = false;
-                        if (byte == config.prefix) {
-                            try writeFocused(session, &.{byte});
-                        } else if (config.detach.matches(byte)) {
-                            try self.clientDisconnected(disconnect_policy == .retain_session);
-                        } else if (config.new_window.matches(byte)) {
-                            var name: [32]u8 = undefined;
-                            const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
-                            const id = createWindow(session, launch_shell, launch_command, size, value, self.sessionId()) catch continue;
-                            try session.selectWindow(id);
-                            layout_changed = true;
-                        } else if (config.next_window.matches(byte)) {
-                            try session.nextWindow(1);
-                            layout_changed = true;
-                        } else if (config.previous_window.matches(byte)) {
-                            try session.nextWindow(-1);
-                            layout_changed = true;
-                        } else if (config.rename_window.matches(byte)) {
-                            ui.renaming = true;
-                            ui.rename_length = 0;
-                            redraw = true;
-                        } else if (config.picker.matches(byte)) {
-                            ui.picker = modal.Picker.init(allocator, session);
-                            redraw = true;
-                        } else if (config.session_details.matches(byte)) {
-                            ui.session_details = true;
-                            redraw = true;
-                        } else if (config.pane_labels.matches(byte)) {
-                            self.activatePaneLabels(monotonicMilliseconds());
-                            redraw = ui.pane_label_count != 0;
-                        } else if (config.scroll_mode.matches(byte)) {
-                            const window = session.active();
-                            const pane = window.panes.get(window.focused_pane orelse continue) orelse continue;
-                            const handle = pane.handle orelse continue;
-                            ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
-                            const cursor = handle.cursor();
-                            ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
-                            ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
-                            ui.copy_anchor = null;
-                            ui.copy_rectangle = false;
-                            handle.clearSelection();
-                            ui.scrolling = true;
-                            redraw = true;
-                        } else if (config.paste.matches(byte)) {
-                            try writeFocused(session, session.paste_buffer.items);
-                        } else if (config.spawnBinding(byte)) |binding| {
-                            const window = session.active();
-                            const pane = window.splitFocused(binding.direction) catch continue;
-                            const handle = pane_mod.Handle.spawnInSession(launch_shell, binding.commandPtr(), binding.cwdPtr(), 1, 1, self.sessionId()) catch {
-                                _ = window.removePane(pane);
-                                continue;
-                            };
-                            window.attachHandle(pane, handle) catch {
-                                var owned = handle;
-                                owned.deinit();
-                                _ = window.removePane(pane);
-                                continue;
-                            };
-                            try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (binding.direction == .vertical) .vertical else .horizontal });
-                            layout_changed = true;
-                        } else if (config.split_vertical.matches(byte) or config.split_horizontal.matches(byte)) {
-                            const window = session.active();
-                            const pane = window.splitFocused(if (config.split_vertical.matches(byte)) .vertical else .horizontal) catch continue;
-                            const handle = pane_mod.Handle.spawnInSession(launch_shell, launch_command, null, 1, 1, self.sessionId()) catch {
-                                _ = window.removePane(pane);
-                                continue;
-                            };
-                            window.attachHandle(pane, handle) catch {
-                                var owned = handle;
-                                owned.deinit();
-                                _ = window.removePane(pane);
-                                continue;
-                            };
-                            try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (config.split_vertical.matches(byte)) .vertical else .horizontal });
-                            layout_changed = true;
-                        } else if (config.focus_next.matches(byte)) {
-                            const window = session.active();
-                            const previous = window.focused_pane;
-                            window.focusNext();
-                            if (window.focused_pane) |pane| if (pane != previous) {
-                                try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
-                                layout_changed = true;
-                            };
-                            redraw = true;
-                        } else if (config.focus_left.matches(byte) or config.focus_down.matches(byte) or config.focus_up.matches(byte) or config.focus_right.matches(byte)) {
-                            const window = session.active();
-                            const previous = window.focused_pane;
-                            const direction: window_mod.Direction = if (config.focus_left.matches(byte)) .left else if (config.focus_down.matches(byte)) .down else if (config.focus_up.matches(byte)) .up else .right;
-                            window.focusDirection(direction);
-                            if (window.focused_pane) |pane| if (pane != previous) {
-                                try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
-                                layout_changed = true;
-                            };
-                            redraw = true;
-                        } else if (resizeDirection(config, byte) != null) {
-                            if (try resizeFocusedPane(session, self.size, config, byte)) layout_changed = true;
-                            ui.startRepeat(.resize, input_now_ms);
-                        } else if (config.close_pane.matches(byte)) {
-                            const window = session.active();
-                            if (window.focused_pane) |pane| {
-                                if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
-                            }
-                            layout_changed = true;
-                        }
-                        if (self.shouldStop() or !attachment_slot.attached()) break;
-                    }
+                    try self.handleInput(&context, input, &effects);
                     // Prefix detach clears the active receive buffer as part
                     // of closing the socket, so only consume a still-live
                     // input envelope.
@@ -1291,7 +1077,7 @@ pub const Server = struct {
             // Input can detach the client, so output readiness from the same
             // poll snapshot is handled afterward and only for a still-current
             // attachment. A socket uses one combined poll entry for both.
-            if (attachment_poll.output) |index| {
+            if (poll_set.attachment.output) |index| {
                 if (attachment_slot.value) |client| {
                     if ((poll_fds.items[index].revents & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
                         try self.clientDisconnected(disconnect_policy == .retain_session);
@@ -1303,56 +1089,11 @@ pub const Server = struct {
                 }
             }
 
-            // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
-            // stay readable and are picked up by the next poll turn.
-            var drain_budget: usize = 256 * 1024;
-            for (poll_fds.items, targets.items) |poll_fd, maybe_target| {
-                if (poll_fd.revents == 0 or drain_budget == 0) continue;
-                const target: PollTarget = maybe_target orelse continue;
-                const window = &(session.windows[target.window] orelse continue);
-                const pane = window.panes.getPtr(target.pane) orelse continue;
-                const handle = pane.handle orelse continue;
-                if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch {};
-                // One bounded VT write per pane per poll turn gives stdin and
-                // other panes a scheduling point even while a command floods us.
-                switch (handle.drain()) {
-                    .bytes => |count| {
-                        drain_budget -= @min(count, drain_budget);
-                        if (target.window == session.active_window) redraw = true;
-                    },
-                    .would_block, .eof, .failed => {},
-                }
-            }
-
-            self.resetClosedPanes();
-            const closed = &self.closed_panes;
-            for (&session.windows, 0..) |*maybe_window, window_index| {
-                if (maybe_window.*) |*window| {
-                    var iterator = window.panes.iterator();
-                    while (iterator.next()) |entry| {
-                        if (entry.value_ptr.handle) |handle| {
-                            if (handle.exited()) try closed.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
-                        }
-                    }
-                }
-            }
-            for (closed.items) |target| {
-                const window = &(session.windows[target.window] orelse continue);
-                if (ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane) ui.scrolling = false;
-                if (window.removePane(target.pane)) {
-                    try session.record(.pane_process_exited, .{ .window = target.window, .pane = target.pane }, .none);
-                    try session.record(.pane_closed, .{ .window = target.window, .pane = target.pane }, .none);
-                }
-                layout_changed = true;
-            }
-            for (&session.windows, 0..) |*maybe_window, index| {
-                if (maybe_window.*) |*window| {
-                    if (window.paneCount() == 0) try session.closeWindow(@intCast(index));
-                }
-            }
+            if (self.drainPanes()) effects.redraw = true;
+            if (try self.reapExitedPanes()) effects.layout_changed = true;
             if (session.openCount() == 0 and !self.delete_requested) break;
-            if (layout_changed) {
-                ui.clearLabels();
+            if (effects.layout_changed) {
+                self.ui.clearLabels();
                 self.notifyLifecycle();
             }
 
@@ -1365,22 +1106,19 @@ pub const Server = struct {
             else
                 self.size;
             const geometry_resized = try self.resize(new_size);
-            if (geometry_resized) {
-                size = self.size;
-                layout_changed = true;
-            }
+            if (geometry_resized) effects.layout_changed = true;
             // A resize prepares the current tree at its new geometry before
             // committing. Other tree mutations still require an ordinary
             // relayout before composing this presentation transaction.
-            if (layout_changed) {
+            if (effects.layout_changed) {
                 if (!geometry_resized) try self.relayout();
-                redraw = true;
+                effects.redraw = true;
+                self.presentation.full_redraw_pending = true;
             }
             // A detached daemon keeps draining PTYs but has no outer terminal to
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
-            if (layout_changed) self.presentation.full_redraw_pending = true;
-            self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or redraw);
+            self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or effects.redraw);
             // A completed socket frame makes room for exactly one following
             // chunk before considering a newer semantic presentation.
             try self.queueOutputChunk();
@@ -1394,16 +1132,7 @@ pub const Server = struct {
             // of queueing stale intermediate scroll states.
             if (session.openCount() != 0 and self.presentationDue()) {
                 const full = self.presentation.full_redraw_pending or attachment_slot.takeRedraw();
-                self.render(
-                    config.pane_active_border,
-                    if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null,
-                    ui.scrolling,
-                    ui.scroll_offset,
-                    if (ui.scrolling) copyCursor(session, ui) else null,
-                    ui.picker,
-                    ui.session_details,
-                    full,
-                ) catch |err| switch (err) {
+                self.render(RenderOptions.fromUi(&config, session, &self.ui, full)) catch |err| switch (err) {
                     error.Backpressure, error.MessageTooLarge => try self.detach(),
                     else => return err,
                 };
@@ -1416,6 +1145,459 @@ pub const Server = struct {
         // must not forge a deletion event; the daemon will retain it. Explicit
         // deletion and last-window shutdown emit this event.
         if (session.openCount() == 0 and !self.delete_requested) try session.record(.session_deleted, .{}, .none);
+    }
+
+    /// Poll-set indices for one loop turn. Pane PTY entries carry a
+    /// `PollTarget`; the listener, pending handshake, and client carry null.
+    const PollSet = struct {
+        listener: ?usize,
+        pending: ?usize,
+        attachment: AttachmentPoll,
+    };
+
+    fn buildPollSet(self: *Server, listener: ?*transport.Listener) !PollSet {
+        const allocator = self.allocator;
+        self.resetPollSet();
+        const poll_fds = &self.poll_fds;
+        const targets = &self.poll_targets;
+        const listener_index: ?usize = if (listener) |value| index: {
+            try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
+            try targets.append(allocator, null);
+            break :index poll_fds.items.len - 1;
+        } else null;
+        const pending_index: ?usize = if (self.pending_attachment) |pending| index: {
+            try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLIN, .revents = 0 });
+            try targets.append(allocator, null);
+            break :index poll_fds.items.len - 1;
+        } else null;
+        const attachment_poll = try self.registerAttachmentPoll();
+        for (&self.session.windows, 0..) |*maybe_window, window_index| {
+            if (maybe_window.*) |*window| {
+                var iterator = window.panes.iterator();
+                while (iterator.next()) |entry| {
+                    const handle = entry.value_ptr.handle orelse continue;
+                    const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
+                    try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = events, .revents = 0 });
+                    try targets.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                }
+            }
+        }
+        return .{ .listener = listener_index, .pending = pending_index, .attachment = attachment_poll };
+    }
+
+    /// Accepts a new candidate, advances an in-progress handshake, and expires
+    /// a stalled one. Failures are tolerated and recorded in diagnostics.
+    fn serviceListener(self: *Server, listener: ?*transport.Listener, poll_set: PollSet) void {
+        const poll_fds = self.poll_fds.items;
+        if (poll_set.listener) |index| {
+            if ((poll_fds[index].revents & c.POLLIN) != 0) {
+                _ = self.acceptPending(listener.?) catch |err| self.diagnostics.handshake.record(err);
+            }
+        }
+        if (poll_set.pending) |index| {
+            if ((poll_fds[index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                _ = self.advanceHandshake() catch |err| self.diagnostics.handshake.record(err);
+            }
+        }
+        _ = self.expirePendingHandshake(monotonicMilliseconds());
+    }
+
+    /// Flushes pending pane input and drains ready PTY output under a shared
+    /// byte budget. Returns true when the active window produced output.
+    fn drainPanes(self: *Server) bool {
+        var redraw = false;
+        // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
+        // stay readable and are picked up by the next poll turn.
+        var drain_budget: usize = 256 * 1024;
+        for (self.poll_fds.items, self.poll_targets.items) |poll_fd, maybe_target| {
+            if (poll_fd.revents == 0 or drain_budget == 0) continue;
+            const target: PollTarget = maybe_target orelse continue;
+            const window = &(self.session.windows[target.window] orelse continue);
+            const pane = window.panes.getPtr(target.pane) orelse continue;
+            const handle = pane.handle orelse continue;
+            if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch |err| self.diagnostics.pane_input.record(err);
+            // One bounded VT write per pane per poll turn gives stdin and
+            // other panes a scheduling point even while a command floods us.
+            switch (handle.drain()) {
+                .bytes => |count| {
+                    drain_budget -= @min(count, drain_budget);
+                    if (target.window == self.session.active_window) redraw = true;
+                },
+                .would_block, .eof, .failed => {},
+            }
+        }
+        return redraw;
+    }
+
+    /// Removes panes whose process exited and closes windows left empty.
+    /// Returns true when the tree changed.
+    fn reapExitedPanes(self: *Server) !bool {
+        const session = &self.session;
+        var layout_changed = false;
+        self.resetClosedPanes();
+        const closed = &self.closed_panes;
+        for (&session.windows, 0..) |*maybe_window, window_index| {
+            if (maybe_window.*) |*window| {
+                var iterator = window.panes.iterator();
+                while (iterator.next()) |entry| {
+                    if (entry.value_ptr.handle) |handle| {
+                        if (handle.exited()) try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                    }
+                }
+            }
+        }
+        for (closed.items) |target| {
+            const window = &(session.windows[target.window] orelse continue);
+            if (self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane) self.ui.scrolling = false;
+            if (window.removePane(target.pane)) {
+                try session.record(.pane_process_exited, .{ .window = target.window, .pane = target.pane }, .none);
+                try session.record(.pane_closed, .{ .window = target.window, .pane = target.pane }, .none);
+            }
+            layout_changed = true;
+        }
+        for (&session.windows, 0..) |*maybe_window, index| {
+            if (maybe_window.*) |*window| {
+                if (window.paneCount() == 0) try session.closeWindow(@intCast(index));
+            }
+        }
+        return layout_changed;
+    }
+
+    // ------------------------------------------------------------------
+    // Client input
+    //
+    // Input is dispatched through exactly one active mode per byte, in the
+    // order below. Every mode handler owns its byte completely: it either
+    // consumes it or forwards it to the focused pane, and reports what the
+    // loop must do afterward through `InputEffects`.
+    // ------------------------------------------------------------------
+
+    /// Run-scoped values every input handler needs. `config` is loaded once
+    /// per `runWithListener`, never per byte or per frame.
+    pub const InputContext = struct {
+        config: *const config_mod.Config,
+        shell: [*:0]const u8,
+        command: ?[*:0]const u8,
+        disconnect_policy: DisconnectPolicy,
+    };
+
+    /// What the loop must do after a batch of input. Handlers only ever set
+    /// flags; the loop decides when to relayout and present.
+    pub const InputEffects = struct {
+        redraw: bool = false,
+        layout_changed: bool = false,
+    };
+
+    /// Dispatches one client read. Stops early when the client detached or the
+    /// server was asked to stop, leaving the rest of the batch unread.
+    pub fn handleInput(self: *Server, context: *const InputContext, input: []const u8, effects: *InputEffects) !void {
+        const config = context.config;
+        var byte_index: usize = 0;
+        while (byte_index < input.len) {
+            const byte = input[byte_index];
+            byte_index += 1;
+            const now_ms = monotonicMilliseconds();
+            if (self.ui.labelsActive(now_ms)) {
+                try self.handleLabelByte(config, byte, effects);
+            } else if (self.ui.picker != null) {
+                try self.handlePickerByte(config, byte, effects);
+            } else if (self.ui.session_details) {
+                self.handleSessionDetailsByte(config, byte, effects);
+            } else if (self.ui.renaming) {
+                try self.handleRenameByte(config, byte, effects);
+            } else if (self.ui.scrolling) {
+                try self.handleCopyModeByte(config, byte, effects);
+            } else if (try self.handleRepeatByte(config, byte, now_ms, effects)) {
+                // Consumed by an active repeat table.
+            } else if (!self.ui.prefix_pending) {
+                if (byte == config.prefix) {
+                    self.ui.prefix_pending = true;
+                } else {
+                    // Forward the longest ordinary run as one PTY write and
+                    // one accepted-input event. A paste must not become
+                    // thousands of writes, file opens, clock reads, and
+                    // journal entries.
+                    const start = byte_index - 1;
+                    byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
+                    try writeFocused(&self.session, input[start..byte_index]);
+                }
+            } else {
+                self.ui.prefix_pending = false;
+                try self.handlePrefixCommand(context, byte, now_ms, effects);
+                if (self.shouldStop() or !self.attachment.attached()) break;
+            }
+        }
+    }
+
+    /// Pane labels: a bound key focuses its pane; any other key dismisses the
+    /// labels and, unless it is the cancel binding, reaches the focused pane.
+    fn handleLabelByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
+        const session = &self.session;
+        const selected = self.ui.labelPane(byte);
+        self.ui.clearLabels();
+        if (selected) |pane_id| {
+            const window = session.active();
+            if (window.panes.contains(pane_id)) {
+                const previous = window.focused_pane;
+                window.focused_pane = pane_id;
+                if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
+            }
+        } else if (!config.matches(.pane_label_cancel, byte)) {
+            try writeFocused(session, &.{byte});
+        }
+        effects.redraw = true;
+    }
+
+    fn handlePickerByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
+        const session = &self.session;
+        const picker = &self.ui.picker.?;
+        if (config.matches(.picker_cancel, byte)) {
+            picker.deinit();
+            self.ui.picker = null;
+        } else if (config.matches(.picker_select, byte)) {
+            if (picker.selectedId()) |id| {
+                try session.selectWindow(id);
+                picker.deinit();
+                self.ui.picker = null;
+                effects.layout_changed = true;
+            }
+        } else if (config.matches(.picker_backspace, byte)) {
+            picker.backspace(session);
+        } else if (config.matches(.picker_next, byte)) {
+            picker.move(1);
+        } else if (config.matches(.picker_previous, byte)) {
+            picker.move(-1);
+        } else if (isPrintable(byte)) picker.append(byte, session) catch {};
+        effects.redraw = true;
+    }
+
+    fn handleSessionDetailsByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) void {
+        if (byte == config.prefix or config.matches(.session_details, byte) or config.matches(.picker_cancel, byte)) self.ui.session_details = false;
+        effects.redraw = true;
+    }
+
+    fn handleRenameByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
+        const ui = &self.ui;
+        if (config.matches(.rename_accept, byte)) {
+            try setWindowName(&self.session, ui.rename_buffer[0..ui.rename_length]);
+            ui.renaming = false;
+            // A checkpoint records window names as mux metadata.
+            effects.layout_changed = true;
+        } else if (config.matches(.rename_cancel, byte)) {
+            ui.renaming = false;
+        } else if (config.matches(.rename_backspace, byte) and ui.rename_length > 0) {
+            ui.rename_length -= 1;
+        } else if (isPrintable(byte) and ui.rename_length < ui.rename_buffer.len - 1) {
+            ui.rename_buffer[ui.rename_length] = byte;
+            ui.rename_length += 1;
+        }
+        effects.redraw = true;
+    }
+
+    /// Copy mode owns a logical cursor inside the focused pane's viewport and
+    /// scrolls the pane's history when the cursor would leave it.
+    fn handleCopyModeByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
+        const session = &self.session;
+        const ui = &self.ui;
+        const window = session.active();
+        const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+        const handle = pane.handle orelse return;
+        const previous_offset = ui.scroll_offset;
+        const height = pane.rect.height;
+        const width = pane.rect.width;
+        if (config.matches(.scroll_select, byte)) {
+            handle.clearSelection();
+            ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+            ui.copy_rectangle = false;
+        } else if (config.matches(.scroll_select_line, byte)) {
+            handle.clearSelection();
+            ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
+            ui.copy_cursor_x = @intCast(width -| 1);
+            ui.copy_rectangle = false;
+        } else if (config.matches(.scroll_select_rectangle, byte)) {
+            if (ui.copy_anchor != null) ui.copy_rectangle = !ui.copy_rectangle;
+        } else if (config.matches(.scroll_yank, byte)) {
+            if (ui.copy_anchor != null) {
+                const copied = try handle.copySelection(self.allocator);
+                defer self.allocator.free(copied);
+                try session.replacePasteBuffer(copied);
+                ui.copy_anchor = null;
+                ui.copy_rectangle = false;
+                handle.clearSelection();
+            }
+        } else if (config.matches(.scroll_clear_selection, byte)) {
+            ui.copy_anchor = null;
+            ui.copy_rectangle = false;
+            handle.clearSelection();
+        } else if (config.matches(.scroll_half_up, byte)) {
+            const amount: u16 = @intCast(@max(1, height / 2));
+            if (ui.copy_cursor_y < amount) ui.scroll_offset = handle.scroll(-@as(i64, @intCast(amount - ui.copy_cursor_y))) else ui.copy_cursor_y -= amount;
+        } else if (config.matches(.scroll_half_down, byte)) {
+            const amount: u16 = @intCast(@max(1, height / 2));
+            if (ui.copy_cursor_y + amount >= height) ui.scroll_offset = handle.scroll(@intCast(ui.copy_cursor_y + amount - (height - 1))) else ui.copy_cursor_y += amount;
+        } else if (config.matches(.scroll_up, byte)) {
+            if (ui.copy_cursor_y == 0) ui.scroll_offset = handle.scroll(-1) else ui.copy_cursor_y -= 1;
+        } else if (config.matches(.scroll_down, byte)) {
+            if (ui.copy_cursor_y + 1 >= height) ui.scroll_offset = handle.scroll(1) else ui.copy_cursor_y += 1;
+        } else if (config.matches(.scroll_left, byte) and ui.copy_cursor_x > 0) {
+            ui.copy_cursor_x -= 1;
+        } else if (config.matches(.scroll_right, byte) and ui.copy_cursor_x + 1 < width) {
+            ui.copy_cursor_x += 1;
+        } else if (config.matches(.scroll_line_start, byte)) {
+            ui.copy_cursor_x = 0;
+        } else if (config.matches(.scroll_line_end, byte) and width != 0) {
+            ui.copy_cursor_x = @intCast(width - 1);
+        } else if (config.matches(.scroll_history_top, byte)) {
+            ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
+            ui.copy_cursor_y = 0;
+        } else if (config.matches(.scroll_history_bottom, byte)) {
+            handle.scrollBottom();
+            ui.scroll_offset = 0;
+            ui.copy_cursor_y = @intCast(height -| 1);
+        } else if (config.matches(.scroll_cancel, byte)) {
+            handle.clearSelection();
+            ui.copy_anchor = null;
+            ui.copy_rectangle = false;
+            handle.scrollBottom();
+            ui.scroll_offset = 0;
+            ui.scrolling = false;
+        }
+        if (ui.copy_anchor) |anchor| {
+            try handle.setSelection(anchor, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, ui.copy_rectangle);
+        }
+        if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
+        effects.redraw = true;
+    }
+
+    /// A repeat table lets the key that follows a prefix command be pressed
+    /// again without the prefix. Returns true when the byte was consumed.
+    fn handleRepeatByte(self: *Server, config: *const config_mod.Config, byte: u8, now_ms: u64, effects: *InputEffects) !bool {
+        if (!self.ui.repeatActive(now_ms)) return false;
+        if (self.ui.repeat.?.table == .resize and resizeDirection(config.*, byte) != null) {
+            if (try resizeFocusedPane(&self.session, self.size, config.*, byte)) effects.layout_changed = true;
+            self.ui.refreshRepeat(now_ms);
+            return true;
+        }
+        self.ui.clearRepeat();
+        return false;
+    }
+
+    /// The byte following the prefix key.
+    fn handlePrefixCommand(self: *Server, context: *const InputContext, byte: u8, now_ms: u64, effects: *InputEffects) !void {
+        const config = context.config;
+        const session = &self.session;
+        const ui = &self.ui;
+        if (byte == config.prefix) {
+            try writeFocused(session, &.{byte});
+        } else if (config.matches(.detach, byte)) {
+            try self.clientDisconnected(context.disconnect_policy == .retain_session);
+        } else if (config.matches(.new_window, byte)) {
+            var name: [32]u8 = undefined;
+            const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
+            const id = createWindow(session, context.shell, context.command, self.size, value, self.sessionId()) catch |err| {
+                self.diagnostics.spawn.record(err);
+                return;
+            };
+            try session.selectWindow(id);
+            effects.layout_changed = true;
+        } else if (config.matches(.next_window, byte)) {
+            try session.nextWindow(1);
+            effects.layout_changed = true;
+        } else if (config.matches(.previous_window, byte)) {
+            try session.nextWindow(-1);
+            effects.layout_changed = true;
+        } else if (config.matches(.rename_window, byte)) {
+            ui.renaming = true;
+            ui.rename_length = 0;
+            effects.redraw = true;
+        } else if (config.matches(.picker, byte)) {
+            ui.picker = modal.Picker.init(self.allocator, session);
+            effects.redraw = true;
+        } else if (config.matches(.session_details, byte)) {
+            ui.session_details = true;
+            effects.redraw = true;
+        } else if (config.matches(.pane_labels, byte)) {
+            self.activatePaneLabels(now_ms);
+            effects.redraw = ui.pane_label_count != 0;
+        } else if (config.matches(.scroll_mode, byte)) {
+            const window = session.active();
+            const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+            const handle = pane.handle orelse return;
+            ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
+            const cursor = handle.cursor();
+            ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
+            ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
+            ui.copy_anchor = null;
+            ui.copy_rectangle = false;
+            handle.clearSelection();
+            ui.scrolling = true;
+            effects.redraw = true;
+        } else if (config.matches(.paste, byte)) {
+            try writeFocused(session, session.paste_buffer.items);
+        } else if (config.spawnBinding(byte)) |binding| {
+            if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
+        } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
+            const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
+            if (try self.splitFocusedPane(context, direction, context.command, null)) effects.layout_changed = true;
+        } else if (config.matches(.focus_next, byte)) {
+            const window = session.active();
+            const previous = window.focused_pane;
+            window.focusNext();
+            try self.recordFocusChange(previous, effects);
+            effects.redraw = true;
+        } else if (config.matches(.focus_left, byte) or config.matches(.focus_down, byte) or config.matches(.focus_up, byte) or config.matches(.focus_right, byte)) {
+            const window = session.active();
+            const previous = window.focused_pane;
+            const direction: window_mod.Direction = if (config.matches(.focus_left, byte)) .left else if (config.matches(.focus_down, byte)) .down else if (config.matches(.focus_up, byte)) .up else .right;
+            window.focusDirection(direction);
+            try self.recordFocusChange(previous, effects);
+            effects.redraw = true;
+        } else if (resizeDirection(config.*, byte) != null) {
+            if (try resizeFocusedPane(session, self.size, config.*, byte)) effects.layout_changed = true;
+            ui.startRepeat(.resize, now_ms);
+        } else if (config.matches(.close_pane, byte)) {
+            const window = session.active();
+            if (window.focused_pane) |pane| {
+                if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
+            }
+            effects.layout_changed = true;
+        }
+    }
+
+    fn recordFocusChange(self: *Server, previous: ?layout.PaneId, effects: *InputEffects) !void {
+        const session = &self.session;
+        const window = session.active();
+        const pane = window.focused_pane orelse return;
+        if (pane == previous) return;
+        try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+        effects.layout_changed = true;
+    }
+
+    /// Splits the focused pane and gives the new pane its own process. A
+    /// failed spawn or attach rolls the split back and is tolerated: the
+    /// session keeps running and the failure is recorded in diagnostics.
+    /// Returns true when the tree changed.
+    fn splitFocusedPane(self: *Server, context: *const InputContext, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
+        const session = &self.session;
+        const window = session.active();
+        const pane = window.splitFocused(direction) catch |err| {
+            self.diagnostics.spawn.record(err);
+            return false;
+        };
+        const handle = pane_mod.Handle.spawnInSession(context.shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
+            _ = window.removePane(pane);
+            self.diagnostics.spawn.record(err);
+            return false;
+        };
+        window.attachHandle(pane, handle) catch |err| {
+            var owned = handle;
+            owned.deinit();
+            _ = window.removePane(pane);
+            self.diagnostics.spawn.record(err);
+            return false;
+        };
+        try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (direction == .vertical) .vertical else .horizontal });
+        return true;
     }
 
     fn spawnMissingPanes(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8) !void {
@@ -1452,10 +1634,10 @@ fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.Cop
 }
 
 fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
-    if (config.resize_left.matches(byte)) return .left;
-    if (config.resize_down.matches(byte)) return .down;
-    if (config.resize_up.matches(byte)) return .up;
-    if (config.resize_right.matches(byte)) return .right;
+    if (config.matches(.resize_left, byte)) return .left;
+    if (config.matches(.resize_down, byte)) return .down;
+    if (config.matches(.resize_up, byte)) return .up;
+    if (config.matches(.resize_right, byte)) return .right;
     return null;
 }
 
@@ -1465,6 +1647,10 @@ fn resizeFocusedPane(session: *session_mod.Session, size: attachment.Size, confi
     if (!window.resizeFocused(direction, .{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, pane_resize_step)) return false;
     try session.record(.pane_resized, .{ .window = session.active_window, .pane = window.focused_pane }, .none);
     return true;
+}
+
+fn isPrintable(byte: u8) bool {
+    return byte >= 0x20 and byte < 0x7f;
 }
 
 fn ordinaryInputEnd(input: []const u8, start: usize, prefix: u8) usize {
@@ -1990,4 +2176,126 @@ test "server retains session state while replacing its sole attachment" {
     try std.testing.expectEqual(@as(c_int, 4), server.attachment.value.?.output_fd);
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
     try std.testing.expectEqual(@as(u16, 40), server.size.rows);
+}
+
+test "diagnostics count tolerated failures and retain the latest error" {
+    var diagnostics = Diagnostics{};
+    try std.testing.expect(!diagnostics.any());
+    diagnostics.handshake.record(error.First);
+    diagnostics.handshake.record(error.Second);
+    try std.testing.expect(diagnostics.any());
+    try std.testing.expectEqual(@as(u32, 2), diagnostics.handshake.count);
+    try std.testing.expectEqual(error.Second, diagnostics.handshake.last_error.?);
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.pane_input.count);
+}
+
+/// Input-dispatch tests drive `handleInput` directly with a real shell pane,
+/// but no attached terminal and no poll loop.
+fn testInputServer(shell: [*:0]const u8) !Server {
+    var server = try Server.init(std.testing.allocator, .{
+        .input_fd = 0,
+        .output_fd = 1,
+        .resize_fd = 0,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    errdefer server.deinit();
+    const window_id = try createWindow(&server.session, shell, null, server.size, "main", null);
+    try server.session.selectWindow(window_id);
+    try server.relayout();
+    return server;
+}
+
+test "prefix commands open and dismiss modals and rename the window" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+
+    // Prefix then `?` opens session details; any bound key dismisses it.
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, &.{ config.prefix, '?' }, &effects);
+    try std.testing.expect(server.ui.session_details);
+    try std.testing.expect(effects.redraw);
+    try std.testing.expect(!effects.layout_changed);
+    effects = .{};
+    try server.handleInput(&context, "q", &effects);
+    try std.testing.expect(!server.ui.session_details);
+
+    // Prefix then `,` starts a rename; typed bytes accumulate, enter commits
+    // and marks the tree changed so the checkpoint records the new name.
+    effects = .{};
+    try server.handleInput(&context, &.{ config.prefix, ',' }, &effects);
+    try std.testing.expect(server.ui.renaming);
+    try server.handleInput(&context, "work\r", &effects);
+    try std.testing.expect(!server.ui.renaming);
+    try std.testing.expect(effects.layout_changed);
+    try std.testing.expectEqualStrings("work", server.session.active().nameSlice());
+
+    // A bare prefix only arms the next byte.
+    effects = .{};
+    try server.handleInput(&context, &.{config.prefix}, &effects);
+    try std.testing.expect(server.ui.prefix_pending);
+    try std.testing.expect(!effects.redraw);
+}
+
+test "prefix split creates a pane with its own process and prefix close removes it" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
+    try std.testing.expect(effects.layout_changed);
+    const window = server.session.active();
+    try std.testing.expectEqual(@as(usize, 2), window.paneCount());
+    var panes = window.panes.iterator();
+    while (panes.next()) |entry| try std.testing.expect(entry.value_ptr.handle != null);
+    try std.testing.expectEqual(@as(u32, 0), server.diagnostics.spawn.count);
+
+    effects = .{};
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.close_pane).keys[0] }, &effects);
+    try std.testing.expect(effects.layout_changed);
+    try std.testing.expectEqual(@as(usize, 1), window.paneCount());
+}
+
+test "failed split leaves the tree unchanged and records a diagnostic" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+
+    // Without a focused pane there is nothing to split. The command is
+    // tolerated: no tree change, no error escapes, and the failure is visible.
+    const window = server.session.active();
+    const focused = window.focused_pane;
+    window.focused_pane = null;
+    defer window.focused_pane = focused;
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expectEqual(@as(usize, 1), window.paneCount());
+    try std.testing.expectEqual(@as(u32, 1), server.diagnostics.spawn.count);
+    try std.testing.expectEqual(error.NoFocusedPane, server.diagnostics.spawn.last_error.?);
+}
+
+test "ordinary input reaches the focused pane as one batch and records one event" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+
+    const before = server.session.journal.events.items.len;
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, "echo hi", &effects);
+    const events = server.session.journal.events.items[before..];
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
+    try std.testing.expectEqual(@as(usize, 7), events[0].detail.bytes);
+    try std.testing.expect(!effects.redraw);
+    try std.testing.expect(!effects.layout_changed);
 }

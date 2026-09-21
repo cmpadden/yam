@@ -8,7 +8,7 @@ pub const PaneId = window_mod.PaneId;
 pub const MaxWindows = 16;
 pub const MaxPasteBytes = 1024 * 1024;
 
-/// A Yam session owns an ordered list of windows and a binary split layout
+/// A yam session owns an ordered list of windows and a binary split layout
 /// tree per window. This mirrors the eventual runtime ownership model: a
 /// session contains windows, each window contains panes.
 pub const Session = struct {
