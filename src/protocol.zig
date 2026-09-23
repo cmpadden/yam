@@ -16,6 +16,8 @@ pub const Tag = enum(u8) {
     accepted = 7,
     rejected = 8,
     output = 9,
+    control = 10,
+    control_result = 11,
 };
 
 /// Each message has a fixed six-byte little-endian envelope. Length excludes
@@ -58,6 +60,57 @@ pub const Resize = extern struct {
     pub fn valid(self: Resize) bool {
         return self.columns_le >= 3 and self.rows_le != 0;
     }
+};
+
+/// Local daemon-control requests are separate from terminal attachments: they
+/// never consume the one presentation slot. The first operation is deliberately
+/// small; later requests extend this closed vocabulary rather than accepting
+/// synthetic prefix input as an API.
+pub const Control = extern struct {
+    pub const version: u8 = 1;
+    pub const Operation = enum(u8) {
+        split = 1,
+        window_create = 2,
+        window_select = 3,
+        window_rename = 4,
+        window_close = 5,
+        pane_send_keys = 6,
+        window_list = 7,
+        pane_focus = 8,
+    };
+    pub const Direction = enum(u8) { horizontal = 0, vertical = 1 };
+
+    version_: u8,
+    operation: u8,
+    direction: u8,
+    reserved: u8 = 0,
+
+    pub fn split(direction: Direction) Control {
+        return .{ .version_ = Control.version, .operation = @intFromEnum(Operation.split), .direction = @intFromEnum(direction) };
+    }
+
+    pub fn directionValue(self: Control) ?Direction {
+        return std.enums.fromInt(Direction, self.direction);
+    }
+
+    pub fn operationValue(self: Control) ?Operation {
+        return std.enums.fromInt(Operation, self.operation);
+    }
+
+    pub fn valid(self: Control) bool {
+        const operation = self.operationValue() orelse return false;
+        return self.version_ == Control.version and self.reserved == 0 and (operation != .split or self.directionValue() != null);
+    }
+};
+
+/// A successful control result carries stable yam identities. The CLI derives
+/// its versioned line-oriented machine output from this one wire value.
+pub const ControlResult = extern struct {
+    version_: u8 = Control.version,
+    operation: u8,
+    reserved: u16 = 0,
+    window_id: u16,
+    pane_id: u32,
 };
 
 fn appendHeader(header: Header, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
@@ -103,6 +156,24 @@ pub fn consume(source: *std.ArrayListUnmanaged(u8), message: Decoded) void {
     const count = Header.bytes_len + message.payload.len;
     std.mem.copyForwards(u8, source.items[0 .. source.items.len - count], source.items[count..]);
     source.items.len -= count;
+}
+
+test "control request and result are fixed, versioned envelopes" {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try encodeFixed(Control, .control, Control.split(.vertical), &bytes, std.testing.allocator);
+    const request = (try decode(&bytes)).?;
+    try std.testing.expectEqual(Tag.control, request.tag);
+    try std.testing.expect(std.mem.bytesAsValue(Control, request.payload).*.valid());
+    consume(&bytes, request);
+
+    const result = ControlResult{ .operation = @intFromEnum(Control.Operation.split), .window_id = 2, .pane_id = 9 };
+    try encodeFixed(ControlResult, .control_result, result, &bytes, std.testing.allocator);
+    const response = (try decode(&bytes)).?;
+    try std.testing.expectEqual(Tag.control_result, response.tag);
+    const decoded = std.mem.bytesAsValue(ControlResult, response.payload).*;
+    try std.testing.expectEqual(@as(u16, 2), decoded.window_id);
+    try std.testing.expectEqual(@as(u32, 9), decoded.pane_id);
 }
 
 test "protocol retains partial envelope and decodes attach" {

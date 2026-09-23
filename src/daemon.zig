@@ -1,5 +1,6 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
+const client_mod = @import("client.zig");
 const checkpoint = @import("checkpoint.zig");
 const registry = @import("registry.zig");
 const durability = @import("durability.zig");
@@ -390,6 +391,22 @@ test "daemon socket client can detach and reattach the retained session" {
     try std.testing.expect(daemon.server.attachment.attached());
     try std.testing.expectEqual(@as(usize, 1), daemon.server.session.openCount());
     try std.testing.expectEqual(@as(u16, 120), daemon.server.size.columns);
+}
+
+test "daemon control split works while detached and returns the created pane" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const shell = "/bin/sh";
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
+    const result = try client_mod.requestSplit(daemon.paths.socketPath().ptr, .vertical);
+    try std.testing.expectEqual(@as(u16, 0), result.window_id);
+    try std.testing.expectEqual(@as(u32, 1), result.pane_id);
+    try std.testing.expectEqual(@as(usize, 2), daemon.server.session.active().paneCount());
+    const events = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(events);
+    try std.testing.expect(std.mem.indexOf(u8, events, "\tpane_split\t0\t1\tsplit:vertical\n") != null);
 }
 
 test "live daemon poll loop accepts, detaches, and reattaches socket clients" {

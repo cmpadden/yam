@@ -19,6 +19,53 @@ const max_pending_output_bytes: usize = 64 * 1024;
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
 /// exclusively in the daemon.
+pub fn requestSplit(socket_path: [*:0]const u8, direction: protocol.Control.Direction) !protocol.ControlResult {
+    return requestControl(socket_path, protocol.Control.split(direction), "");
+}
+
+pub fn requestControl(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8) !protocol.ControlResult {
+    var connection = try transport.Connection.connect(socket_path);
+    defer connection.deinit();
+    if (!connection.isSameUser()) return error.ForeignSession;
+    var outgoing: std.ArrayListUnmanaged(u8) = .empty;
+    defer outgoing.deinit(std.heap.c_allocator);
+    var request_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer request_bytes.deinit(std.heap.c_allocator);
+    try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&request));
+    try request_bytes.appendSlice(std.heap.c_allocator, payload);
+    try protocol.encodeBytes(.control, request_bytes.items, &outgoing, std.heap.c_allocator);
+    if ((try connection.write(outgoing.items)) != outgoing.items.len) return error.TransportBackpressure;
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(std.heap.c_allocator);
+    var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
+    if (c.poll(&poll_fd, 1, 5_000) <= 0) return error.ControlTimeout;
+    _ = try connection.readInto(&received, std.heap.c_allocator);
+    const message = try protocol.decode(&received) orelse return error.IncompleteControlResult;
+    if (message.tag != .control_result or message.payload.len != @sizeOf(protocol.ControlResult)) return error.ControlRejected;
+    const result = std.mem.bytesAsValue(protocol.ControlResult, message.payload).*;
+    if (result.version_ != protocol.Control.version or result.operation != request.operation) return error.IncompatibleProtocol;
+    return result;
+}
+
+pub fn requestWindowList(socket_path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+    var connection = try transport.Connection.connect(socket_path);
+    defer connection.deinit();
+    if (!connection.isSameUser()) return error.ForeignSession;
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.window_list), .direction = 0 };
+    var outgoing: std.ArrayListUnmanaged(u8) = .empty;
+    defer outgoing.deinit(allocator);
+    try protocol.encodeBytes(.control, std.mem.asBytes(&request), &outgoing, allocator);
+    if ((try connection.write(outgoing.items)) != outgoing.items.len) return error.TransportBackpressure;
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(allocator);
+    var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
+    if (c.poll(&poll_fd, 1, 5_000) <= 0) return error.ControlTimeout;
+    _ = try connection.readInto(&received, allocator);
+    const message = try protocol.decode(&received) orelse return error.IncompleteControlResult;
+    if (message.tag != .control_result) return error.ControlRejected;
+    return allocator.dupe(u8, message.payload);
+}
+
 pub fn requestDelete(socket_path: [*:0]const u8) !void {
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();

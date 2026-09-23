@@ -307,6 +307,11 @@ pub const Server = struct {
     /// In-process sessions leave this null and explicitly clear any inherited
     /// value in the child.
     session_id: ?[transport.SessionId.length + 1]u8 = null,
+    /// Launch defaults are initialized for the daemon run and reused by
+    /// control requests, so a script observes the same spawn policy as a
+    /// prefix binding.
+    launch_shell: ?[*:0]const u8 = null,
+    launch_command: ?[*:0]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, initial_attachment: attachment.Attachment) !Server {
         var value = try initDetached(allocator, initial_attachment.size);
@@ -489,7 +494,7 @@ pub const Server = struct {
         var owned = self.pending_attachment.?;
         self.pending_attachment = null;
         defer owned.received.deinit(self.allocator);
-        if (message.tag != .ping and (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid())) {
+        if (message.tag != .ping and message.tag != .control and (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid())) {
             reject(&owned.connection, self.allocator);
             owned.connection.deinit();
             return error.InvalidAttach;
@@ -506,6 +511,21 @@ pub const Server = struct {
             reject(&owned.connection, self.allocator);
             owned.connection.deinit();
             return error.InvalidMessage;
+        }
+        if (message.tag == .control and message.payload.len >= @sizeOf(protocol.Control)) {
+            const request = std.mem.bytesAsValue(protocol.Control, message.payload[0..@sizeOf(protocol.Control)]).*;
+            if (!request.valid() or self.controlShell() == null) {
+                reject(&owned.connection, self.allocator);
+                owned.connection.deinit();
+                return error.InvalidControl;
+            }
+            self.handleControl(&owned.connection, request, message.payload[@sizeOf(protocol.Control)..]) catch {
+                reject(&owned.connection, self.allocator);
+                owned.connection.deinit();
+                return error.InvalidControl;
+            };
+            owned.connection.deinit();
+            return false;
         }
         try self.attachHandshake(owned.connection, message);
         return true;
@@ -638,6 +658,71 @@ pub const Server = struct {
     /// Closes all windows, which destroys their panes and terminates pane
     /// process groups through the existing Pane deinitializer. The listener
     /// performs final socket/registry cleanup after observing this flag.
+    fn controlShell(self: *const Server) ?[*:0]const u8 {
+        return self.launch_shell;
+    }
+
+    /// Executes a bounded daemon control request without acquiring a terminal
+    /// attachment. State changes use the same split operation and journal path
+    /// as their interactive binding counterparts.
+    fn handleControl(self: *Server, connection: *transport.Connection, request: protocol.Control, payload: []const u8) !void {
+        const shell = self.controlShell() orelse return error.ControlUnavailable;
+        const operation = request.operationValue() orelse return error.InvalidControl;
+        if (operation == .window_list) {
+            if (payload.len != 0) return error.InvalidControl;
+            var reply: std.ArrayListUnmanaged(u8) = .empty;
+            defer reply.deinit(self.allocator);
+            for (0..self.session.order_len) |position| {
+                const id = self.session.order[position];
+                const window = self.session.windows[id].?;
+                var line: [128]u8 = undefined;
+                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "window_id={d}\tname={s}\tpanes={d}\tfocused={d}\n", .{ id, window.nameSlice(), window.paneCount(), @intFromBool(id == self.session.active_window) }));
+                var pane_ids: [256]layout.PaneId = undefined;
+                var pane_count: usize = 0;
+                var panes = window.panes.keyIterator();
+                while (panes.next()) |pane_id| {
+                    pane_ids[pane_count] = pane_id.*;
+                    pane_count += 1;
+                }
+                std.mem.sort(layout.PaneId, pane_ids[0..pane_count], {}, comptime std.sort.asc(layout.PaneId));
+                for (pane_ids[0..pane_count]) |pane_id| {
+                    try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "  pane_id={d}\twindow_id={d}\tfocused={d}\n", .{ pane_id, id, @intFromBool(window.focused_pane == pane_id) }));
+                }
+            }
+            var framed: std.ArrayListUnmanaged(u8) = .empty;
+            defer framed.deinit(self.allocator);
+            try protocol.encodeBytes(.control_result, reply.items, &framed, self.allocator);
+            if ((try connection.write(framed.items)) != framed.items.len) return error.ControlBackpressure;
+            return;
+        }
+        const intent: Intent = switch (operation) {
+            .split => value: {
+                if (payload.len != 0) return error.InvalidControl;
+                break :value .{ .split = switch (request.directionValue() orelse return error.InvalidControl) {
+                    .horizontal => .horizontal,
+                    .vertical => .vertical,
+                } };
+            },
+            .window_create => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_create = payload },
+            .window_select => if (payload.len != 2) return error.InvalidControl else .{ .window_select = std.mem.readInt(u16, payload[0..2], .little) },
+            .window_rename => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_rename = payload },
+            .window_close => if (payload.len != 0) return error.InvalidControl else .window_close,
+            .pane_send_keys => if (payload.len == 0) return error.InvalidControl else .{ .pane_send_keys = payload },
+            .pane_focus => if (payload.len != 4) return error.InvalidControl else .{ .pane_focus = std.mem.readInt(u32, payload[0..4], .little) },
+            .window_list => unreachable,
+        };
+        const result_value = try self.executeIntent(shell, self.launch_command, intent);
+        try self.relayout();
+        self.presentation.frame_dirty = self.attachment.attached();
+        self.presentation.full_redraw_pending = self.attachment.attached();
+        self.notifyLifecycle();
+        var reply: std.ArrayListUnmanaged(u8) = .empty;
+        defer reply.deinit(self.allocator);
+        const result = protocol.ControlResult{ .operation = request.operation, .window_id = result_value.window_id, .pane_id = result_value.pane_id };
+        try protocol.encodeFixed(protocol.ControlResult, .control_result, result, &reply, self.allocator);
+        if ((try connection.write(reply.items)) != reply.items.len) return error.ControlBackpressure;
+    }
+
     fn requestDelete(self: *Server) !void {
         if (self.delete_requested) return;
         while (self.session.order_len != 0) try self.session.closeWindow(self.session.order[0]);
@@ -1009,6 +1094,12 @@ pub const Server = struct {
             .command = config.command(),
             .disconnect_policy = disconnect_policy,
         };
+        self.launch_shell = context.shell;
+        self.launch_command = context.command;
+        defer {
+            self.launch_shell = null;
+            self.launch_command = null;
+        }
         const session = &self.session;
         const attachment_slot = &self.attachment;
         if (session.openCount() == 0) {
@@ -1288,6 +1379,46 @@ pub const Server = struct {
         layout_changed: bool = false,
     };
 
+    /// A validated session mutation independent of its caller. Prefix input
+    /// and local control frames both resolve into this closed vocabulary;
+    /// terminal presentation is a consequence, never part of the command.
+    const Intent = union(enum) {
+        split: layout.SplitDirection,
+        window_create: []const u8,
+        window_select: session_mod.WindowId,
+        window_rename: []const u8,
+        window_close,
+        pane_send_keys: []const u8,
+        pane_focus: layout.PaneId,
+    };
+
+    const IntentResult = struct { window_id: session_mod.WindowId, pane_id: layout.PaneId };
+
+    fn executeIntent(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8, intent: Intent) !IntentResult {
+        switch (intent) {
+            .split => |direction| if (!try self.splitFocusedPaneWithLaunch(shell, direction, command, null)) return error.ControlFailed,
+            .window_create => |name| {
+                const id = try createWindow(&self.session, shell, command, self.size, name, self.sessionId());
+                try self.session.selectWindow(id);
+            },
+            .window_select => |id| try self.session.selectWindow(id),
+            .window_rename => |name| try setWindowName(&self.session, name),
+            .window_close => try self.session.closeWindow(self.session.active_window),
+            .pane_send_keys => |bytes| try writeFocused(&self.session, bytes),
+            .pane_focus => |pane_id| {
+                const window = self.session.active();
+                if (!window.panes.contains(pane_id)) return error.PaneNotFound;
+                if (window.focused_pane != pane_id) {
+                    window.focused_pane = pane_id;
+                    try self.session.record(.pane_focused, .{ .window = self.session.active_window, .pane = pane_id }, .none);
+                }
+            },
+        }
+        if (self.session.openCount() == 0) return error.ControlFailed;
+        const window = self.session.active();
+        return .{ .window_id = self.session.active_window, .pane_id = window.focused_pane orelse return error.ControlFailed };
+    }
+
     /// Dispatches one client read. Stops early when the client detached or the
     /// server was asked to stop, leaving the rest of the batch unread.
     pub fn handleInput(self: *Server, context: *const InputContext, input: []const u8, effects: *InputEffects) !void {
@@ -1494,11 +1625,10 @@ pub const Server = struct {
         } else if (config.matches(.new_window, byte)) {
             var name: [32]u8 = undefined;
             const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
-            const id = createWindow(session, context.shell, context.command, self.size, value, self.sessionId()) catch |err| {
+            _ = self.executeIntent(context.shell, context.command, .{ .window_create = value }) catch |err| {
                 self.diagnostics.spawn.record(err);
                 return;
             };
-            try session.selectWindow(id);
             effects.layout_changed = true;
         } else if (config.matches(.next_window, byte)) {
             try session.nextWindow(1);
@@ -1538,7 +1668,14 @@ pub const Server = struct {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
             const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
-            if (try self.splitFocusedPane(context, direction, context.command, null)) effects.layout_changed = true;
+            _ = self.executeIntent(context.shell, context.command, .{ .split = direction }) catch |err| switch (err) {
+                error.ControlFailed => return,
+                else => {
+                    self.diagnostics.spawn.record(err);
+                    return;
+                },
+            };
+            effects.layout_changed = true;
         } else if (config.matches(.focus_next, byte)) {
             const window = session.active();
             const previous = window.focused_pane;
@@ -1578,13 +1715,17 @@ pub const Server = struct {
     /// session keeps running and the failure is recorded in diagnostics.
     /// Returns true when the tree changed.
     fn splitFocusedPane(self: *Server, context: *const InputContext, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
+        return self.splitFocusedPaneWithLaunch(context.shell, direction, command, cwd);
+    }
+
+    fn splitFocusedPaneWithLaunch(self: *Server, shell: [*:0]const u8, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
         const session = &self.session;
         const window = session.active();
         const pane = window.splitFocused(direction) catch |err| {
             self.diagnostics.spawn.record(err);
             return false;
         };
-        const handle = pane_mod.Handle.spawnInSession(context.shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
+        const handle = pane_mod.Handle.spawnInSession(shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
             _ = window.removePane(pane);
             self.diagnostics.spawn.record(err);
             return false;

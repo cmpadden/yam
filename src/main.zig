@@ -6,6 +6,7 @@ const client = @import("client.zig");
 const daemon = @import("daemon.zig");
 const durability = @import("durability.zig");
 const registry = @import("registry.zig");
+const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const table_mod = @import("table.zig");
 
@@ -41,6 +42,8 @@ fn run(init: std.process.Init) !void {
     if (std.mem.eql(u8, command.?, "session")) return sessionCommand(init, &args);
     if (std.mem.eql(u8, command.?, "config")) return configCommand(&args);
     if (std.mem.eql(u8, command.?, "events")) return eventsCommand(&args);
+    if (std.mem.eql(u8, command.?, "pane")) return paneCommand(&args);
+    if (std.mem.eql(u8, command.?, "window")) return windowCommand(&args);
     return error.InvalidCommand;
 }
 
@@ -58,6 +61,7 @@ fn printHelp() void {
         \\  yam config init                               Create the default config file
         \\  yam config list                               Print the current config file
         \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
+        \\  yam pane split -v [--session <name-or-id>]    Split the active pane through the daemon API
         \\
         \\Options:
         \\  -h, --help                                    Show this help
@@ -153,6 +157,83 @@ fn configCommand(args: anytype) !void {
     return error.InvalidCommand;
 }
 
+fn windowCommand(args: anytype) !void {
+    const action = args.next() orelse return error.InvalidCommand;
+    if (std.mem.eql(u8, action, "list")) {
+        if (args.next() != null) return error.InvalidCommand;
+        const record = try resolveDefaultSession();
+        const paths = try registry.Paths.init(record.id);
+        const output = try client.requestWindowList(paths.socketPath().ptr, std.heap.c_allocator);
+        defer std.heap.c_allocator.free(output);
+        return writeStdout(output);
+    }
+    const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.InvalidCommand;
+    const argument = args.next();
+    if (args.next() != null) return error.InvalidCommand;
+    var id_bytes: [2]u8 = undefined;
+    const payload: []const u8 = switch (operation) {
+        .window_create, .window_rename => argument orelse return error.InvalidCommand,
+        .window_select => value: {
+            const id = try std.fmt.parseInt(u16, argument orelse return error.InvalidCommand, 10);
+            std.mem.writeInt(u16, &id_bytes, id, .little);
+            break :value &id_bytes;
+        },
+        .window_close => if (argument == null) "" else return error.InvalidCommand,
+        else => unreachable,
+    };
+    const record = try resolveDefaultSession();
+    const paths = try registry.Paths.init(record.id);
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0 };
+    const result = try client.requestControl(paths.socketPath().ptr, request, payload);
+    var bytes: [128]u8 = undefined;
+    try writeStdout(try std.fmt.bufPrint(&bytes, "version=1\\nwindow_id={d}\\npane_id={d}\\n", .{ result.window_id, result.pane_id }));
+}
+
+fn paneCommand(args: anytype) !void {
+    const action = args.next() orelse return error.InvalidCommand;
+    if (std.mem.eql(u8, action, "focus")) {
+        const pane_id = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10);
+        if (args.next() != null) return error.InvalidCommand;
+        var payload: [4]u8 = undefined;
+        std.mem.writeInt(u32, &payload, pane_id, .little);
+        const record = try resolveDefaultSession();
+        const paths = try registry.Paths.init(record.id);
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_focus), .direction = 0 };
+        _ = try client.requestControl(paths.socketPath().ptr, request, &payload);
+        return;
+    }
+    if (std.mem.eql(u8, action, "send-keys")) {
+        const bytes = args.next() orelse return error.InvalidCommand;
+        if (args.next() != null or bytes.len == 0) return error.InvalidCommand;
+        const record = try resolveDefaultSession();
+        const paths = try registry.Paths.init(record.id);
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_send_keys), .direction = 0 };
+        _ = try client.requestControl(paths.socketPath().ptr, request, bytes);
+        return;
+    }
+    if (!std.mem.eql(u8, action, "split")) return error.InvalidCommand;
+    var direction: ?protocol.Control.Direction = null;
+    var session_name: ?[]const u8 = null;
+    while (args.next()) |argument| {
+        if (std.mem.eql(u8, argument, "-v") or std.mem.eql(u8, argument, "--vertical")) {
+            if (direction != null) return error.InvalidCommand;
+            direction = .vertical;
+        } else if (std.mem.eql(u8, argument, "-h") or std.mem.eql(u8, argument, "--horizontal")) {
+            if (direction != null) return error.InvalidCommand;
+            direction = .horizontal;
+        } else if (std.mem.eql(u8, argument, "--session")) {
+            if (session_name != null) return error.InvalidCommand;
+            session_name = args.next() orelse return error.InvalidCommand;
+        } else return error.InvalidCommand;
+    }
+    const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+    const paths = try registry.Paths.init(record.id);
+    const result = try client.requestSplit(paths.socketPath().ptr, direction orelse return error.InvalidCommand);
+    var bytes: [128]u8 = undefined;
+    const output = try std.fmt.bufPrint(&bytes, "version=1\\nwindow_id={d}\\npane_id={d}\\n", .{ result.window_id, result.pane_id });
+    try writeStdout(output);
+}
+
 fn eventsCommand(args: anytype) !void {
     var since: u64 = 1;
     var id_text: ?[:0]const u8 = null;
@@ -206,6 +287,14 @@ fn resolveSession(query: []const u8) !registry.Record {
         match = record;
     };
     return match orelse error.SessionNotFound;
+}
+
+fn resolveDefaultSession() !registry.Record {
+    const records = try liveRecords();
+    defer std.heap.c_allocator.free(records);
+    if (records.len == 1) return records[0];
+    if (records.len == 0) return error.SessionNotFound;
+    return error.MultipleSessions;
 }
 
 fn liveRecords() ![]registry.Record {
