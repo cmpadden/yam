@@ -40,6 +40,24 @@ yam events --since 42 <name,id>
 
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
+### Scripting
+
+The daemon accepts a small local control API without attaching a terminal
+client. The first command splits the active pane; it works while the session is
+detached or another client is attached:
+
+```sh
+yam pane split -v --session <name-or-id>
+```
+
+On success it writes a versioned line-oriented result suitable for scripts:
+
+```text
+version=1
+window_id=0
+pane_id=1
+```
+
 ### Bindings
 
 | Binding | Behavior |
