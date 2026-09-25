@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-09-25
+
+### Added
+
+- Added `yam --version` to display the installed build version.
+- Added daemon-backed scripting commands to inspect and detach sessions; list, create, focus, rename, and close windows; and list, split, focus, close, resize, or send stdin bytes to panes. Commands can target explicit session, window, and pane IDs without taking over an attached terminal.
+- Added failure details to the session-details modal when yam tolerates connection, pane-input, or pane-launch errors.
+
+### Changed
+
+- Centralized configurable actions so binding names, defaults, and labels agree; the session-details modal now shows configured bindings.
+- Made session geometry updates transactional across layout, pane sizes, and presentation state.
+
+### Fixed
+
+- Improved reliability of terminal updates over local sockets, including partial writes and large presentation frames, and ensured the display fully redraws after a pane exit changes windows.
+- Validate saved workspace layout graphs before restoring them, reject malformed checkpoints, and preserve event sequence continuity after a restored session resumes durable logging.
+- Retry failed lifecycle-state publication and surface persistent failures for inspection.
+
+### Security
+
+- Hardened runtime and durable-state file handling against symlink and path replacement races, and retain ownership and regular-file validation while reading checkpoints and journals.
+- Refuse to replace an existing socket path unless it has first been confirmed stale and owner-owned.
+
 ## [0.0.1] - 2026-09-19
 
 yam's initial experimental release.
