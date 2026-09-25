@@ -27,43 +27,90 @@ pub fn requestControl(socket_path: [*:0]const u8, request: protocol.Control, pay
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
-    var outgoing: std.ArrayListUnmanaged(u8) = .empty;
+    var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(std.heap.c_allocator);
     var request_bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer request_bytes.deinit(std.heap.c_allocator);
     try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&request));
     try request_bytes.appendSlice(std.heap.c_allocator, payload);
-    try protocol.encodeBytes(.control, request_bytes.items, &outgoing, std.heap.c_allocator);
-    if ((try connection.write(outgoing.items)) != outgoing.items.len) return error.TransportBackpressure;
-    var received: std.ArrayListUnmanaged(u8) = .empty;
-    defer received.deinit(std.heap.c_allocator);
-    var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
-    if (c.poll(&poll_fd, 1, 5_000) <= 0) return error.ControlTimeout;
-    _ = try connection.readInto(&received, std.heap.c_allocator);
-    const message = try protocol.decode(&received) orelse return error.IncompleteControlResult;
-    if (message.tag != .control_result or message.payload.len != @sizeOf(protocol.ControlResult)) return error.ControlRejected;
-    const result = std.mem.bytesAsValue(protocol.ControlResult, message.payload).*;
+    try outgoing.enqueue(std.heap.c_allocator, .control, request_bytes.items);
+    try flushBlocking(&outgoing, &connection);
+    const bytes = try receiveControlResponse(&connection, std.heap.c_allocator, false);
+    defer std.heap.c_allocator.free(bytes);
+    if (bytes.len != @sizeOf(protocol.ControlResult)) return error.ControlRejected;
+    const result = std.mem.bytesAsValue(protocol.ControlResult, bytes).*;
     if (result.version_ != protocol.Control.version or result.operation != request.operation) return error.IncompatibleProtocol;
     return result;
 }
 
-pub fn requestWindowList(socket_path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+pub fn requestInspect(socket_path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
+    return requestList(socket_path, .session_inspect, null, allocator);
+}
+
+pub fn requestWindowList(socket_path: [*:0]const u8, window_id: ?u16, allocator: std.mem.Allocator) ![]u8 {
+    return requestList(socket_path, .window_list, window_id, allocator);
+}
+
+pub fn requestPaneList(socket_path: [*:0]const u8, window_id: ?u16, allocator: std.mem.Allocator) ![]u8 {
+    return requestList(socket_path, .pane_list, window_id, allocator);
+}
+
+fn requestList(socket_path: [*:0]const u8, operation: protocol.Control.Operation, window_id: ?u16, allocator: std.mem.Allocator) ![]u8 {
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.window_list), .direction = 0 };
-    var outgoing: std.ArrayListUnmanaged(u8) = .empty;
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16) };
+    var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(allocator);
-    try protocol.encodeBytes(.control, std.mem.asBytes(&request), &outgoing, allocator);
-    if ((try connection.write(outgoing.items)) != outgoing.items.len) return error.TransportBackpressure;
+    try outgoing.enqueue(allocator, .control, std.mem.asBytes(&request));
+    try flushBlocking(&outgoing, &connection);
+    return receiveControlResponse(&connection, allocator, true);
+}
+
+fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.Allocator, text_response: bool) ![]u8 {
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(allocator);
-    var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
-    if (c.poll(&poll_fd, 1, 5_000) <= 0) return error.ControlTimeout;
-    _ = try connection.readInto(&received, allocator);
-    const message = try protocol.decode(&received) orelse return error.IncompleteControlResult;
-    if (message.tag != .control_result) return error.ControlRejected;
-    return allocator.dupe(u8, message.payload);
+    var response: std.ArrayListUnmanaged(u8) = .empty;
+    defer response.deinit(allocator);
+    const deadline = monotonicMilliseconds() + 5_000;
+    while (true) {
+        if (try protocol.decode(&received)) |message| {
+            if (message.tag == .control_error) {
+                if (message.payload.len != @sizeOf(protocol.ControlError)) return error.ControlRejected;
+                const code = std.enums.fromInt(protocol.ControlError.Code, message.payload[0]) orelse return error.ControlRejected;
+                return switch (code) {
+                    .operation_failed => error.ControlOperationFailed,
+                    .invalid_command => error.InvalidControlCommand,
+                    .window_not_found => error.ControlWindowNotFound,
+                    .pane_not_found => error.ControlPaneNotFound,
+                    .invalid_resize => error.ControlInvalidResize,
+                    .spawn_failed => error.ControlSpawnFailed,
+                };
+            }
+            if (message.tag == .control_end) {
+                if (message.payload.len != 0) return error.ControlRejected;
+                return allocator.dupe(u8, response.items);
+            }
+            if (message.tag != .control_result) return error.ControlRejected;
+            if (!text_response) return allocator.dupe(u8, message.payload);
+            if (message.payload.len > 4 * 1024 * 1024 -| response.items.len) return error.ControlResponseTooLarge;
+            try response.appendSlice(allocator, message.payload);
+            protocol.consume(&received, message);
+            continue;
+        }
+        const remaining = deadline -| monotonicMilliseconds();
+        if (remaining == 0) return error.ControlTimeout;
+        var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
+        if (c.poll(&poll_fd, 1, @intCast(remaining)) <= 0) return error.ControlTimeout;
+        _ = try connection.readInto(&received, allocator);
+        if (received.items.len > protocol.max_payload_bytes + protocol.Header.bytes_len) return error.ControlResponseTooLarge;
+    }
+}
+
+fn monotonicMilliseconds() u64 {
+    var value: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &value) != 0) return 0;
+    return @as(u64, @intCast(value.sec)) * 1000 + @as(u64, @intCast(value.nsec)) / 1_000_000;
 }
 
 pub fn requestDelete(socket_path: [*:0]const u8) !void {

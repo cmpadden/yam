@@ -42,21 +42,34 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
 ### Scripting
 
-The daemon accepts a small local control API without attaching a terminal
-client. The first command splits the active pane; it works while the session is
-detached or another client is attached:
+Local control commands talk directly to the daemon; they neither require a
+terminal nor replace an attached client. With one live session, `--session` may
+be omitted. Pane IDs are scoped to a window; pane commands default to the
+active window and focused pane, or accept `--window <id>` and `--pane <id>` to
+target explicitly. `window list --window <id>` filters the listing; window rename/close accept
+`--window` to target an existing window. Create/focus take the window identity
+as their operation argument.
 
 ```sh
-yam pane split -v --session <name-or-id>
+yam session inspect --session work
+yam window list --session work --window 1
+yam window create logs --session work
+yam window focus 1 --session work
+yam window rename api --session work --window 1
+yam window close --session work --window 1
+yam pane list --session work --window 0
+yam pane split -v --session work --window 0 --pane 1 --cwd /src/project -- make test
+yam pane focus 2 --session work --window 0
+yam pane resize right 5 --session work --window 0 --pane 2
+yam pane close --session work --window 0 --pane 2
+yam session detach --session work
+printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 ```
 
-On success it writes a versioned line-oriented result suitable for scripts:
-
-```text
-version=1
-window_id=0
-pane_id=1
-```
+List/inspect commands emit bounded line-oriented records. Mutations that create
+or select a target print its window and pane IDs. `pane send-keys` sends exact
+stdin bytes (up to the control-frame limit); terminal input is not added to the
+durable journal.
 
 ### Bindings
 

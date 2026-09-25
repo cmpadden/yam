@@ -61,7 +61,21 @@ fn printHelp() void {
         \\  yam config init                               Create the default config file
         \\  yam config list                               Print the current config file
         \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
-        \\  yam pane split -v [--session <name-or-id>]    Split the active pane through the daemon API
+        \\  yam session inspect [--session <name-or-id>]   Inspect the live session
+        \\  yam session detach [--session <name-or-id>]    Detach the active client
+        \\  yam window list [--session <id>] [--window <id>] List windows
+        \\  yam window create <name> [--session <id>]       Create and focus a window
+        \\  yam window focus <id> [--session <id>]          Focus a window
+        \\  yam window rename <name> [--session <id>] [--window <id>]
+        \\  yam window close [--session <id>] [--window <id>]
+        \\  yam pane list [--session <id>] [--window <id>]  List panes
+        \\  yam pane split -v|-h [--session <id>] [--window <id>] [--pane <id>]
+        \\      [--cwd <dir>] [-- <command>]
+        \\  yam pane focus <id> [--session <id>] [--window <id>]
+        \\  yam pane close [<id>] [--session <id>] [--window <id>]
+        \\  yam pane resize <direction> [amount] [--session <id>]
+        \\      [--window <id>] [--pane <id>]
+        \\  yam pane send-keys [--session <id>] [--window <id>] [--pane <id>] < bytes
         \\
         \\Options:
         \\  -h, --help                                    Show this help
@@ -87,7 +101,7 @@ test "version flag is recognized" {
 
 fn errorMessage(err: anyerror) []const u8 {
     return switch (err) {
-        error.InvalidCommand => "invalid command",
+        error.InvalidCommand, error.InvalidCharacter, error.Overflow => "invalid command or argument",
         error.InvalidSessionName => "invalid session name",
         error.ConfigAlreadyExists => "config file already exists",
         error.ConfigNotFound => "config file not found; use `yam config init`",
@@ -102,6 +116,22 @@ fn errorMessage(err: anyerror) []const u8 {
         error.AttachRejected => "session rejected the attach request",
         error.HandshakeTimeout => "session did not respond to the attach request",
         error.FollowNotYetImplemented => "`yam events --follow` is not implemented yet",
+        error.ControlOperationFailed => "control operation could not be completed",
+        error.ControlRejected => "daemon rejected the control request",
+        error.InvalidControl => "invalid daemon control request",
+        error.WindowNotFound => "target window does not exist; run `yam window list`",
+        error.PaneNotFound => "target pane does not exist; run `yam pane list`",
+        error.InvalidResize => "pane cannot be resized in that direction",
+        error.SpawnFailed => "could not start the requested pane process",
+        error.ControlBackpressure => "daemon control transport is busy; retry the command",
+        error.InvalidControlCommand => "invalid control command or arguments",
+        error.ControlWindowNotFound => "target window does not exist; run `yam window list`",
+        error.ControlPaneNotFound => "target pane does not exist; run `yam pane list`",
+        error.ControlInvalidResize => "pane cannot be resized in that direction",
+        error.ControlSpawnFailed => "could not start the requested pane process",
+        error.ControlTimeout => "timed out waiting for the daemon control response",
+        error.ControlResponseTooLarge => "daemon control response exceeded the size limit",
+        error.TransportBackpressure => "daemon control transport is busy; retry the command",
         else => @errorName(err),
     };
 }
@@ -124,6 +154,24 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
         if (args.next() != null) return error.InvalidCommand;
         const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
         return createAndAttach(shell.ptr, requested);
+    }
+    if (std.mem.eql(u8, action, "inspect") or std.mem.eql(u8, action, "detach")) {
+        var session_name: ?[]const u8 = null;
+        if (args.next()) |flag| {
+            if (!std.mem.eql(u8, flag, "--session")) return error.InvalidCommand;
+            session_name = args.next() orelse return error.InvalidCommand;
+            if (args.next() != null) return error.InvalidCommand;
+        }
+        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        const paths = try registry.Paths.init(record.id);
+        if (std.mem.eql(u8, action, "inspect")) {
+            const output = try client.requestInspect(paths.socketPath().ptr, std.heap.c_allocator);
+            defer std.heap.c_allocator.free(output);
+            return writeStdout(output);
+        }
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.session_detach), .direction = 0 };
+        _ = try client.requestControl(paths.socketPath().ptr, request, "");
+        return;
     }
     const text_id = args.next() orelse return error.InvalidCommand;
     if (args.next() != null) return error.InvalidCommand;
@@ -159,18 +207,24 @@ fn configCommand(args: anytype) !void {
 
 fn windowCommand(args: anytype) !void {
     const action = args.next() orelse return error.InvalidCommand;
-    if (std.mem.eql(u8, action, "list")) {
-        if (args.next() != null) return error.InvalidCommand;
-        const record = try resolveDefaultSession();
-        const paths = try registry.Paths.init(record.id);
-        const output = try client.requestWindowList(paths.socketPath().ptr, std.heap.c_allocator);
-        defer std.heap.c_allocator.free(output);
-        return writeStdout(output);
+    const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "list")) .window_list else if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.InvalidCommand;
+    var argument: ?[]const u8 = null;
+    var session_name: ?[]const u8 = null;
+    var target_window: ?u16 = null;
+    while (args.next()) |value| {
+        if (std.mem.eql(u8, value, "--session")) {
+            if (session_name != null) return error.InvalidCommand;
+            session_name = args.next() orelse return error.InvalidCommand;
+        } else if (std.mem.eql(u8, value, "--window")) {
+            if (target_window != null) return error.InvalidCommand;
+            target_window = try std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10);
+        } else if (argument == null) {
+            argument = value;
+        } else return error.InvalidCommand;
     }
-    const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.InvalidCommand;
-    const argument = args.next();
-    if (args.next() != null) return error.InvalidCommand;
     var id_bytes: [2]u8 = undefined;
+    if (operation == .window_create and target_window != null) return error.InvalidCommand;
+    if (operation == .window_select and target_window != null) return error.InvalidCommand;
     const payload: []const u8 = switch (operation) {
         .window_create, .window_rename => argument orelse return error.InvalidCommand,
         .window_select => value: {
@@ -178,44 +232,136 @@ fn windowCommand(args: anytype) !void {
             std.mem.writeInt(u16, &id_bytes, id, .little);
             break :value &id_bytes;
         },
-        .window_close => if (argument == null) "" else return error.InvalidCommand,
+        .window_close, .window_list => if (argument == null) "" else return error.InvalidCommand,
         else => unreachable,
     };
-    const record = try resolveDefaultSession();
+    const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
     const paths = try registry.Paths.init(record.id);
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0 };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0, .window_id = target_window orelse std.math.maxInt(u16) };
+    if (operation == .window_list) {
+        if (argument != null) return error.InvalidCommand;
+        const output = try client.requestWindowList(paths.socketPath().ptr, target_window, std.heap.c_allocator);
+        defer std.heap.c_allocator.free(output);
+        return writeStdout(output);
+    }
     const result = try client.requestControl(paths.socketPath().ptr, request, payload);
     var bytes: [128]u8 = undefined;
-    try writeStdout(try std.fmt.bufPrint(&bytes, "version=1\\nwindow_id={d}\\npane_id={d}\\n", .{ result.window_id, result.pane_id }));
+    try writeStdout(try std.fmt.bufPrint(&bytes, "window_id={d}\npane_id={d}\n", .{ result.window_id, result.pane_id }));
 }
 
 fn paneCommand(args: anytype) !void {
     const action = args.next() orelse return error.InvalidCommand;
-    if (std.mem.eql(u8, action, "focus")) {
-        const pane_id = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10);
-        if (args.next() != null) return error.InvalidCommand;
-        var payload: [4]u8 = undefined;
-        std.mem.writeInt(u32, &payload, pane_id, .little);
-        const record = try resolveDefaultSession();
+    if (std.mem.eql(u8, action, "list")) {
+        var session_name: ?[]const u8 = null;
+        var window_id: ?u16 = null;
+        while (args.next()) |value| {
+            if (std.mem.eql(u8, value, "--session")) {
+                if (session_name != null) return error.InvalidCommand;
+                session_name = args.next() orelse return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--window")) {
+                if (window_id != null) return error.InvalidCommand;
+                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else return error.InvalidCommand;
+        }
+        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_focus), .direction = 0 };
+        const output = try client.requestPaneList(paths.socketPath().ptr, window_id, std.heap.c_allocator);
+        defer std.heap.c_allocator.free(output);
+        return writeStdout(output);
+    }
+    if (std.mem.eql(u8, action, "close") or std.mem.eql(u8, action, "focus")) {
+        var session_name: ?[]const u8 = null;
+        var window_id: ?u16 = null;
+        var pane_id: ?u32 = null;
+        while (args.next()) |value| {
+            if (std.mem.eql(u8, value, "--session")) {
+                if (session_name != null) return error.InvalidCommand;
+                session_name = args.next() orelse return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--window")) {
+                if (window_id != null) return error.InvalidCommand;
+                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--pane")) {
+                if (pane_id != null) return error.InvalidCommand;
+                pane_id = std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else if (pane_id == null) pane_id = std.fmt.parseInt(u32, value, 10) catch return error.InvalidCommand else return error.InvalidCommand;
+        }
+        if (std.mem.eql(u8, action, "focus") and pane_id == null) return error.InvalidCommand;
+        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        const paths = try registry.Paths.init(record.id);
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(if (std.mem.eql(u8, action, "focus")) protocol.Control.Operation.pane_focus else .pane_close), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        _ = try client.requestControl(paths.socketPath().ptr, request, "");
+        return;
+    }
+    if (std.mem.eql(u8, action, "resize")) {
+        const direction_text = args.next() orelse return error.InvalidCommand;
+        const direction: protocol.Control.ResizeDirection = if (std.mem.eql(u8, direction_text, "left")) .left else if (std.mem.eql(u8, direction_text, "right")) .right else if (std.mem.eql(u8, direction_text, "up")) .up else if (std.mem.eql(u8, direction_text, "down")) .down else return error.InvalidCommand;
+        var amount: u16 = 5;
+        var session_name: ?[]const u8 = null;
+        var window_id: ?u16 = null;
+        var pane_id: ?u32 = null;
+        while (args.next()) |value| {
+            if (std.mem.eql(u8, value, "--session")) {
+                if (session_name != null) return error.InvalidCommand;
+                session_name = args.next() orelse return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--window")) {
+                if (window_id != null) return error.InvalidCommand;
+                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--pane")) {
+                if (pane_id != null) return error.InvalidCommand;
+                pane_id = std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else if (amount == 5) amount = std.fmt.parseInt(u16, value, 10) catch return error.InvalidCommand else return error.InvalidCommand;
+        }
+        if (amount == 0) return error.InvalidCommand;
+        var payload: [3]u8 = undefined;
+        payload[0] = @intFromEnum(direction);
+        std.mem.writeInt(u16, payload[1..3], amount, .little);
+        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        const paths = try registry.Paths.init(record.id);
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_resize), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
         _ = try client.requestControl(paths.socketPath().ptr, request, &payload);
         return;
     }
     if (std.mem.eql(u8, action, "send-keys")) {
-        const bytes = args.next() orelse return error.InvalidCommand;
-        if (args.next() != null or bytes.len == 0) return error.InvalidCommand;
-        const record = try resolveDefaultSession();
+        var session_name: ?[]const u8 = null;
+        var window_id: ?u16 = null;
+        var pane_id: ?u32 = null;
+        while (args.next()) |value| {
+            if (std.mem.eql(u8, value, "--session")) {
+                if (session_name != null) return error.InvalidCommand;
+                session_name = args.next() orelse return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--window")) {
+                if (window_id != null) return error.InvalidCommand;
+                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else if (std.mem.eql(u8, value, "--pane")) {
+                if (pane_id != null) return error.InvalidCommand;
+                pane_id = std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
+            } else return error.InvalidCommand;
+        }
+        const input = try readStdin(std.heap.c_allocator, protocol.max_payload_bytes - @sizeOf(protocol.Control));
+        defer std.heap.c_allocator.free(input);
+        if (input.len == 0) return error.InvalidCommand;
+        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_send_keys), .direction = 0 };
-        _ = try client.requestControl(paths.socketPath().ptr, request, bytes);
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_send_keys), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        _ = try client.requestControl(paths.socketPath().ptr, request, input);
         return;
     }
     if (!std.mem.eql(u8, action, "split")) return error.InvalidCommand;
     var direction: ?protocol.Control.Direction = null;
     var session_name: ?[]const u8 = null;
+    var window_id: ?u16 = null;
+    var pane_id: ?u32 = null;
+    var cwd: ?[]const u8 = null;
+    var command_mode = false;
+    var command_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer command_bytes.deinit(std.heap.page_allocator);
     while (args.next()) |argument| {
-        if (std.mem.eql(u8, argument, "-v") or std.mem.eql(u8, argument, "--vertical")) {
+        if (command_mode) {
+            if (command_bytes.items.len != 0) try command_bytes.append(std.heap.page_allocator, ' ');
+            try command_bytes.appendSlice(std.heap.page_allocator, argument);
+        } else if (std.mem.eql(u8, argument, "--")) {
+            command_mode = true;
+        } else if (std.mem.eql(u8, argument, "-v") or std.mem.eql(u8, argument, "--vertical")) {
             if (direction != null) return error.InvalidCommand;
             direction = .vertical;
         } else if (std.mem.eql(u8, argument, "-h") or std.mem.eql(u8, argument, "--horizontal")) {
@@ -224,13 +370,29 @@ fn paneCommand(args: anytype) !void {
         } else if (std.mem.eql(u8, argument, "--session")) {
             if (session_name != null) return error.InvalidCommand;
             session_name = args.next() orelse return error.InvalidCommand;
+        } else if (std.mem.eql(u8, argument, "--window")) {
+            if (window_id != null) return error.InvalidCommand;
+            window_id = try std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10);
+        } else if (std.mem.eql(u8, argument, "--pane")) {
+            if (pane_id != null) return error.InvalidCommand;
+            pane_id = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10);
+        } else if (std.mem.eql(u8, argument, "--cwd")) {
+            if (cwd != null) return error.InvalidCommand;
+            cwd = args.next() orelse return error.InvalidCommand;
         } else return error.InvalidCommand;
     }
+    if (command_bytes.items.len > config_mod.Config.MaxLaunchText or (cwd != null and cwd.?.len > config_mod.Config.MaxLaunchText)) return error.InvalidCommand;
     const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
     const paths = try registry.Paths.init(record.id);
-    const result = try client.requestSplit(paths.socketPath().ptr, direction orelse return error.InvalidCommand);
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.split), .direction = @intFromEnum(direction orelse return error.InvalidCommand), .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(std.heap.page_allocator);
+    try payload.appendSlice(std.heap.page_allocator, command_bytes.items);
+    try payload.append(std.heap.page_allocator, 0);
+    try payload.appendSlice(std.heap.page_allocator, cwd orelse "");
+    const result = try client.requestControl(paths.socketPath().ptr, request, payload.items);
     var bytes: [128]u8 = undefined;
-    const output = try std.fmt.bufPrint(&bytes, "version=1\\nwindow_id={d}\\npane_id={d}\\n", .{ result.window_id, result.pane_id });
+    const output = try std.fmt.bufPrint(&bytes, "window_id={d}\npane_id={d}\n", .{ result.window_id, result.pane_id });
     try writeStdout(output);
 }
 
@@ -340,6 +502,20 @@ fn writeTable(table: *const table_mod.Table) !void {
     defer bytes.deinit(std.heap.c_allocator);
     try table.write(&bytes);
     try writeStdout(bytes.items);
+}
+
+fn readStdin(allocator: std.mem.Allocator, limit: usize) ![]u8 {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer bytes.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const count = c.read(0, &chunk, @min(chunk.len, limit + 1 -| bytes.items.len));
+        if (count < 0) return error.StdinReadFailed;
+        if (count == 0) break;
+        try bytes.appendSlice(allocator, chunk[0..@intCast(count)]);
+        if (bytes.items.len > limit) return error.InputTooLarge;
+    }
+    return bytes.toOwnedSlice(allocator);
 }
 
 fn writeStdout(bytes: []const u8) !void {

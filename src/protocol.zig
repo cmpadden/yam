@@ -18,6 +18,8 @@ pub const Tag = enum(u8) {
     output = 9,
     control = 10,
     control_result = 11,
+    control_end = 12,
+    control_error = 13,
 };
 
 /// Each message has a fixed six-byte little-endian envelope. Length excludes
@@ -77,13 +79,22 @@ pub const Control = extern struct {
         pane_send_keys = 6,
         window_list = 7,
         pane_focus = 8,
+        pane_close = 9,
+        pane_list = 10,
+        session_detach = 11,
+        pane_resize = 12,
+        session_inspect = 13,
     };
     pub const Direction = enum(u8) { horizontal = 0, vertical = 1 };
+    pub const ResizeDirection = enum(u8) { left = 0, right = 1, up = 2, down = 3 };
 
     version_: u8,
     operation: u8,
     direction: u8,
     reserved: u8 = 0,
+    /// 0xffff / 0xffffffff mean use the daemon's active target.
+    window_id: u16 = std.math.maxInt(u16),
+    pane_id: u32 = std.math.maxInt(u32),
 
     pub fn split(direction: Direction) Control {
         return .{ .version_ = Control.version, .operation = @intFromEnum(Operation.split), .direction = @intFromEnum(direction) };
@@ -105,6 +116,19 @@ pub const Control = extern struct {
 
 /// A successful control result carries stable yam identities. The CLI derives
 /// its versioned line-oriented machine output from this one wire value.
+pub const ControlError = extern struct {
+    pub const Code = enum(u8) {
+        operation_failed = 1,
+        invalid_command = 2,
+        window_not_found = 3,
+        pane_not_found = 4,
+        invalid_resize = 5,
+        spawn_failed = 6,
+    };
+
+    code: u8,
+};
+
 pub const ControlResult = extern struct {
     version_: u8 = Control.version,
     operation: u8,
