@@ -220,6 +220,24 @@ pub const UiState = struct {
     }
 };
 
+/// A completed control reply retains its socket until its bounded queue has
+/// flushed, so a partial nonblocking write cannot truncate a successful reply.
+pub const PendingControl = struct {
+    connection: transport.Connection,
+    output: transport.FrameQueue = .{},
+    response: std.ArrayListUnmanaged(u8) = .empty,
+    response_start: usize = 0,
+    end_queued: bool = false,
+    text_response: bool = false,
+
+    pub fn deinit(self: *PendingControl, allocator: std.mem.Allocator) void {
+        self.output.deinit(allocator);
+        self.response.deinit(allocator);
+        self.connection.deinit();
+        self.* = undefined;
+    }
+};
+
 /// A connection accepted by the listener but not yet allowed to mutate the
 /// session. It owns the socket until it is promoted to `socket_client` after a
 /// complete valid attach handshake.
@@ -276,6 +294,7 @@ pub const Server = struct {
     /// second candidate is rejected by the listener without disturbing an
     /// already attached client or this in-progress handshake.
     pending_attachment: ?PendingAttachment = null,
+    pending_control: ?PendingControl = null,
     /// Incremental bytes received from the active framed socket client.
     active_received: std.ArrayListUnmanaged(u8) = .empty,
     /// Set only by an authenticated active-client delete request. The daemon
@@ -355,8 +374,14 @@ pub const Server = struct {
         return null;
     }
 
+    fn sessionIdSlice(self: *const Server) []const u8 {
+        if (self.session_id) |*value| return value[0..transport.SessionId.length];
+        return "unknown";
+    }
+
     pub fn deinit(self: *Server) void {
         if (self.pending_attachment) |*pending| pending.deinit(self.allocator);
+        if (self.pending_control) |*pending| pending.deinit(self.allocator);
         if (self.socket_client) |*client| client.deinit();
         self.ui.deinit();
         self.poll_fds.deinit(self.allocator);
@@ -519,12 +544,29 @@ pub const Server = struct {
                 owned.connection.deinit();
                 return error.InvalidControl;
             }
-            self.handleControl(&owned.connection, request, message.payload[@sizeOf(protocol.Control)..]) catch {
+            if (self.pending_control != null) {
                 reject(&owned.connection, self.allocator);
                 owned.connection.deinit();
-                return error.InvalidControl;
+                return error.ControlBusy;
+            }
+            var control = PendingControl{ .connection = owned.connection };
+            errdefer control.deinit(self.allocator);
+            self.handleControl(&control, request, message.payload[@sizeOf(protocol.Control)..]) catch |err| {
+                const code = controlErrorCode(err) orelse return err;
+                const response = protocol.ControlError{ .code = @intFromEnum(code) };
+                try control.output.enqueue(self.allocator, .control_error, std.mem.asBytes(&response));
             };
-            owned.connection.deinit();
+            if (control.text_response) {
+                if (control.response.items.len != 0) {
+                    const end = @min(control.response.items.len, protocol.max_payload_bytes);
+                    try control.output.enqueue(self.allocator, .control_result, control.response.items[0..end]);
+                    control.response_start = end;
+                }
+            } else if (control.output.pending() == 0) {
+                const result = protocol.ControlResult{ .operation = request.operation, .window_id = self.session.active_window, .pane_id = if (self.session.openCount() == 0) std.math.maxInt(u32) else self.session.active().focused_pane orelse std.math.maxInt(u32) };
+                try control.output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
+            }
+            self.pending_control = control;
             return false;
         }
         try self.attachHandshake(owned.connection, message);
@@ -665,62 +707,141 @@ pub const Server = struct {
     /// Executes a bounded daemon control request without acquiring a terminal
     /// attachment. State changes use the same split operation and journal path
     /// as their interactive binding counterparts.
-    fn handleControl(self: *Server, connection: *transport.Connection, request: protocol.Control, payload: []const u8) !void {
+    fn handleControl(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8) !void {
+        const output = &control.output;
         const shell = self.controlShell() orelse return error.ControlUnavailable;
         const operation = request.operationValue() orelse return error.InvalidControl;
-        if (operation == .window_list) {
+        if (operation == .window_list or operation == .pane_list or operation == .session_inspect) {
             if (payload.len != 0) return error.InvalidControl;
+            control.text_response = true;
             var reply: std.ArrayListUnmanaged(u8) = .empty;
             defer reply.deinit(self.allocator);
-            for (0..self.session.order_len) |position| {
-                const id = self.session.order[position];
-                const window = self.session.windows[id].?;
-                var line: [128]u8 = undefined;
-                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "window_id={d}\tname={s}\tpanes={d}\tfocused={d}\n", .{ id, window.nameSlice(), window.paneCount(), @intFromBool(id == self.session.active_window) }));
-                var pane_ids: [256]layout.PaneId = undefined;
-                var pane_count: usize = 0;
-                var panes = window.panes.keyIterator();
-                while (panes.next()) |pane_id| {
-                    pane_ids[pane_count] = pane_id.*;
-                    pane_count += 1;
+            const only_window = if (request.window_id == std.math.maxInt(u16)) null else request.window_id;
+            if (only_window) |id| if (id >= self.session.windows.len or self.session.windows[id] == null) return error.WindowNotFound;
+            if (operation == .session_inspect) {
+                var bytes: [256]u8 = undefined;
+                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attachment.attached()) }));
+            } else if (operation == .pane_list) {
+                const start: usize = if (only_window) |id| windowPosition(&self.session, id) orelse return error.WindowNotFound else 0;
+                const end: usize = if (only_window != null) start + 1 else self.session.order_len;
+                for (start..end) |position| {
+                    const id = self.session.order[position];
+                    const window = self.session.windows[id].?;
+                    var pane_ids: [256]layout.PaneId = undefined;
+                    var pane_count: usize = 0;
+                    var panes = window.panes.keyIterator();
+                    while (panes.next()) |pane_id| {
+                        pane_ids[pane_count] = pane_id.*;
+                        pane_count += 1;
+                    }
+                    std.mem.sort(layout.PaneId, pane_ids[0..pane_count], {}, comptime std.sort.asc(layout.PaneId));
+                    for (pane_ids[0..pane_count]) |pane_id| {
+                        var line: [96]u8 = undefined;
+                        try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "pane_id={d}\twindow_id={d}\tfocused={d}\n", .{ pane_id, id, @intFromBool(window.focused_pane == pane_id) }));
+                    }
                 }
-                std.mem.sort(layout.PaneId, pane_ids[0..pane_count], {}, comptime std.sort.asc(layout.PaneId));
-                for (pane_ids[0..pane_count]) |pane_id| {
-                    try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "  pane_id={d}\twindow_id={d}\tfocused={d}\n", .{ pane_id, id, @intFromBool(window.focused_pane == pane_id) }));
+            } else {
+                const start: usize = if (only_window) |id| windowPosition(&self.session, id) orelse return error.WindowNotFound else 0;
+                const end: usize = if (only_window != null) start + 1 else self.session.order_len;
+                for (start..end) |position| {
+                    const id = self.session.order[position];
+                    const window = self.session.windows[id].?;
+                    var line: [128]u8 = undefined;
+                    try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "window_id={d}\tname={s}\tpanes={d}\tfocused={d}\n", .{ id, window.nameSlice(), window.paneCount(), @intFromBool(id == self.session.active_window) }));
+                    var pane_ids: [256]layout.PaneId = undefined;
+                    var pane_count: usize = 0;
+                    var panes = window.panes.keyIterator();
+                    while (panes.next()) |pane_id| {
+                        pane_ids[pane_count] = pane_id.*;
+                        pane_count += 1;
+                    }
+                    std.mem.sort(layout.PaneId, pane_ids[0..pane_count], {}, comptime std.sort.asc(layout.PaneId));
+                    for (pane_ids[0..pane_count]) |pane_id| {
+                        try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&line, "  pane_id={d}\twindow_id={d}\tfocused={d}\n", .{ pane_id, id, @intFromBool(window.focused_pane == pane_id) }));
+                    }
                 }
             }
-            var framed: std.ArrayListUnmanaged(u8) = .empty;
-            defer framed.deinit(self.allocator);
-            try protocol.encodeBytes(.control_result, reply.items, &framed, self.allocator);
-            if ((try connection.write(framed.items)) != framed.items.len) return error.ControlBackpressure;
+            try control.response.appendSlice(self.allocator, reply.items);
             return;
         }
+        const targeted_window = if (request.window_id == std.math.maxInt(u16)) self.session.active_window else request.window_id;
+        if (targeted_window >= self.session.windows.len or self.session.windows[targeted_window] == null) return error.WindowNotFound;
+        const original_active_window = self.session.active_window;
+        if (operation == .pane_focus and (request.pane_id == std.math.maxInt(u32) or !self.session.windows[targeted_window].?.panes.contains(request.pane_id))) return error.PaneNotFound;
+        const original_target_focus = self.session.windows[targeted_window].?.focused_pane;
+        errdefer {
+            self.session.active_window = original_active_window;
+            if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
+        }
+        if (operation == .pane_focus) {
+            try self.session.selectWindow(targeted_window);
+        } else if (operation != .window_select and operation != .window_create and operation != .window_close and operation != .session_detach and operation != .window_list and operation != .pane_list and operation != .session_inspect) {
+            self.session.active_window = targeted_window;
+        }
+        const target_window = self.session.active();
+        if (request.pane_id != std.math.maxInt(u32) and (operation == .split or operation == .pane_send_keys or operation == .pane_resize)) {
+            if (!target_window.panes.contains(request.pane_id)) return error.PaneNotFound;
+            target_window.focused_pane = request.pane_id;
+        }
+        var split_command_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (config_mod.Config.MaxLaunchText + 1);
+        var split_cwd_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (config_mod.Config.MaxLaunchText + 1);
         const intent: Intent = switch (operation) {
             .split => value: {
-                if (payload.len != 0) return error.InvalidControl;
-                break :value .{ .split = switch (request.directionValue() orelse return error.InvalidControl) {
+                const direction: layout.SplitDirection = switch (request.directionValue() orelse return error.InvalidControl) {
                     .horizontal => .horizontal,
                     .vertical => .vertical,
-                } };
+                };
+                const separator = std.mem.indexOfScalar(u8, payload, 0);
+                const command_bytes = if (separator) |index| payload[0..index] else payload;
+                const cwd_bytes = if (separator) |index| payload[index + 1 ..] else "";
+                if (command_bytes.len > config_mod.Config.MaxLaunchText or cwd_bytes.len > config_mod.Config.MaxLaunchText) return error.InvalidControl;
+                @memcpy(split_command_buffer[0..command_bytes.len], command_bytes);
+                @memcpy(split_cwd_buffer[0..cwd_bytes.len], cwd_bytes);
+                const command: ?[*:0]const u8 = if (command_bytes.len == 0) null else split_command_buffer[0..command_bytes.len :0].ptr;
+                const cwd: ?[*:0]const u8 = if (cwd_bytes.len == 0) null else split_cwd_buffer[0..cwd_bytes.len :0].ptr;
+                break :value .{ .split = .{ .direction = direction, .command = command, .cwd = cwd } };
             },
             .window_create => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_create = payload },
-            .window_select => if (payload.len != 2) return error.InvalidControl else .{ .window_select = std.mem.readInt(u16, payload[0..2], .little) },
+            .window_select => value: {
+                if (payload.len != 2) return error.InvalidControl;
+                const id = std.mem.readInt(u16, payload[0..2], .little);
+                if (id >= self.session.windows.len or self.session.windows[id] == null) return error.WindowNotFound;
+                break :value .{ .window_select = id };
+            },
             .window_rename => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_rename = payload },
-            .window_close => if (payload.len != 0) return error.InvalidControl else .window_close,
+            .window_close => if (payload.len != 0) return error.InvalidControl else .{ .window_close = targeted_window },
             .pane_send_keys => if (payload.len == 0) return error.InvalidControl else .{ .pane_send_keys = payload },
-            .pane_focus => if (payload.len != 4) return error.InvalidControl else .{ .pane_focus = std.mem.readInt(u32, payload[0..4], .little) },
-            .window_list => unreachable,
+            .pane_focus => if (payload.len != 0 or request.pane_id == std.math.maxInt(u32)) return error.InvalidControl else .{ .pane_focus = request.pane_id },
+            .pane_resize => value: {
+                if (payload.len != 3) return error.InvalidControl;
+                const direction = std.enums.fromInt(protocol.Control.ResizeDirection, payload[0]) orelse return error.InvalidControl;
+                const amount = std.mem.readInt(u16, payload[1..3], .little);
+                if (amount == 0) return error.InvalidControl;
+                break :value .{ .pane_resize = .{ .direction = switch (direction) {
+                    .left => .left,
+                    .right => .right,
+                    .up => .up,
+                    .down => .down,
+                }, .amount = amount, .pane = if (request.pane_id == std.math.maxInt(u32)) null else request.pane_id } };
+            },
+            .pane_close => if (payload.len != 0) return error.InvalidControl else .{ .pane_close = if (request.pane_id == std.math.maxInt(u32)) target_window.focused_pane orelse return error.PaneNotFound else request.pane_id },
+            .session_detach => if (payload.len != 0) return error.InvalidControl else .session_detach,
+            .window_list, .pane_list, .session_inspect => unreachable,
         };
-        const result_value = try self.executeIntent(shell, self.launch_command, intent);
-        try self.relayout();
-        self.presentation.frame_dirty = self.attachment.attached();
-        self.presentation.full_redraw_pending = self.attachment.attached();
+        const result_value = self.executeIntent(shell, self.launch_command, intent) catch |err| {
+            self.session.active_window = original_active_window;
+            if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
+            return err;
+        };
+        if (operation != .window_select and operation != .window_create and operation != .pane_focus and self.session.windows[original_active_window] != null) self.session.active_window = original_active_window;
+        if ((operation == .pane_send_keys or operation == .pane_resize) and self.session.windows[targeted_window] != null) self.session.windows[targeted_window].?.focused_pane = original_target_focus;
+        if (self.session.openCount() != 0) try self.relayout();
+        self.presentation.frame_dirty = self.attachment.attached() and self.session.openCount() != 0;
+        self.presentation.full_redraw_pending = self.attachment.attached() and self.session.openCount() != 0;
         self.notifyLifecycle();
-        var reply: std.ArrayListUnmanaged(u8) = .empty;
-        defer reply.deinit(self.allocator);
         const result = protocol.ControlResult{ .operation = request.operation, .window_id = result_value.window_id, .pane_id = result_value.pane_id };
-        try protocol.encodeFixed(protocol.ControlResult, .control_result, result, &reply, self.allocator);
-        if ((try connection.write(reply.items)) != reply.items.len) return error.ControlBackpressure;
+        try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
+        if (self.session.openCount() == 0) self.stop();
     }
 
     fn requestDelete(self: *Server) !void {
@@ -1122,7 +1243,7 @@ pub const Server = struct {
         // A delete response is the sole terminal acknowledgement that must
         // outlive deletion itself; keep polling until that bounded frame has
         // been accepted by the socket kernel buffer.
-        while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0))) {
+        while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0) or self.pending_control != null)) {
             const poll_set = try self.buildPollSet(listener);
             const poll_fds = &self.poll_fds;
 
@@ -1182,7 +1303,7 @@ pub const Server = struct {
 
             if (self.drainPanes()) effects.redraw = true;
             if (try self.reapExitedPanes()) effects.layout_changed = true;
-            if (session.openCount() == 0 and !self.delete_requested) break;
+            if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
                 self.notifyLifecycle();
@@ -1243,6 +1364,7 @@ pub const Server = struct {
     const PollSet = struct {
         listener: ?usize,
         pending: ?usize,
+        control: ?usize,
         attachment: AttachmentPoll,
     };
 
@@ -1261,6 +1383,11 @@ pub const Server = struct {
             try targets.append(allocator, null);
             break :index poll_fds.items.len - 1;
         } else null;
+        const control_index: ?usize = if (self.pending_control) |pending| index: {
+            try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLOUT, .revents = 0 });
+            try targets.append(allocator, null);
+            break :index poll_fds.items.len - 1;
+        } else null;
         const attachment_poll = try self.registerAttachmentPoll();
         for (&self.session.windows, 0..) |*maybe_window, window_index| {
             if (maybe_window.*) |*window| {
@@ -1273,7 +1400,7 @@ pub const Server = struct {
                 }
             }
         }
-        return .{ .listener = listener_index, .pending = pending_index, .attachment = attachment_poll };
+        return .{ .listener = listener_index, .pending = pending_index, .control = control_index, .attachment = attachment_poll };
     }
 
     /// Accepts a new candidate, advances an in-progress handshake, and expires
@@ -1288,6 +1415,36 @@ pub const Server = struct {
         if (poll_set.pending) |index| {
             if ((poll_fds[index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
                 _ = self.advanceHandshake() catch |err| self.diagnostics.handshake.record(err);
+            }
+        }
+        if (poll_set.control) |index| {
+            const events = poll_fds[index].revents;
+            if ((events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                if (self.pending_control) |*pending| pending.deinit(self.allocator);
+                self.pending_control = null;
+            } else if ((events & c.POLLOUT) != 0) {
+                if (self.pending_control) |*pending| {
+                    const flushed = pending.output.flush(&pending.connection, self.allocator) catch false;
+                    if (flushed and pending.response_start < pending.response.items.len) {
+                        const end = @min(pending.response.items.len, pending.response_start + protocol.max_payload_bytes);
+                        pending.output.enqueue(self.allocator, .control_result, pending.response.items[pending.response_start..end]) catch {
+                            pending.deinit(self.allocator);
+                            self.pending_control = null;
+                            return;
+                        };
+                        pending.response_start = end;
+                    } else if (flushed and pending.text_response and !pending.end_queued) {
+                        pending.output.enqueue(self.allocator, .control_end, "") catch {
+                            pending.deinit(self.allocator);
+                            self.pending_control = null;
+                            return;
+                        };
+                        pending.end_queued = true;
+                    } else if (flushed) {
+                        pending.deinit(self.allocator);
+                        self.pending_control = null;
+                    }
+                }
             }
         }
         _ = self.expirePendingHandshake(monotonicMilliseconds());
@@ -1383,27 +1540,30 @@ pub const Server = struct {
     /// and local control frames both resolve into this closed vocabulary;
     /// terminal presentation is a consequence, never part of the command.
     const Intent = union(enum) {
-        split: layout.SplitDirection,
+        split: struct { direction: layout.SplitDirection, command: ?[*:0]const u8 = null, cwd: ?[*:0]const u8 = null },
         window_create: []const u8,
         window_select: session_mod.WindowId,
         window_rename: []const u8,
-        window_close,
+        window_close: session_mod.WindowId,
         pane_send_keys: []const u8,
         pane_focus: layout.PaneId,
+        pane_close: layout.PaneId,
+        pane_resize: struct { direction: window_mod.Direction, amount: u16, pane: ?layout.PaneId = null },
+        session_detach,
     };
 
     const IntentResult = struct { window_id: session_mod.WindowId, pane_id: layout.PaneId };
 
     fn executeIntent(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8, intent: Intent) !IntentResult {
         switch (intent) {
-            .split => |direction| if (!try self.splitFocusedPaneWithLaunch(shell, direction, command, null)) return error.ControlFailed,
+            .split => |split| if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed,
             .window_create => |name| {
                 const id = try createWindow(&self.session, shell, command, self.size, name, self.sessionId());
                 try self.session.selectWindow(id);
             },
             .window_select => |id| try self.session.selectWindow(id),
             .window_rename => |name| try setWindowName(&self.session, name),
-            .window_close => try self.session.closeWindow(self.session.active_window),
+            .window_close => |id| try self.session.closeWindow(id),
             .pane_send_keys => |bytes| try writeFocused(&self.session, bytes),
             .pane_focus => |pane_id| {
                 const window = self.session.active();
@@ -1413,10 +1573,29 @@ pub const Server = struct {
                     try self.session.record(.pane_focused, .{ .window = self.session.active_window, .pane = pane_id }, .none);
                 }
             },
+            .pane_resize => |change| {
+                const window = self.session.active();
+                const previous = window.focused_pane;
+                if (change.pane) |pane| {
+                    if (!window.panes.contains(pane)) return error.PaneNotFound;
+                    window.focused_pane = pane;
+                }
+                const changed = window.resizeFocused(change.direction, .{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, change.amount);
+                window.focused_pane = previous;
+                if (!changed) return error.InvalidResize;
+                try self.session.record(.pane_resized, .{ .window = self.session.active_window, .pane = change.pane orelse previous }, .none);
+            },
+            .pane_close => |pane_id| {
+                const window = self.session.active();
+                if (!window.removePane(pane_id)) return error.PaneNotFound;
+                try self.session.record(.pane_closed, .{ .window = self.session.active_window, .pane = pane_id }, .none);
+                if (window.paneCount() == 0) try self.session.closeWindow(self.session.active_window);
+            },
+            .session_detach => try self.detach(),
         }
-        if (self.session.openCount() == 0) return error.ControlFailed;
+        if (self.session.openCount() == 0) return .{ .window_id = self.session.active_window, .pane_id = std.math.maxInt(layout.PaneId) };
         const window = self.session.active();
-        return .{ .window_id = self.session.active_window, .pane_id = window.focused_pane orelse return error.ControlFailed };
+        return .{ .window_id = self.session.active_window, .pane_id = window.focused_pane orelse std.math.maxInt(layout.PaneId) };
     }
 
     /// Dispatches one client read. Stops early when the client detached or the
@@ -1668,7 +1847,7 @@ pub const Server = struct {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
             const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
-            _ = self.executeIntent(context.shell, context.command, .{ .split = direction }) catch |err| switch (err) {
+            _ = self.executeIntent(context.shell, context.command, .{ .split = .{ .direction = direction } }) catch |err| switch (err) {
                 error.ControlFailed => return,
                 else => {
                     self.diagnostics.spawn.record(err);
@@ -1765,6 +1944,23 @@ fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[
     }
     try window.attachHandle(pane, handle);
     return id;
+}
+
+fn controlErrorCode(err: anyerror) ?protocol.ControlError.Code {
+    return switch (err) {
+        error.InvalidControl, error.InvalidCommand, error.InvalidCharacter, error.Overflow => .invalid_command,
+        error.WindowNotFound => .window_not_found,
+        error.PaneNotFound => .pane_not_found,
+        error.InvalidResize => .invalid_resize,
+        error.SpawnFailed, error.ControlFailed => .spawn_failed,
+        error.TooManyWindows => .operation_failed,
+        else => null,
+    };
+}
+
+fn windowPosition(session: *const session_mod.Session, id: session_mod.WindowId) ?usize {
+    for (session.order[0..session.order_len], 0..) |candidate, index| if (candidate == id) return index;
+    return null;
 }
 
 fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.CopyCursor {

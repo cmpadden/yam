@@ -409,6 +409,64 @@ test "daemon control split works while detached and returns the created pane" {
     try std.testing.expect(std.mem.indexOf(u8, events, "\tpane_split\t0\t1\tsplit:vertical\n") != null);
 }
 
+test "closing the final pane acknowledges before stopping the daemon" {
+    const protocol = @import("protocol.zig");
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const shell = "/bin/sh";
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_close), .direction = 0 };
+    const result = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "");
+    try std.testing.expectEqual(std.math.maxInt(u32), result.pane_id);
+    runner.join();
+    try std.testing.expectEqual(@as(usize, 0), daemon.server.session.openCount());
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+}
+
+test "control pane target is window-scoped and preserves active window" {
+    const protocol = @import("protocol.zig");
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    _ = try daemon.server.session.createWindow("main");
+    _ = try daemon.server.session.createWindow("other");
+    const shell = "/bin/sh";
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
+
+    const request = protocol.Control{
+        .version_ = protocol.Control.version,
+        .operation = @intFromEnum(protocol.Control.Operation.split),
+        .direction = @intFromEnum(protocol.Control.Direction.vertical),
+        .window_id = 1,
+        .pane_id = 0,
+    };
+    const result = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "\x00");
+    try std.testing.expectEqual(@as(u16, 1), result.window_id);
+    try std.testing.expectEqual(@as(u32, 1), result.pane_id);
+    try std.testing.expectEqual(@as(u16, 0), daemon.server.session.active_window);
+    try std.testing.expectEqual(@as(usize, 2), daemon.server.session.windows[1].?.paneCount());
+
+    var missing = request;
+    missing.pane_id = 99;
+    try std.testing.expectError(error.ControlPaneNotFound, client_mod.requestControl(daemon.paths.socketPath().ptr, missing, "\x00"));
+}
+
+test "control list response uses explicit end frame and pane-only records" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    _ = try daemon.server.session.createWindow("other");
+    const shell = "/bin/sh";
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell.ptr);
+    defer runner.stopAndJoin();
+    const output = try client_mod.requestPaneList(daemon.paths.socketPath().ptr, 0, std.testing.allocator);
+    defer std.testing.allocator.free(output);
+    try std.testing.expectEqualStrings("pane_id=0\twindow_id=0\tfocused=1\n", output);
+}
+
 test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
