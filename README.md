@@ -18,6 +18,27 @@ just test
 just install
 ```
 
+### Bash completion
+
+Source the completion script from this checkout in `~/.bashrc`:
+
+```sh
+source /path/to/yam/completions/yam.bash
+```
+
+Or, with `bash-completion` installed, copy it into its user completions
+directory:
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+cp completions/yam.bash ~/.local/share/bash-completion/completions/yam
+```
+
+Completion offers yam commands/options and queries the running CLI for live
+session, window, and pane IDs. For pane commands, specify `--session` and
+`--window` first when you want suggestions from a non-default target. After
+`yam pane split ... --`, command completion is left to Bash.
+
 ### Sessions
 
 ```sh
