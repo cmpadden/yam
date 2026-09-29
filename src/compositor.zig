@@ -127,6 +127,7 @@ pub const Overlay = union(enum) {
     scroll: ScrollStatus,
     picker: PickerView,
     session_details: SessionDetailsView,
+    notice: []const u8,
     pane_labels: PaneLabelView,
 
     pub fn markDamage(self: Overlay, desired: *const frame.Frame, damage: *frame.Damage) void {
@@ -138,6 +139,7 @@ pub const Overlay = union(enum) {
             },
             .picker => |view| if (pickerRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .session_details => |view| if (sessionDetailsRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
+            .notice => if (desired.height != 0) damage.mark(desired.height - 1),
             .pane_labels => |view| for (view.items) |label| if (label.rect.height != 0) damage.mark(label.rect.y + label.rect.height / 2),
         }
     }
@@ -148,18 +150,30 @@ pub const Overlay = union(enum) {
             .scroll => |status| try composeScroll(status, desired),
             .picker => |view| try composePicker(view, desired, modal_theme),
             .session_details => |view| try composeSessionDetails(view, desired, modal_theme),
+            .notice => |text| try composeNotice(text, desired),
             .pane_labels => |view| try composePaneLabels(view, desired),
         }
     }
 
     pub fn hidesCursor(self: Overlay) bool {
         return switch (self) {
-            .scroll, .pane_labels => true,
+            .scroll, .pane_labels, .notice => true,
             .rename, .picker => false,
             .session_details => true,
         };
     }
 };
+
+fn composeNotice(text: []const u8, desired: *frame.Frame) !void {
+    if (desired.width == 0 or desired.height == 0) return;
+    const y = desired.height - 1;
+    const style = frame.Style{ .inverse = true };
+    for (0..desired.width) |x| desired.setBlank(x, y, style);
+    for (text, 0..) |byte, x| {
+        if (x >= desired.width) break;
+        try desired.set(x, y, &.{byte}, .text, style);
+    }
+}
 
 pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
     if (desired.width == 0 or desired.height == 0) return;
@@ -377,6 +391,12 @@ test "overlay contract reports damage and cursor policy" {
     defer desired.deinit();
     var damage = try frame.Damage.init(std.testing.allocator, 5);
     defer damage.deinit();
+    const notice = Overlay{ .notice = "Session snapshot saved" };
+    notice.markDamage(&desired, &damage);
+    try std.testing.expectEqual(@as(u8, 1), damage.rows[4]);
+    try std.testing.expect(notice.hidesCursor());
+
+    damage.clear();
     const scroll = Overlay{ .scroll = .{ .offset = 1, .maximum = 2 } };
     scroll.markDamage(&desired, &damage);
     try std.testing.expectEqual(@as(u8, 1), damage.rows[4]);

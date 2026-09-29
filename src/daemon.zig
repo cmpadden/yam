@@ -120,10 +120,11 @@ pub const Daemon = struct {
         }
     }
 
-    fn publishLifecycle(context: *anyopaque, _: *const server_mod.Server) void {
+    fn publishLifecycle(context: *anyopaque, _: *const server_mod.Server) bool {
         const self: *Daemon = @ptrCast(@alignCast(context));
         self.publish_pending = true;
         self.retryPublication();
+        return !self.publish_pending;
     }
 
     fn retryPublicationLifecycle(context: *anyopaque, _: *const server_mod.Server) void {

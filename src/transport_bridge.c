@@ -495,6 +495,16 @@ static int set_nonblocking(int fd) {
   return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+static int set_no_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+  const int enabled = 1;
+  return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == 0;
+#else
+  (void)fd;
+  return 1;
+#endif
+}
+
 static bool address_for_path(const char *path, struct sockaddr_un *address,
                              socklen_t *length) {
   if (!path || !address || !length)
@@ -524,7 +534,7 @@ YamListener *yam_listener_create(const char *path) {
     return NULL;
   }
   if (chmod(path, S_IRUSR | S_IWUSR) != 0 || listen(fd, 16) != 0 ||
-      !set_nonblocking(fd)) {
+      !set_nonblocking(fd) || !set_no_sigpipe(fd)) {
     (void)close(fd);
     (void)unlink(path);
     return NULL;
@@ -554,7 +564,7 @@ YamConnection *yam_listener_accept(YamListener *listener) {
   if (!listener)
     return NULL;
   const int fd = accept(listener->fd, NULL, NULL);
-  if (fd < 0 || !set_nonblocking(fd)) {
+  if (fd < 0 || !set_nonblocking(fd) || !set_no_sigpipe(fd)) {
     if (fd >= 0)
       (void)close(fd);
     return NULL;
@@ -577,7 +587,7 @@ YamConnection *yam_connection_connect(const char *path) {
   if (fd < 0)
     return NULL;
   if (connect(fd, (const struct sockaddr *)&address, length) != 0 ||
-      !set_nonblocking(fd)) {
+      !set_nonblocking(fd) || !set_no_sigpipe(fd)) {
     (void)close(fd);
     return NULL;
   }

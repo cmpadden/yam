@@ -161,6 +161,7 @@ pub fn run(socket_path: [*:0]const u8) !void {
     var pending_output: std.ArrayListUnmanaged(u8) = .empty;
     defer pending_output.deinit(std.heap.c_allocator);
     var output_start: usize = 0;
+    var server_disconnected = false;
     while (true) {
         var fds: [3]c.pollfd = undefined;
         var count: usize = 0;
@@ -177,9 +178,17 @@ pub fn run(socket_path: [*:0]const u8) !void {
         } else null;
         if (c.poll(&fds, @intCast(count), -1) < 0) continue;
 
-        if ((fds[socket_index].revents & c.POLLOUT) != 0) _ = try outgoing.flush(&connection, std.heap.c_allocator);
-        if ((fds[socket_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-            _ = connection.readInto(&received, std.heap.c_allocator) catch break;
+        const socket_events = fds[socket_index].revents;
+        if ((socket_events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+            server_disconnected = true;
+            break;
+        }
+        if ((socket_events & c.POLLOUT) != 0) _ = try outgoing.flush(&connection, std.heap.c_allocator);
+        if ((socket_events & c.POLLIN) != 0) {
+            _ = connection.readInto(&received, std.heap.c_allocator) catch {
+                server_disconnected = true;
+                break;
+            };
         }
         // The attach acknowledgement and first full redraw can be delivered
         // by one kernel read; process both without dropping the latter.
@@ -213,10 +222,13 @@ pub fn run(socket_path: [*:0]const u8) !void {
             size = current_size;
         }
     }
-    // EOF and all client-side failures are a detach boundary. The daemon owns
-    // the session and intentionally treats its peer close as the same action.
-    send(&outgoing, .detach, "") catch {};
-    flushBlocking(&outgoing, &connection) catch {};
+    // EOF and client-side failures are a detach boundary. A server-initiated
+    // detach already closed the socket; writing back can raise SIGPIPE before
+    // the terminal restoration defers run.
+    if (!server_disconnected) {
+        send(&outgoing, .detach, "") catch {};
+        flushBlocking(&outgoing, &connection) catch {};
+    }
 }
 
 test "client frames prefix bytes without interpreting bindings" {

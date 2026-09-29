@@ -166,6 +166,8 @@ pub const UiState = struct {
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
     session_details: bool = false,
+    snapshot_notice_saved: bool = false,
+    snapshot_notice_until_ms: ?u64 = null,
 
     pub fn deinit(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
@@ -206,6 +208,7 @@ pub const UiState = struct {
         if (self.picker) |*value| value.deinit();
         self.picker = null;
         self.session_details = false;
+        self.snapshot_notice_until_ms = null;
         self.prefix_pending = false;
         self.clearRepeat();
         self.clearLabels();
@@ -305,7 +308,7 @@ pub const Server = struct {
     /// opaque owner pointer because Server itself must remain transport- and
     /// registry-independent.
     lifecycle_context: ?*anyopaque = null,
-    lifecycle_callback: ?*const fn (*anyopaque, *const Server) void = null,
+    lifecycle_callback: ?*const fn (*anyopaque, *const Server) bool = null,
     lifecycle_retry_callback: ?*const fn (*anyopaque, *const Server) void = null,
     presentation: Presentation,
     ui: UiState = .{},
@@ -412,7 +415,7 @@ pub const Server = struct {
             self.presentation.title_valid = false;
             self.presentation.frame_dirty = true;
         }
-        self.notifyLifecycle();
+        _ = self.notifyLifecycle();
     }
 
     pub fn detach(self: *Server) !void {
@@ -424,21 +427,21 @@ pub const Server = struct {
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
         try self.session.record(.client_detached, .{}, .none);
-        self.notifyLifecycle();
+        _ = self.notifyLifecycle();
     }
 
     /// Installs a daemon-owned observer after Daemon has reached its stable
     /// address. In-process runtime callers leave it unset.
-    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, *const Server) void, retry_callback: *const fn (*anyopaque, *const Server) void) void {
+    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, *const Server) bool, retry_callback: *const fn (*anyopaque, *const Server) void) void {
         self.lifecycle_context = context;
         self.lifecycle_callback = callback;
         self.lifecycle_retry_callback = retry_callback;
     }
 
-    fn notifyLifecycle(self: *const Server) void {
-        const context = self.lifecycle_context orelse return;
-        const callback = self.lifecycle_callback orelse return;
-        callback(context, self);
+    fn notifyLifecycle(self: *const Server) bool {
+        const context = self.lifecycle_context orelse return false;
+        const callback = self.lifecycle_callback orelse return false;
+        return callback(context, self);
     }
 
     /// Applies the transport policy at a client boundary. A daemon preserves
@@ -838,7 +841,7 @@ pub const Server = struct {
         if (self.session.openCount() != 0) try self.relayout();
         self.presentation.frame_dirty = self.attachment.attached() and self.session.openCount() != 0;
         self.presentation.full_redraw_pending = self.attachment.attached() and self.session.openCount() != 0;
-        self.notifyLifecycle();
+        _ = self.notifyLifecycle();
         const result = protocol.ControlResult{ .operation = request.operation, .window_id = result_value.window_id, .pane_id = result_value.pane_id };
         try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
         if (self.session.openCount() == 0) self.stop();
@@ -866,12 +869,20 @@ pub const Server = struct {
         const now_ms = monotonicMilliseconds();
         var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
         if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
+        if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
         return @intCast(timeout_ms);
     }
 
     pub fn expireRepeat(self: *Server, now_ms: u64) void {
         if (!self.ui.repeatActive(now_ms)) self.ui.clearRepeat();
+    }
+
+    pub fn expireSnapshotNotice(self: *Server, now_ms: u64) bool {
+        const until_ms = self.ui.snapshot_notice_until_ms orelse return false;
+        if (now_ms < until_ms) return false;
+        self.ui.snapshot_notice_until_ms = null;
+        return true;
     }
 
     /// Returns true once the timer has removed a visible overlay. The caller
@@ -1159,6 +1170,9 @@ pub const Server = struct {
             }
             overlay = .{ .pane_labels = .{ .items = label_items[0..label_count] } };
         }
+        if (overlay == null and self.ui.snapshot_notice_until_ms != null) {
+            overlay = .{ .notice = if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed" };
+        }
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
@@ -1226,7 +1240,7 @@ pub const Server = struct {
         if (session.openCount() == 0) {
             const first_window = try createWindow(session, context.shell, context.command, self.size, "main", self.sessionId());
             try session.selectWindow(first_window);
-            self.notifyLifecycle();
+            _ = self.notifyLifecycle();
         }
         // A recovered checkpoint restores yam's tree and panes, but never the
         // former processes. Give each restored pane a fresh shell before it
@@ -1252,7 +1266,7 @@ pub const Server = struct {
             if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx, self);
             const now_ms = monotonicMilliseconds();
             self.expireRepeat(now_ms);
-            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) };
+            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) };
 
             self.serviceListener(listener, poll_set);
 
@@ -1306,9 +1320,13 @@ pub const Server = struct {
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
-                self.notifyLifecycle();
+                _ = self.notifyLifecycle();
             }
-            if (effects.snapshot_requested) self.notifyLifecycle();
+            if (effects.snapshot_requested) {
+                self.ui.snapshot_notice_saved = self.notifyLifecycle();
+                self.ui.snapshot_notice_until_ms = monotonicMilliseconds() + pane_label_timeout_ms;
+                effects.redraw = true;
+            }
 
             // Socket dimensions are authoritative attach/resize frame data.
             // A Unix socket is not a TTY, so querying it would fail and must
