@@ -1308,6 +1308,7 @@ pub const Server = struct {
                 self.ui.clearLabels();
                 self.notifyLifecycle();
             }
+            if (effects.snapshot_requested) self.notifyLifecycle();
 
             // Socket dimensions are authoritative attach/resize frame data.
             // A Unix socket is not a TTY, so querying it would fail and must
@@ -1534,6 +1535,7 @@ pub const Server = struct {
     pub const InputEffects = struct {
         redraw: bool = false,
         layout_changed: bool = false,
+        snapshot_requested: bool = false,
     };
 
     /// A validated session mutation independent of its caller. Prefix input
@@ -1825,6 +1827,8 @@ pub const Server = struct {
         } else if (config.matches(.session_details, byte)) {
             ui.session_details = true;
             effects.redraw = true;
+        } else if (config.matches(.session_snapshot, byte)) {
+            effects.snapshot_requested = true;
         } else if (config.matches(.pane_labels, byte)) {
             self.activatePaneLabels(now_ms);
             effects.redraw = ui.pane_label_count != 0;
@@ -2540,6 +2544,20 @@ fn testInputServer(shell: [*:0]const u8) !Server {
     try server.session.selectWindow(window_id);
     try server.relayout();
     return server;
+}
+
+test "prefix snapshot command requests a checkpoint without changing the layout" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, &.{ config.prefix, 'S' }, &effects);
+    try std.testing.expect(effects.snapshot_requested);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expect(!effects.redraw);
 }
 
 test "prefix commands open and dismiss modals and rename the window" {

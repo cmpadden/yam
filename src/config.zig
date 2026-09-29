@@ -41,6 +41,7 @@ pub const Action = enum(u8) {
     rename_window,
     picker,
     session_details,
+    session_snapshot,
     pane_labels,
     scroll_mode,
     paste,
@@ -86,7 +87,7 @@ pub const Action = enum(u8) {
     pub const count: usize = @intFromEnum(Action._count);
     /// Actions displayed by the session-details modal. Their names and current
     /// bindings come from this registry, never a separately maintained help string.
-    pub const help_actions = [_]Action{ .session_details, .picker, .pane_labels, .detach, .scroll_mode, .new_window };
+    pub const help_actions = [_]Action{ .session_details, .picker, .pane_labels, .detach, .scroll_mode, .new_window, .session_snapshot };
 
     const config_names = [_][]const u8{
         "detach",
@@ -96,6 +97,7 @@ pub const Action = enum(u8) {
         "rename-window",
         "picker",
         "session-details",
+        "session-snapshot",
         "pane-labels",
         "scroll-mode",
         "paste",
@@ -145,6 +147,7 @@ pub const Action = enum(u8) {
     pub fn label(self: Action) []const u8 {
         return switch (self) {
             .session_details => "close this modal",
+            .session_snapshot => "save session snapshot",
             .picker => "window picker",
             .pane_labels => "pane labels",
             .detach => "detach",
@@ -163,6 +166,7 @@ pub const Action = enum(u8) {
             .rename_window => Binding.init(&.{','}),
             .picker => Binding.init(&.{'w'}),
             .session_details => Binding.init(&.{'?'}),
+            .session_snapshot => Binding.init(&.{'S'}),
             .pane_labels => Binding.init(&.{'q'}),
             .scroll_mode => Binding.init(&.{'['}),
             .paste => Binding.init(&.{']'}),
@@ -424,6 +428,7 @@ pub const DefaultFile =
     \\bind-rename-window = ,
     \\bind-picker = w
     \\bind-session-details = ?
+    \\bind-session-snapshot = S
     \\bind-pane-labels = q
     \\bind-scroll-mode = [
     \\bind-paste = ]
@@ -622,6 +627,7 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     parseLine(&config, "bind-detach = z");
     parseLine(&config, "bind-picker-cancel = escape, ctrl-c");
     parseLine(&config, "bind-session-details = ?");
+    parseLine(&config, "bind-session-snapshot = X");
     parseLine(&config, "bind-resize-right = r");
     try std.testing.expectEqual(@as(u8, 0x02), config.prefix);
     try std.testing.expectEqual(@as(u8, 42), config.pane_border);
@@ -640,6 +646,7 @@ test "configuration parser accepts appearance, prefix, and bindings" {
     try std.testing.expect(config.matches(.picker_cancel, 0x03));
     try std.testing.expect(!config.matches(.picker_cancel, 'q'));
     try std.testing.expect(config.matches(.session_details, '?'));
+    try std.testing.expect(config.matches(.session_snapshot, 'X'));
     try std.testing.expect(config.matches(.resize_right, 'r'));
 }
 
@@ -664,7 +671,7 @@ test "action registry owns config names, defaults, and help bindings" {
     var buffer: [32]u8 = undefined;
     try std.testing.expectEqualStrings("ctrl-n, N", try configured.formatBinding(.new_window, &buffer));
     try std.testing.expectEqualStrings("P", try configured.formatBinding(.picker, &buffer));
-    try std.testing.expectEqual(@as(usize, 6), Action.help_actions.len);
+    try std.testing.expectEqual(@as(usize, 7), Action.help_actions.len);
 
     // There is no hand-maintained string-to-field table: every enum member is
     // accepted by the parser through its registry-owned config name.
