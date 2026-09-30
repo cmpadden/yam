@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-09-30
+
+### Added
+
+- Add Bash completion for yam commands, options, and live session/window/pane IDs.
+- Add a prefix-Shift-S command to manually save a session snapshot, with visible success or failure feedback.
+
+### Fixed
+
+- Fix prefix-d detach so the client restores the terminal instead of hanging after the daemon closes its socket.
+
 ## [0.0.2] - 2026-09-25
 
 ### Added
