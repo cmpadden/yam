@@ -64,7 +64,7 @@ yam events --since 42 <name,id>
 
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
-#### Durability boundary
+#### Durability
 
 Client disconnects leave the daemon and its pane processes running. New sessions
 commit mux metadata as flushed JSONL transactions. After daemon death,
@@ -111,33 +111,6 @@ yam pane close --session work --window 0 --pane 2
 yam session detach --session work
 printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 ```
-
-#### Retry-safe mux requests
-
-For a mutation whose response might be lost, use a durable envelope on the
-**first attempt and every retry**:
-
-```sh
-id=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
-base=$(yam session inspect --session work | awk -F= '$1 == "journal_next_sequence" {print $2}')
-yam request "$id" "$base" pane split -v --session work
-
-# Retry the identical command, ID and base after an uncertain response.
-# Persist the envelope; do not regenerate it or refresh its base on retry.
-yam request "$id" "$base" pane split -v --session work
-```
-
-The stored outcome is committed with the mutation and survives restart. Reusing
-an ID for different data is rejected. The latest 256 receipts are retained;
-expired envelopes are rejected rather than repeated. This supports pane
-split/focus/close/resize and window create/focus/rename/close—not `send-keys`,
-read-only commands, or terminal/process effects. Ordinary commands do not
-implicitly acquire retry guarantees.
-
-List/inspect commands emit bounded line-oriented records. Mutations that create
-or select a target print its window and pane IDs. `pane send-keys` sends exact
-stdin bytes (up to the control-frame limit); terminal input is not added to the
-durable journal.
 
 ### Bindings
 
