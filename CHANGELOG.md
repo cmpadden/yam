@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-10-07
+
+### Added
+
+- Recover committed mux state after daemon failure from a flushed transaction journal and checkpoint, or rebuild it from complete new-format history when the checkpoint is missing or corrupt. Restored workspaces recreate fresh shells; they do not restore former processes or terminal contents.
+- Add retry-safe durable request envelopes for supported window and pane mutations, retaining outcomes with the committed changes so identical retries remain safe across daemon restarts.
+
+### Fixed
+
+- Prevent pane shells from inheriting daemon sockets, so prefix-d detach completes instead of hanging after sessions have created panes or windows.
+
 ## [0.0.3] - 2026-09-30
 
 ### Added
