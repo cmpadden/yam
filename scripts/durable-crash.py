@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Real process death at torn/flushed/published boundaries and live PTY retry."""
+import os
+import fcntl
+import struct
+import termios
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+fixture, yam = (str(Path(value).resolve()) for value in sys.argv[1:3])
+
+
+def environment(directory, runtime):
+    return dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=str(runtime),
+                XDG_CONFIG_HOME=str(Path(directory) / "config"))
+
+
+def start(arguments, env):
+    process = subprocess.Popen([fixture, *arguments], env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        if not select.select([process.stdout], [], [], 15)[0]:
+            raise RuntimeError("fixture did not reach readiness boundary")
+        ready = process.stdout.readline().strip()
+        if not ready.startswith("READY "):
+            raise RuntimeError(f"fixture failed: {ready}; {process.stderr.read()}")
+        return process, ready.removeprefix("READY ")
+    except BaseException:
+        stop(process)
+        raise
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    process.stdout.close()
+    process.stderr.close()
+
+
+def wait_stopped(process):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)],
+                               capture_output=True, text=True, timeout=5).stdout
+        if "T" in state:
+            return
+        if process.poll() is not None:
+            raise RuntimeError("fixture exited before crash boundary")
+        time.sleep(0.01)
+    raise RuntimeError("fixture did not stop at requested crash boundary")
+
+
+def command(env, *arguments):
+    result = subprocess.run([yam, *arguments], env=env, capture_output=True,
+                            text=True, timeout=15)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, result.args,
+                                            output=result.stdout, stderr=result.stderr)
+    return result.stdout
+
+
+def wait_live(env):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            output = command(env, "session", "inspect", "--session", "crash-test")
+            return dict(line.split("=", 1) for line in output.splitlines())
+        except subprocess.CalledProcessError:
+            time.sleep(0.02)
+    raise RuntimeError("live daemon did not accept control requests")
+
+
+def drain_terminal(fd):
+    for _ in range(8):
+        if not select.select([fd], [], [], 0)[0]:
+            return
+        try:
+            os.read(fd, 65536)
+        except OSError:
+            return
+
+
+def detach_regression(env, action, expected_panes):
+    master, slave = os.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    original = termios.tcgetattr(slave)
+    client = subprocess.Popen([yam, "session", "attach", "crash-test"], env=env,
+                              stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            drain_terminal(master)
+            if client.poll() is not None:
+                raise RuntimeError(f"terminal client exited before attach (status {client.returncode})")
+            if wait_live(env)["attached"] == "1" and not (termios.tcgetattr(slave)[3] & termios.ICANON):
+                break
+            time.sleep(0.01)
+        else:
+            raise RuntimeError("terminal client did not attach")
+        if action:
+            os.write(master, action)
+            while time.monotonic() < deadline:
+                drain_terminal(master)
+                if command(env, "pane", "list", "--session", "crash-test").count("pane_id=") == expected_panes:
+                    break
+                time.sleep(0.01)
+            else:
+                raise RuntimeError("prefix mutation did not complete")
+        os.write(master, b"\x01d")
+        while client.poll() is None and time.monotonic() < deadline:
+            drain_terminal(master)
+            time.sleep(0.01)
+        client.wait(timeout=1)
+        assert client.returncode == 0, "prefix-d client failed instead of restoring the terminal"
+        assert termios.tcgetattr(slave)[3] == original[3], "detach did not restore terminal modes"
+        assert wait_live(env)["attached"] == "0"
+    finally:
+        if client.poll() is None:
+            client.kill()
+            client.wait(timeout=5)
+        os.close(slave)
+        os.close(master)
+
+
+# Short roots stay within Unix-socket path limits. Never touch the user's state.
+for scenario in ("partial", "committed", "published", "checkpoint-before", "checkpoint-after",
+                 "no-checkpoint", "corrupt-checkpoint"):
+    with tempfile.TemporaryDirectory(prefix="yam-crash-", dir="/tmp") as directory:
+        runtime = Path(directory) / "run"
+        runtime.mkdir(mode=0o700)
+        env = environment(directory, runtime)
+        writer, session_id = start(["write", scenario], env)
+        try:
+            if scenario in ("partial", "committed", "checkpoint-before", "checkpoint-after"):
+                wait_stopped(writer)
+            checkpoint = Path(directory) / ".yam" / "sessions" / session_id / "checkpoint"
+            before = checkpoint.read_bytes()
+            os.kill(writer.pid, signal.SIGKILL)
+            writer.wait(timeout=5)
+            assert writer.returncode == -signal.SIGKILL
+            assert checkpoint.read_bytes() == before
+            if scenario == "no-checkpoint":
+                checkpoint.unlink()
+            elif scenario == "corrupt-checkpoint":
+                checkpoint.write_bytes(b"broken projection\n")
+            for _ in range(2):
+                result = subprocess.run([fixture, "restore", session_id, scenario], env=env,
+                                        capture_output=True, text=True, timeout=15, check=True)
+                assert result.stdout.strip() == "RESTORED"
+            assert not checkpoint.with_name("checkpoint.tmp").exists()
+            command(env, "session", "delete", session_id)
+            assert not checkpoint.parent.exists()
+            print(f"durable crash recovery: {scenario} SIGKILL + fresh-process replay passed")
+        finally:
+            stop(writer)
+
+with tempfile.TemporaryDirectory(prefix="yam-live-", dir="/tmp") as directory:
+    runtime = Path(directory) / "run"
+    runtime.mkdir(mode=0o700)
+    env = environment(directory, runtime)
+    writer, session_id = start(["live"], env)
+    try:
+        state = wait_live(env)
+        metadata = runtime / "yam" / f"{session_id}.meta"
+        original_metadata = metadata.read_bytes()
+        metadata.unlink()
+        rejected = subprocess.run([yam, "session", "delete", session_id], env=env,
+                                  capture_output=True, text=True, timeout=15)
+        assert rejected.returncode != 0 and "still live" in rejected.stderr
+        assert (Path(directory) / ".yam" / "sessions" / session_id / "events.log").exists()
+        metadata.write_bytes(original_metadata)
+        metadata.chmod(0o600)
+        envelope = ["request", "11" * 16, state["journal_next_sequence"],
+                    "pane", "split", "-v", "--session", "crash-test"]
+        first = command(env, *envelope)
+        assert command(env, *envelope) == first
+        assert command(env, "pane", "list", "--session", "crash-test").count("pane_id=") == 2
+        os.kill(writer.pid, signal.SIGKILL)
+        writer.wait(timeout=5)
+    finally:
+        stop(writer)
+    config = Path(directory) / "config" / "yam"
+    config.mkdir(parents=True)
+    sentinel = Path(directory) / "must-not-run"
+    (config / "config").write_text(f"default-command = touch {sentinel}; exec /bin/sh\n")
+    restored, recovered_id = start(["live-restore", session_id], env)
+    try:
+        assert recovered_id == session_id
+        wait_live(env)
+        assert command(env, *envelope) == first
+        assert command(env, "pane", "list", "--session", "crash-test").count("pane_id=") == 2
+        time.sleep(0.1)
+        assert not sentinel.exists(), "recovery executed the configured default command"
+        try:
+            command(env, "session", "delete", "crash-test")
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"delete failed: {error.stderr}") from error
+        restored.wait(timeout=5)
+        assert restored.returncode == 0
+        assert not (Path(directory) / ".yam" / "sessions" / session_id).exists()
+        print("durable crash recovery: live PTYs + retry receipt + ordered deletion passed")
+    finally:
+        stop(restored)
+
+with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
+    runtime = Path(directory) / "run"
+    runtime.mkdir(mode=0o700)
+    env = environment(directory, runtime)
+    daemon, session_id = start(["live"], env)
+    try:
+        wait_live(env)
+        detach_regression(env, None, 1)
+        detach_regression(env, b"\x01v", 2)
+        detach_regression(env, b"\x01c", 3)
+        command(env, "session", "delete", "crash-test")
+        daemon.wait(timeout=5)
+        assert daemon.returncode == 0
+        print("terminal detach: prefix-d exits/restores modes after attach, split, and window create passed")
+    finally:
+        stop(daemon)

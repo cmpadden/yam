@@ -24,6 +24,16 @@ pub fn requestSplit(socket_path: [*:0]const u8, direction: protocol.Control.Dire
 }
 
 pub fn requestControl(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8) !protocol.ControlResult {
+    return sendControl(socket_path, request, payload, null);
+}
+
+/// Reuse the identical request ID, sequence witness and payload after an
+/// uncertain response. This never automatically retries terminal input.
+pub fn requestControlRetry(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: @import("request_receipt.zig").Request) !protocol.ControlResult {
+    return sendControl(socket_path, request, payload, retry);
+}
+
+fn sendControl(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !protocol.ControlResult {
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
@@ -31,9 +41,12 @@ pub fn requestControl(socket_path: [*:0]const u8, request: protocol.Control, pay
     defer outgoing.deinit(std.heap.c_allocator);
     var request_bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer request_bytes.deinit(std.heap.c_allocator);
-    try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&request));
+    if (retry) |value| {
+        const envelope = protocol.RetryControl{ .control = request, .request = value };
+        try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&envelope));
+    } else try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&request));
     try request_bytes.appendSlice(std.heap.c_allocator, payload);
-    try outgoing.enqueue(std.heap.c_allocator, .control, request_bytes.items);
+    try outgoing.enqueue(std.heap.c_allocator, if (retry != null) .control_retry else .control, request_bytes.items);
     try flushBlocking(&outgoing, &connection);
     const bytes = try receiveControlResponse(&connection, std.heap.c_allocator, false);
     defer std.heap.c_allocator.free(bytes);
@@ -85,6 +98,11 @@ fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.
                     .pane_not_found => error.ControlPaneNotFound,
                     .invalid_resize => error.ControlInvalidResize,
                     .spawn_failed => error.ControlSpawnFailed,
+                    .request_conflict => error.RequestConflict,
+                    .request_expired => error.RequestExpired,
+                    .request_unsupported => error.RequestUnsupported,
+                    .journal_full => error.JournalLimitReached,
+                    .needs_recovery => error.JournalNeedsRecovery,
                 };
             }
             if (message.tag == .control_end) {
@@ -114,21 +132,9 @@ fn monotonicMilliseconds() u64 {
 }
 
 pub fn requestDelete(socket_path: [*:0]const u8) !void {
-    var connection = try transport.Connection.connect(socket_path);
-    defer connection.deinit();
-    if (!connection.isSameUser()) return error.ForeignSession;
-    // Delete is an authenticated command on the same attach transport. It has
-    // no terminal presentation requirement, so a tiny valid geometry suffices.
-    var outgoing = transport.FrameQueue{};
-    defer outgoing.deinit(std.heap.c_allocator);
-    try sendAttach(&outgoing, .{ .columns = 3, .rows = 1 });
-    try flushBlocking(&outgoing, &connection);
-    var received: std.ArrayListUnmanaged(u8) = .empty;
-    defer received.deinit(std.heap.c_allocator);
-    try awaitAccepted(&connection, &received);
-    try send(&outgoing, .delete, "");
-    try flushBlocking(&outgoing, &connection);
-    try awaitAccepted(&connection, &received);
+    // Deletion does not acquire a presentation slot or resize panes. Tiny
+    // synthetic attach geometry can invalidate a multi-pane layout.
+    _ = try requestControl(socket_path, .{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.session_delete), .direction = 0 }, "");
 }
 
 pub fn run(socket_path: [*:0]const u8) !void {

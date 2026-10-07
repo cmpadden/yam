@@ -9,66 +9,17 @@ const c = @cImport({
     @cInclude("time.h");
 });
 
-const MaxNodes = 256;
-const Header = "yam-checkpoint-v1";
-
-const CanonicalTree = struct {
-    order: [MaxNodes]layout.NodeId = undefined,
-    mapping: std.AutoHashMapUnmanaged(layout.NodeId, layout.NodeId) = .empty,
-    count: usize = 0,
-
-    fn deinit(self: *CanonicalTree, allocator: std.mem.Allocator) void {
-        self.mapping.deinit(allocator);
-        self.* = undefined;
-    }
-};
-
-/// Checkpoints omit historical nodes left behind by collapsed runtime trees.
-/// The serialized graph is dense, rooted at zero, and can therefore require
-/// every decoded node to be reachable without rejecting ordinary pane closes.
-fn canonicalTree(tree: *const layout.Tree, allocator: std.mem.Allocator) !CanonicalTree {
-    const root = tree.root orelse return error.InvalidSession;
-    if (tree.nodes.items.len == 0 or @as(usize, root) >= tree.nodes.items.len) return error.InvalidSession;
-    var result = CanonicalTree{};
-    errdefer result.deinit(allocator);
-    var stack: [MaxNodes]layout.NodeId = undefined;
-    var stack_len: usize = 1;
-    stack[0] = root;
-    var maximum_pane: layout.PaneId = 0;
-    var pane_count: usize = 0;
-    while (stack_len != 0) {
-        stack_len -= 1;
-        const old_id = stack[stack_len];
-        if (@as(usize, old_id) >= tree.nodes.items.len or result.mapping.contains(old_id) or result.count == MaxNodes) return error.InvalidSession;
-        try result.mapping.put(allocator, old_id, @intCast(result.count));
-        result.order[result.count] = old_id;
-        result.count += 1;
-        switch (tree.nodes.items[old_id]) {
-            .pane => |pane| {
-                for (result.order[0 .. result.count - 1]) |previous_id| switch (tree.nodes.items[previous_id]) {
-                    .pane => |previous| if (previous == pane) return error.InvalidSession,
-                    .split => {},
-                };
-                pane_count += 1;
-                maximum_pane = @max(maximum_pane, pane);
-            },
-            .split => |split| {
-                if (split.first_per_mille == 0 or split.first_per_mille >= 1000 or stack_len > MaxNodes - 2) return error.InvalidSession;
-                stack[stack_len] = split.second;
-                stack[stack_len + 1] = split.first;
-                stack_len += 2;
-            },
-        }
-    }
-    if (pane_count == 0 or tree.next_pane_id <= maximum_pane) return error.InvalidSession;
-    return result;
-}
+const MaxNodes = layout.max_nodes;
+const LegacyHeader = "yam-checkpoint-v1";
+const Header = "yam-checkpoint-v2";
 
 pub const Summary = struct {
     name: [63]u8 = [_]u8{0} ** 63,
     name_len: u8 = 0,
     windows: usize = 0,
     snapshotted_at: i64 = 0,
+    /// null means a legacy checkpoint with no journal linkage.
+    applied_sequence: ?u64 = null,
 
     pub fn nameSlice(self: *const Summary) []const u8 {
         return self.name[0..self.name_len];
@@ -77,23 +28,24 @@ pub const Summary = struct {
 
 /// Persists only yam-owned mux metadata. Pane processes and terminal contents
 /// are deliberately absent: recovery creates fresh interactive shells.
-pub fn write(path: [*:0]const u8, session: *const session_mod.Session, name: []const u8) !void {
+pub fn write(path: [*:0]const u8, session: *const session_mod.Session) !void {
+    if (session.name == null) return error.InvalidSessionName;
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
     try bytes.appendSlice(std.heap.c_allocator, Header ++ "\nname\t");
-    try bytes.appendSlice(std.heap.c_allocator, name);
-    try appendPrint(&bytes, "\nsnapshotted_at\t{d}\nactive\t", .{c.time(null)});
+    try bytes.appendSlice(std.heap.c_allocator, session.nameSlice());
+    try appendPrint(&bytes, "\nsnapshotted_at\t{d}\napplied_sequence\t{d}\nactive\t", .{ c.time(null), session.journal.next_sequence - 1 });
     try appendPrint(&bytes, "{d}\n", .{session.active_window});
     for (0..session.order_len) |position| {
         const id = session.order[position];
         const window = session.windows[id].?;
         const focused_pane = window.focused_pane orelse return error.InvalidSession;
-        var canonical = try canonicalTree(&window.tree, std.heap.c_allocator);
-        defer canonical.deinit(std.heap.c_allocator);
-        try appendPrint(&bytes, "window\t{d}\t{d}\t{s}\nfocus\t{d}\t{d}\ntree\t{d}\t0\t{d}\t{d}\n", .{ position, id, window.nameSlice(), id, focused_pane, id, window.tree.next_pane_id, canonical.count });
-        for (canonical.order[0..canonical.count], 0..) |old_id, node_id| switch (window.tree.nodes.items[old_id]) {
+        var canonical = try window.tree.cloneLive(std.heap.c_allocator);
+        defer canonical.deinit();
+        try appendPrint(&bytes, "window\t{d}\t{d}\t{s}\nfocus\t{d}\t{d}\ntree\t{d}\t0\t{d}\t{d}\n", .{ position, id, window.nameSlice(), id, focused_pane, id, canonical.next_pane_id, canonical.nodes.items.len });
+        for (canonical.nodes.items, 0..) |node, node_id| switch (node) {
             .pane => |pane| try appendPrint(&bytes, "node\t{d}\t{d}\tp\t{d}\n", .{ id, node_id, pane }),
-            .split => |split| try appendPrint(&bytes, "node\t{d}\t{d}\ts\t{s}\t{d}\t{d}\t{d}\n", .{ id, node_id, @tagName(split.direction), split.first_per_mille, canonical.mapping.get(split.first).?, canonical.mapping.get(split.second).? }),
+            .split => |split| try appendPrint(&bytes, "node\t{d}\t{d}\ts\t{s}\t{d}\t{d}\t{d}\n", .{ id, node_id, @tagName(split.direction), split.first_per_mille, split.first, split.second }),
         };
     }
     try durability.writeCheckpoint(path, bytes.items);
@@ -103,13 +55,7 @@ pub fn summary(path: [*:0]const u8) !Summary {
     const content = try durability.readCheckpoint(path, std.heap.c_allocator);
     defer std.heap.c_allocator.free(content);
     var lines = std.mem.splitScalar(u8, content, '\n');
-    if (!std.mem.eql(u8, lines.next() orelse return error.InvalidCheckpoint, Header)) return error.InvalidCheckpoint;
-    const name = try field(lines.next() orelse return error.InvalidCheckpoint, "name", 1);
-    if (name.len == 0 or name.len > 63) return error.InvalidCheckpoint;
-    var value = Summary{};
-    @memcpy(value.name[0..name.len], name);
-    value.name_len = @intCast(name.len);
-    value.snapshotted_at = try parseInt(i64, try field(lines.next() orelse return error.InvalidCheckpoint, "snapshotted_at", 1));
+    var value = try decodeHeader(&lines);
     while (lines.next()) |candidate| {
         if (std.mem.startsWith(u8, candidate, "window\t")) value.windows += 1;
     }
@@ -133,6 +79,7 @@ pub fn restoreBytes(content: []const u8, session: *session_mod.Session) !Summary
     }
     session.order_len = value.count;
     session.active_window = value.active;
+    session.name = .fromSlice(value.summary.nameSlice());
     return value.summary;
 }
 
@@ -155,15 +102,8 @@ fn deinitDecoded(value: *Decoded, allocator: std.mem.Allocator) void {
 
 fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
     var lines = std.mem.splitScalar(u8, content, '\n');
-    if (!std.mem.eql(u8, lines.next() orelse return error.InvalidCheckpoint, Header)) return error.InvalidCheckpoint;
-    var result = Decoded{};
+    var result = Decoded{ .summary = try decodeHeader(&lines) };
     errdefer deinitDecoded(&result, allocator);
-    const name_line = lines.next() orelse return error.InvalidCheckpoint;
-    const name = try field(name_line, "name", 1);
-    if (name.len == 0 or name.len > result.summary.name.len) return error.InvalidCheckpoint;
-    @memcpy(result.summary.name[0..name.len], name);
-    result.summary.name_len = @intCast(name.len);
-    result.summary.snapshotted_at = try parseInt(i64, try field(lines.next() orelse return error.InvalidCheckpoint, "snapshotted_at", 1));
     result.active = try parseInt(session_mod.WindowId, try field(lines.next() orelse return error.InvalidCheckpoint, "active", 1));
     var seen_window_ids = [_]bool{false} ** session_mod.MaxWindows;
     while (lines.next()) |line| {
@@ -173,7 +113,7 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
         const position = try parseInt(usize, try field(line, "window", 1));
         const id = try parseInt(session_mod.WindowId, try field(line, "window", 2));
         const window_name = try field(line, "window", 3);
-        if (position != result.count or id >= session_mod.MaxWindows or seen_window_ids[id] or window_name.len == 0 or window_name.len >= window_mod.NameMax) return error.InvalidCheckpoint;
+        if (position != result.count or id >= session_mod.MaxWindows or seen_window_ids[id] or window_name.len == 0 or window_name.len >= window_mod.NameMax or !std.unicode.utf8ValidateSlice(window_name) or std.mem.indexOfAny(u8, window_name, "\r\n\x00") != null) return error.InvalidCheckpoint;
         seen_window_ids[id] = true;
         var window = window_mod.Window.init(allocator, window_name);
         errdefer window.deinit();
@@ -211,6 +151,20 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
     }
     if (!active_found) return error.InvalidCheckpoint;
     result.summary.windows = result.count;
+    return result;
+}
+
+fn decodeHeader(lines: *std.mem.SplitIterator(u8, .scalar)) !Summary {
+    const header = lines.next() orelse return error.InvalidCheckpoint;
+    const legacy = std.mem.eql(u8, header, LegacyHeader);
+    if (!legacy and !std.mem.eql(u8, header, Header)) return error.InvalidCheckpoint;
+    const name = try field(lines.next() orelse return error.InvalidCheckpoint, "name", 1);
+    if (name.len == 0 or name.len > 63 or !std.unicode.utf8ValidateSlice(name) or std.mem.indexOfAny(u8, name, "\r\n\x00") != null) return error.InvalidCheckpoint;
+    var result: Summary = .{};
+    @memcpy(result.name[0..name.len], name);
+    result.name_len = @intCast(name.len);
+    result.snapshotted_at = try parseInt(i64, try field(lines.next() orelse return error.InvalidCheckpoint, "snapshotted_at", 1));
+    if (!legacy) result.applied_sequence = try parseInt(u64, try field(lines.next() orelse return error.InvalidCheckpoint, "applied_sequence", 1));
     return result;
 }
 
@@ -255,12 +209,22 @@ fn expectInvalidCheckpoint(content: []const u8) !void {
 }
 
 test "checkpoint rejects malformed tree graphs and duplicate windows" {
-    const prefix = Header ++ "\nname\tprototype\nsnapshotted_at\t0\nactive\t0\n";
+    const prefix = LegacyHeader ++ "\nname\tprototype\nsnapshotted_at\t0\nactive\t0\n";
     try expectInvalidCheckpoint(prefix ++ "window\t0\t0\tcycle\nfocus\t0\t0\ntree\t0\t0\t1\t2\nnode\t0\t0\ts\tvertical\t500\t1\t0\nnode\t0\t1\tp\t0\n");
     try expectInvalidCheckpoint(prefix ++ "window\t0\t0\tshared\nfocus\t0\t0\ntree\t0\t0\t1\t2\nnode\t0\t0\ts\tvertical\t500\t1\t1\nnode\t0\t1\tp\t0\n");
     try expectInvalidCheckpoint(prefix ++ "window\t0\t0\tunreachable\nfocus\t0\t0\ntree\t0\t0\t2\t2\nnode\t0\t0\tp\t0\nnode\t0\t1\tp\t1\n");
     try expectInvalidCheckpoint(prefix ++ "window\t0\t0\tcollision\nfocus\t0\t0\ntree\t0\t0\t0\t1\nnode\t0\t0\tp\t0\n");
     try expectInvalidCheckpoint(prefix ++ "window\t0\t0\tfirst\nfocus\t0\t0\ntree\t0\t0\t1\t1\nnode\t0\t0\tp\t0\nwindow\t1\t0\tduplicate\nfocus\t0\t0\ntree\t0\t0\t1\t1\nnode\t0\t0\tp\t0\n");
+}
+
+test "version two checkpoints require a valid sequence watermark" {
+    const body = "active\t0\nwindow\t0\t0\twork\nfocus\t0\t0\ntree\t0\t0\t1\t1\nnode\t0\t0\tp\t0\n";
+    const prefix = Header ++ "\nname\tprototype\nsnapshotted_at\t0\n";
+    try expectInvalidCheckpoint(prefix ++ body);
+    try expectInvalidCheckpoint(prefix ++ "applied_sequence\t-1\n" ++ body);
+    var value = try decode(prefix ++ "applied_sequence\t42\n" ++ body, std.testing.allocator);
+    defer deinitDecoded(&value, std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 42), value.summary.applied_sequence.?);
 }
 
 test "checkpoint compacts historical nodes after pane removal" {
@@ -273,7 +237,8 @@ test "checkpoint compacts historical nodes after pane removal" {
     const source_window = &source.windows[window_id].?;
     const removed = try source_window.splitFocused(.vertical);
     try std.testing.expect(source_window.removePane(removed));
-    try write(paths.checkpointPath().ptr, &source, "saved-workspace");
+    try source.setName("saved-workspace");
+    try write(paths.checkpointPath().ptr, &source);
 
     var restored = try session_mod.Session.init(std.testing.allocator);
     defer restored.deinit();
@@ -292,10 +257,12 @@ test "checkpoint write and restore round-trip mux metadata" {
     const source_window = &source.windows[window_id].?;
     const second = try source_window.splitFocused(.vertical);
     source_window.focused_pane = second;
-    try write(paths.checkpointPath().ptr, &source, "saved-workspace");
+    try source.setName("saved-workspace");
+    try write(paths.checkpointPath().ptr, &source);
     const saved = try summary(paths.checkpointPath().ptr);
     try std.testing.expectEqualStrings("saved-workspace", saved.nameSlice());
     try std.testing.expect(saved.snapshotted_at > 0);
+    try std.testing.expectEqual(source.journal.next_sequence - 1, saved.applied_sequence.?);
 
     var restored = try session_mod.Session.init(std.testing.allocator);
     defer restored.deinit();
@@ -316,10 +283,11 @@ test "checkpoint preserves a nested mux layout" {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
     // Exercise the decoder independently of filesystem durability.
-    try bytes.appendSlice(std.testing.allocator, Header ++ "\nname\tprototype\nsnapshotted_at\t0\nactive\t0\nwindow\t0\t0\twork\nfocus\t0\t1\ntree\t0\t0\t3\t5\nnode\t0\t0\ts\tvertical\t500\t1\t2\nnode\t0\t1\tp\t0\nnode\t0\t2\ts\thorizontal\t500\t3\t4\nnode\t0\t3\tp\t1\nnode\t0\t4\tp\t2\n");
+    try bytes.appendSlice(std.testing.allocator, LegacyHeader ++ "\nname\tprototype\nsnapshotted_at\t0\nactive\t0\nwindow\t0\t0\twork\nfocus\t0\t1\ntree\t0\t0\t3\t5\nnode\t0\t0\ts\tvertical\t500\t1\t2\nnode\t0\t1\tp\t0\nnode\t0\t2\ts\thorizontal\t500\t3\t4\nnode\t0\t3\tp\t1\nnode\t0\t4\tp\t2\n");
     var decoded = try decode(bytes.items, std.testing.allocator);
     defer deinitDecoded(&decoded, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), decoded.summary.windows);
+    try std.testing.expect(decoded.summary.applied_sequence == null);
     try std.testing.expectEqual(@as(usize, 3), decoded.windows[0].window.paneCount());
     try std.testing.expectEqual(@as(layout.PaneId, 1), decoded.windows[0].window.focused_pane.?);
 }

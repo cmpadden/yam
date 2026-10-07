@@ -16,6 +16,9 @@ just run
 just build
 just test
 just install
+
+# SIGKILL recovery test (requires Python 3; isolated temporary state)
+zig build test-crash
 ```
 
 ### Bash completion
@@ -61,6 +64,28 @@ yam events --since 42 <name,id>
 
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
+#### Durability boundary
+
+Client disconnects leave the daemon and its pane processes running. New sessions
+commit mux metadata as flushed JSONL transactions. After daemon death,
+`session restore` rebuilds committed state from a checkpoint plus its journal
+tail, or from complete new-format history if the checkpoint is missing/corrupt.
+Recovery starts **fresh shells**, not former commands/processes. Terminal input,
+terminal contents and external effects are not replayed or undone.
+
+An exclusive persistent owner lock protects history independently of runtime
+metadata. Incomplete final transactions are discarded; corrupt complete facts,
+invalid watermarks and uncertain writes fail closed. `session inspect` exposes
+recovery status and retry sequence information. Checkpoints flush their journal
+first; file/directory sync and ordered deletion cleanup use the filesystem's
+`fsync` contract. Physical power cuts and disk loss are not covered by our tests.
+
+History is retained up to **16 MiB per session**, with reserved deletion space;
+capacity errors never silently drop facts. The in-memory event view is bounded.
+`session delete <id>` also cleans up retained offline sessions. Legacy TSV logs
+remain readable, but old snapshot-only histories do not retroactively acquire
+complete replay guarantees.
+
 ### Scripting
 
 Local control commands talk directly to the daemon; they neither require a
@@ -86,6 +111,28 @@ yam pane close --session work --window 0 --pane 2
 yam session detach --session work
 printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 ```
+
+#### Retry-safe mux requests
+
+For a mutation whose response might be lost, use a durable envelope on the
+**first attempt and every retry**:
+
+```sh
+id=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+base=$(yam session inspect --session work | awk -F= '$1 == "journal_next_sequence" {print $2}')
+yam request "$id" "$base" pane split -v --session work
+
+# Retry the identical command, ID and base after an uncertain response.
+# Persist the envelope; do not regenerate it or refresh its base on retry.
+yam request "$id" "$base" pane split -v --session work
+```
+
+The stored outcome is committed with the mutation and survives restart. Reusing
+an ID for different data is rejected. The latest 256 receipts are retained;
+expired envelopes are rejected rather than repeated. This supports pane
+split/focus/close/resize and window create/focus/rename/close—not `send-keys`,
+read-only commands, or terminal/process effects. Ordinary commands do not
+implicitly acquire retry guarantees.
 
 List/inspect commands emit bounded line-oriented records. Mutations that create
 or select a target print its window and pane IDs. `pane send-keys` sends exact

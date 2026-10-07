@@ -58,8 +58,22 @@ pub const Pane = struct {
         return &self.render_frame.?;
     }
 
+    pub const max_input_bytes = 64 * 1024;
+
+    pub fn prepareInput(self: *Pane, length: usize) !void {
+        const pending = self.pending_input.items.len - self.input_start;
+        if (length > max_input_bytes -| pending) return error.PaneInputBackpressure;
+        if (self.input_start != 0) {
+            std.mem.copyForwards(u8, self.pending_input.items[0..pending], self.pending_input.items[self.input_start..]);
+            self.pending_input.items.len = pending;
+            self.input_start = 0;
+        }
+        if (self.pending_input.capacity < pending + length) try self.pending_input.ensureTotalCapacityPrecise(std.heap.c_allocator, pending + length);
+    }
+
     pub fn queueInput(self: *Pane, bytes: []const u8) !void {
-        try self.pending_input.appendSlice(std.heap.c_allocator, bytes);
+        try self.prepareInput(bytes.len);
+        self.pending_input.appendSliceAssumeCapacity(bytes);
     }
 
     pub fn flushInput(self: *Pane) !bool {
@@ -86,6 +100,17 @@ pub const Pane = struct {
         return self.input_start < self.pending_input.items.len;
     }
 };
+
+test "pane input queues have a hard bound and preserve accepted byte order" {
+    var pane: Pane = .{};
+    defer pane.deinit();
+    try pane.queueInput(&([_]u8{'x'} ** Pane.max_input_bytes));
+    try std.testing.expectError(error.PaneInputBackpressure, pane.queueInput("y"));
+    try std.testing.expectEqual(@as(usize, Pane.max_input_bytes), pane.pending_input.items.len);
+    pane.input_start = Pane.max_input_bytes - 1;
+    try pane.queueInput("y");
+    try std.testing.expectEqualStrings("xy", pane.pending_input.items);
+}
 
 pub const NameMax = 64;
 
@@ -246,14 +271,14 @@ pub const Window = struct {
     }
 
     fn firstPaneId(self: *const Window) ?PaneId {
-        for (self.tree.nodes.items, 0..) |node, index| switch (node) {
-            .pane => |pane| {
-                if (self.panes.contains(pane)) return pane;
-                _ = index;
-            },
-            .split => {},
+        // Selection cannot depend on runtime node indices: checkpoints compact
+        // the tree, so replay must derive the same replacement from pane IDs.
+        var first: ?PaneId = null;
+        var panes = self.panes.keyIterator();
+        while (panes.next()) |pane| if (first == null or pane.* < first.?) {
+            first = pane.*;
         };
-        return null;
+        return first;
     }
 };
 

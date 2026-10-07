@@ -4,6 +4,7 @@ const protocol = @import("protocol.zig");
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("poll.h");
+    @cInclude("fcntl.h");
     @cInclude("transport_bridge.h");
     @cInclude("unistd.h");
 });
@@ -255,6 +256,10 @@ test "owner-only Unix listener accepts a nonblocking local connection" {
     try std.testing.expect(listener.fd() >= 0);
     try std.testing.expect(client.fd() >= 0);
     try std.testing.expect(server.fd() >= 0);
+    for ([_]c_int{ listener.fd(), client.fd(), server.fd() }) |fd| {
+        const flags = c.fcntl(fd, c.F_GETFD);
+        try std.testing.expect(flags >= 0 and (flags & c.FD_CLOEXEC) != 0);
+    }
     try std.testing.expect(client.isSameUser());
     try std.testing.expect(server.isSameUser());
 

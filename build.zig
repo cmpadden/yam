@@ -76,6 +76,33 @@ pub fn build(b: *std.Build) void {
     frame_tests.root_module.addCMacro("GHOSTTY_STATIC", "");
     frame_tests.root_module.addCMacro("YAM_TESTING", "1");
     frame_tests.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    // Separate process fixture uses production storage paths and never forks
+    // from the multithreaded unit-test runner. Python supplies SIGKILL/reaping.
+    const crash_fixture = b.addExecutable(.{
+        .name = "yam-crash-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crash_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    crash_fixture.root_module.addCSourceFiles(.{
+        .root = b.path("src"),
+        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
+    });
+    crash_fixture.root_module.addIncludePath(b.path("src"));
+    crash_fixture.root_module.addIncludePath(ghostty.path("include"));
+    crash_fixture.root_module.addCMacro("GHOSTTY_STATIC", "");
+    crash_fixture.root_module.addCMacro("YAM_CRASH_TEST", "1");
+    crash_fixture.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    const crash_run = b.addSystemCommand(&.{"python3"});
+    crash_run.addFileArg(b.path("scripts/durable-crash.py"));
+    crash_run.addArtifactArg(crash_fixture);
+    crash_run.addArtifactArg(yam);
+    const crash_step = b.step("test-crash", "Kill a session owner and recover committed mux state");
+    crash_step.dependOn(&crash_run.step);
+
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_frame_tests.step);

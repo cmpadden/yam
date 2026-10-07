@@ -42,8 +42,19 @@ fn run(init: std.process.Init) !void {
     if (std.mem.eql(u8, command.?, "session")) return sessionCommand(init, &args);
     if (std.mem.eql(u8, command.?, "config")) return configCommand(&args);
     if (std.mem.eql(u8, command.?, "events")) return eventsCommand(&args);
-    if (std.mem.eql(u8, command.?, "pane")) return paneCommand(&args);
-    if (std.mem.eql(u8, command.?, "window")) return windowCommand(&args);
+    if (std.mem.eql(u8, command.?, "pane")) return paneCommand(&args, null);
+    if (std.mem.eql(u8, command.?, "window")) return windowCommand(&args, null);
+    if (std.mem.eql(u8, command.?, "request")) {
+        const id_text = args.next() orelse return error.InvalidCommand;
+        var id: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, id_text) catch return error.InvalidCommand;
+        if (id_text.len != 32) return error.InvalidCommand;
+        const base = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidCommand, 10);
+        const retry: @import("request_receipt.zig").Request = .{ .id = id, .base_sequence = base };
+        const target = args.next() orelse return error.InvalidCommand;
+        if (std.mem.eql(u8, target, "window")) return windowCommand(&args, retry);
+        if (std.mem.eql(u8, target, "pane")) return paneCommand(&args, retry);
+    }
     return error.InvalidCommand;
 }
 
@@ -61,6 +72,7 @@ fn printHelp() void {
         \\  yam config init                               Create the default config file
         \\  yam config list                               Print the current config file
         \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
+        \\  yam request <32-hex-id> <base-sequence> window|pane ...  Retry-safe mux mutation
         \\  yam session inspect [--session <name-or-id>]   Inspect the live session
         \\  yam session detach [--session <name-or-id>]    Detach the active client
         \\  yam window list [--session <id>] [--window <id>] List windows
@@ -110,6 +122,24 @@ fn errorMessage(err: anyerror) []const u8 {
         error.InvalidSessionId => "invalid internal session ID",
         error.MultipleSessions => "multiple live sessions; use `yam sessions list` then `yam session attach <id>`",
         error.SessionAlreadyLive => "session is still live; attach to it instead of restoring its checkpoint",
+        error.JournalReplayUnsupported => "journal contains a mux operation without sufficient replay data; restore refused",
+        error.InvalidCheckpointWatermark => "checkpoint sequence is not a committed journal transaction boundary",
+        error.InvalidMuxEvent => "journal contains an invalid mux state transition",
+        error.SessionDeleted => "session was closed or deleted in its committed journal",
+        error.SessionCleanupFailed => "session stopped but durable state cleanup failed; retained files require cleanup",
+        error.CheckpointAheadOfJournal => "checkpoint references missing journal facts; restore refused",
+        error.UnsupportedJournalSchema => "journal schema is not supported by this yam version",
+        error.InvalidJournal => "journal is corrupt or has invalid transaction framing",
+        error.JournalLimitReached => "session history is full; start a new session or delete this one (history is never silently dropped)",
+        error.JournalAlreadyExists => "retained history already exists; restore the session instead of creating over it",
+        error.JournalHistoryUnavailable => "cannot persist a journal whose initial in-memory history was already pruned",
+        error.TooManyNodes => "pane layout reached its bounded node limit",
+        error.PaneIdentityExhausted => "pane identity space is exhausted; start a new session",
+        error.RequestConflict => "request ID was already used with a different command or sequence witness",
+        error.RequestExpired => "request receipt expired; retry refused to prevent duplicate mutations",
+        error.RequestUnsupported => "durable requests support mux mutations only, not terminal input or read-only commands",
+        error.InvalidRequestReceipt => "invalid durable request envelope or journal receipt",
+        error.JournalNeedsRecovery => "journal write outcome is uncertain; restart the daemon before further mutations",
         error.NotATerminal => "this command requires a terminal",
         error.ConnectFailed => "session is not reachable",
         error.ForeignSession => "refusing to connect to a session owned by another user",
@@ -181,7 +211,18 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
         const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
         return restoreAndAttach(shell.ptr, id);
     }
-    const record = try resolveSession(text_id);
+    const record = resolveSession(text_id) catch |err| {
+        if (err != error.SessionNotFound or !std.mem.eql(u8, action, "delete")) return err;
+        // Offline deletion needs no recovery/replay (including full or corrupt
+        // history), but must first prove the session has no live owner.
+        const id = transport.SessionId.parse(text_id) catch try resolveCheckpoint(text_id);
+        const retained = try durability.Paths.init(id);
+        var owner = try durability.Owner.acquire(retained.ownerPath().ptr);
+        defer owner.deinit();
+        try registry.prepareRestore(id);
+        try durability.removeSessionChecked(retained.eventsPath().ptr);
+        return;
+    };
     const paths = try registry.Paths.init(record.id);
     if (std.mem.eql(u8, action, "attach")) {
         try requireTerminal(init);
@@ -205,7 +246,11 @@ fn configCommand(args: anytype) !void {
     return error.InvalidCommand;
 }
 
-fn windowCommand(args: anytype) !void {
+fn sendMutation(path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !protocol.ControlResult {
+    return if (retry) |value| client.requestControlRetry(path, request, payload, value) else client.requestControl(path, request, payload);
+}
+
+fn windowCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !void {
     const action = args.next() orelse return error.InvalidCommand;
     const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "list")) .window_list else if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.InvalidCommand;
     var argument: ?[]const u8 = null;
@@ -239,19 +284,21 @@ fn windowCommand(args: anytype) !void {
     const paths = try registry.Paths.init(record.id);
     const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0, .window_id = target_window orelse std.math.maxInt(u16) };
     if (operation == .window_list) {
+        if (retry != null) return error.RequestUnsupported;
         if (argument != null) return error.InvalidCommand;
         const output = try client.requestWindowList(paths.socketPath().ptr, target_window, std.heap.c_allocator);
         defer std.heap.c_allocator.free(output);
         return writeStdout(output);
     }
-    const result = try client.requestControl(paths.socketPath().ptr, request, payload);
+    const result = try sendMutation(paths.socketPath().ptr, request, payload, retry);
     var bytes: [128]u8 = undefined;
     try writeStdout(try std.fmt.bufPrint(&bytes, "window_id={d}\npane_id={d}\n", .{ result.window_id, result.pane_id }));
 }
 
-fn paneCommand(args: anytype) !void {
+fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !void {
     const action = args.next() orelse return error.InvalidCommand;
     if (std.mem.eql(u8, action, "list")) {
+        if (retry != null) return error.RequestUnsupported;
         var session_name: ?[]const u8 = null;
         var window_id: ?u16 = null;
         while (args.next()) |value| {
@@ -289,7 +336,7 @@ fn paneCommand(args: anytype) !void {
         const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
         const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(if (std.mem.eql(u8, action, "focus")) protocol.Control.Operation.pane_focus else .pane_close), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
-        _ = try client.requestControl(paths.socketPath().ptr, request, "");
+        _ = try sendMutation(paths.socketPath().ptr, request, "", retry);
         return;
     }
     if (std.mem.eql(u8, action, "resize")) {
@@ -318,10 +365,11 @@ fn paneCommand(args: anytype) !void {
         const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
         const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_resize), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
-        _ = try client.requestControl(paths.socketPath().ptr, request, &payload);
+        _ = try sendMutation(paths.socketPath().ptr, request, &payload, retry);
         return;
     }
     if (std.mem.eql(u8, action, "send-keys")) {
+        if (retry != null) return error.RequestUnsupported;
         var session_name: ?[]const u8 = null;
         var window_id: ?u16 = null;
         var pane_id: ?u32 = null;
@@ -390,7 +438,7 @@ fn paneCommand(args: anytype) !void {
     try payload.appendSlice(std.heap.page_allocator, command_bytes.items);
     try payload.append(std.heap.page_allocator, 0);
     try payload.appendSlice(std.heap.page_allocator, cwd orelse "");
-    const result = try client.requestControl(paths.socketPath().ptr, request, payload.items);
+    const result = try sendMutation(paths.socketPath().ptr, request, payload.items, retry);
     var bytes: [128]u8 = undefined;
     const output = try std.fmt.bufPrint(&bytes, "window_id={d}\npane_id={d}\n", .{ result.window_id, result.pane_id });
     try writeStdout(output);
@@ -409,8 +457,9 @@ fn eventsCommand(args: anytype) !void {
             id_text = argument;
         } else return error.InvalidCommand;
     }
-    const record = try resolveSession(id_text orelse return error.InvalidCommand);
-    const paths = try durability.Paths.init(record.id);
+    const query = id_text orelse return error.InvalidCommand;
+    const id = if (resolveSession(query)) |record| record.id else |err| if (err == error.SessionNotFound) try resolveCheckpoint(query) else return err;
+    const paths = try durability.Paths.init(id);
     const events = try durability.readEvents(paths.eventsPath().ptr, std.heap.c_allocator);
     defer std.heap.c_allocator.free(events);
     var table = try table_mod.Table.init(std.heap.c_allocator, &.{ "SEQUENCE", "TIME", "EVENT", "WINDOW", "PANE", "DETAIL" }, &.{ .right, .left, .left, .right, .right, .left });
@@ -418,20 +467,21 @@ fn eventsCommand(args: anytype) !void {
     var lines = std.mem.splitScalar(u8, events, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        var fields: [8][]const u8 = undefined;
-        var count: usize = 0;
-        var values = std.mem.splitScalar(u8, line, '\t');
-        while (values.next()) |value| {
-            if (count == fields.len) break;
-            fields[count] = value;
-            count += 1;
+        const codec = @import("journal_codec.zig");
+        var terminated: [codec.max_transaction_bytes]u8 = undefined;
+        if (line.len + 1 > terminated.len) return error.InvalidJournal;
+        @memcpy(terminated[0..line.len], line);
+        terminated[line.len] = '\n';
+        const tx = try codec.decodeTransaction(terminated[0 .. line.len + 1]);
+        for (tx.events[0..tx.count]) |event| {
+            if (event.sequence < since) continue;
+            var sequence: [32]u8 = undefined;
+            var timestamp: [32]u8 = undefined;
+            var window: [16]u8 = undefined;
+            var pane: [16]u8 = undefined;
+            var detail: [128]u8 = undefined;
+            try table.addRow(&.{ try std.fmt.bufPrint(&sequence, "{d}", .{event.sequence}), formatSnapshotTime(event.wall_seconds, &timestamp), @tagName(event.kind), try std.fmt.bufPrint(&window, "{?}", .{event.target.window}), try std.fmt.bufPrint(&pane, "{?}", .{event.target.pane}), try codec.formatDetail(event.detail, &detail) });
         }
-        if (count != fields.len) continue;
-        const sequence = std.fmt.parseInt(u64, fields[0], 10) catch continue;
-        if (sequence < since) continue;
-        const wall_seconds = std.fmt.parseInt(i64, fields[3], 10) catch continue;
-        var timestamp: [32]u8 = undefined;
-        try table.addRow(&.{ fields[0], formatSnapshotTime(wall_seconds, &timestamp), fields[4], fields[5], fields[6], fields[7] });
     }
     try writeTable(&table);
 }
@@ -537,6 +587,10 @@ fn formatSnapshotTime(seconds: i64, buffer: []u8) []const u8 {
 }
 
 fn resolveCheckpoint(query: []const u8) !transport.SessionId {
+    if (transport.SessionId.parse(query)) |id| {
+        const paths = try durability.Paths.init(id);
+        if (durability.hasJournal(paths.eventsPath().ptr)) return id;
+    } else |_| {}
     const ids = try durability.listCheckpoints(std.heap.c_allocator);
     defer std.heap.c_allocator.free(ids);
     var match: ?transport.SessionId = null;

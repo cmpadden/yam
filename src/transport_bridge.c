@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -25,6 +26,20 @@
 #include <sys/random.h>
 #endif
 #include <unistd.h>
+
+#if defined(YAM_TESTING) || defined(YAM_CRASH_TEST)
+// One-shot, thread-local faults do not affect concurrently running daemons.
+static _Thread_local int state_failure = 0;
+void yam_test_state_failure(int stage) { state_failure = stage; }
+static bool fail_state(int stage) {
+  if (state_failure != stage) return false;
+  state_failure = 0;
+  errno = EIO;
+  return true;
+}
+#else
+static bool fail_state(int stage) { (void)stage; return false; }
+#endif
 
 struct YamListener {
   int fd;
@@ -56,9 +71,11 @@ bool yam_socket_remove_stale(const char *path) {
   return unlink(path) == 0 || errno == ENOENT;
 }
 
+static bool sync_parent_directory(const char *path);
+
 static bool ensure_private_directory(const char *path) {
-  if (mkdir(path, S_IRWXU) != 0 && errno != EEXIST)
-    return false;
+  const bool created = mkdir(path, S_IRWXU) == 0;
+  if (!created && errno != EEXIST) return false;
   // Validate and chmod the opened inode, never a path that can be swapped for
   // a symlink between validation and use.
   const int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -66,7 +83,11 @@ static bool ensure_private_directory(const char *path) {
   struct stat value;
   const bool ok = fstat(fd, &value) == 0 && S_ISDIR(value.st_mode) &&
                   value.st_uid == geteuid() && fchmod(fd, S_IRWXU) == 0;
-  return close(fd) == 0 && ok;
+  // Existing entries are synced too: an earlier failed mkdir publication may
+  // have left an inode visible without persisting its parent directory entry.
+  const bool synced = fsync(fd) == 0;
+  const bool closed = close(fd) == 0;
+  return ok && synced && closed && sync_parent_directory(path);
 }
 
 bool yam_state_root(char *root, unsigned long root_capacity) {
@@ -103,13 +124,51 @@ bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
          checkpoint_length >= 0 && (size_t)checkpoint_length < (size_t)checkpoint_capacity;
 }
 
-bool yam_state_append(const char *path, const void *bytes, unsigned long length,
-                      bool strict) {
+int yam_state_lock_owner(const char *path) {
+  if (!path) return -1;
+  const int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+  if (fd < 0) return -1;
+  struct stat value;
+  if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) || value.st_uid != geteuid()) { (void)close(fd); return -1; }
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    const bool busy = errno == EWOULDBLOCK || errno == EAGAIN;
+    (void)close(fd);
+    return busy ? -2 : -1;
+  }
+  if (fsync(fd) != 0 || !sync_parent_directory(path)) { (void)close(fd); return -1; }
+  return fd;
+}
+
+int yam_state_create_journal(const char *path) {
+  if (!path) return 0;
+  const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+  if (fd < 0) return errno == EEXIST ? 2 : 0;
+  const bool synced = fsync(fd) == 0;
+  const bool closed = close(fd) == 0;
+  return synced && closed && sync_parent_directory(path);
+}
+
+int yam_state_append(const char *path, const void *bytes, unsigned long length,
+                     bool strict, uint64_t max_bytes) {
   if (!path || (!bytes && length != 0)) return false;
   const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW,
                       S_IRUSR | S_IWUSR);
   if (fd < 0) return false;
+  struct stat value;
+  if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) || value.st_uid != geteuid() || value.st_size < 0) { (void)close(fd); return 0; }
+  if ((uint64_t)value.st_size > max_bytes || length > max_bytes - (uint64_t)value.st_size) { (void)close(fd); return 2; }
   const unsigned char *source = bytes;
+  if (fail_state(1)) {
+    if (length != 0) (void)write(fd, source, length < 7 ? (size_t)length : 7);
+    (void)close(fd);
+    return false;
+  }
+#if defined(YAM_CRASH_TEST)
+  if (fail_state(7)) {
+    if (length != 0) (void)write(fd, source, length < 7 ? (size_t)length : 7);
+    (void)raise(SIGSTOP); // parent kills while the transaction is torn
+  }
+#endif
   size_t offset = 0;
   while (offset < (size_t)length) {
     const ssize_t count = write(fd, source + offset, (size_t)length - offset);
@@ -118,72 +177,59 @@ bool yam_state_append(const char *path, const void *bytes, unsigned long length,
     (void)close(fd);
     return false;
   }
-  const bool ok = !strict || fsync(fd) == 0;
-  return close(fd) == 0 && ok;
+  const bool ok = !strict || (!fail_state(2) && fsync(fd) == 0);
+  const bool closed = close(fd) == 0;
+  // Strict writes also persist the journal entry when this append created it.
+  const bool committed = closed && ok && (!strict || (!fail_state(3) && sync_parent_directory(path)));
+#if defined(YAM_CRASH_TEST)
+  if (committed && fail_state(8)) (void)raise(SIGSTOP); // flushed, not yet published/acknowledged
+#endif
+  return committed;
 }
 
-// Parses only the leading `<sequence>\t` field of each journal line. The full
-// record layout is owned by `journal.record_format` in src/journal.zig; the
-// Zig writer and this reader must change together, and the round-trip test
-// "durable journal tail matches the last appended sequence" guards that.
-bool yam_state_last_event_sequence(const char *path, uint64_t *sequence) {
-  if (!path || !sequence) return false;
-  const int fd = open(path, O_RDONLY | O_NOFOLLOW);
-  if (fd < 0) return false;
+bool yam_state_file_size(int fd, uint64_t *size) {
+  struct stat value;
+  if (!size || fstat(fd, &value) != 0 || value.st_size < 0) return false;
+  *size = (uint64_t)value.st_size;
+  return true;
+}
+
+int yam_state_open_recovery(const char *path) {
+  if (!path) return -1;
+  const int fd = open(path, O_RDWR | O_NOFOLLOW);
+  if (fd < 0) return -1;
   struct stat value;
   if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) ||
-      value.st_uid != geteuid()) { (void)close(fd); return false; }
+      value.st_uid != geteuid()) { (void)close(fd); return -1; }
+  return fd;
+}
 
-  unsigned char bytes[4096];
-  uint64_t current = 0;
-  uint64_t previous = 0;
-  bool at_line_start = true;
-  bool parsing_sequence = false;
-  bool saw_digit = false;
-  bool found = false;
-  for (;;) {
-    ssize_t count;
-    do { count = read(fd, bytes, sizeof(bytes)); } while (count < 0 && errno == EINTR);
-    if (count < 0) { (void)close(fd); return false; }
-    if (count == 0) break;
-    for (ssize_t index = 0; index < count; index++) {
-      const unsigned char byte = bytes[index];
-      if (at_line_start) {
-        current = 0;
-        saw_digit = false;
-        parsing_sequence = true;
-        at_line_start = false;
-      }
-      if (parsing_sequence) {
-        if (byte >= '0' && byte <= '9') {
-          const uint64_t digit = (uint64_t)(byte - '0');
-          if (current > (UINT64_MAX - digit) / 10) {
-            (void)close(fd);
-            return false;
-          }
-          current = current * 10 + digit;
-          saw_digit = true;
-        } else if (byte == '\t' && saw_digit && current != 0 &&
-                   (!found || current == previous + 1)) {
-          previous = current;
-          found = true;
-          parsing_sequence = false;
-        } else {
-          (void)close(fd);
-          return false;
-        }
-      }
-      if (byte == '\n') {
-        if (parsing_sequence) { (void)close(fd); return false; }
-        at_line_start = true;
-      }
-    }
-  }
-  const bool complete = found && at_line_start;
+bool yam_state_sync(const char *path) {
+  const int fd = yam_state_open_recovery(path);
+  if (fd < 0) return false;
+  const bool synced = !fail_state(2) && fsync(fd) == 0;
   const bool closed = close(fd) == 0;
-  if (!complete || !closed) return false;
-  *sequence = previous;
-  return true;
+  return synced && closed && !fail_state(3) && sync_parent_directory(path);
+}
+
+bool yam_state_truncate_recovery(int fd, uint64_t length) {
+  if (length > INT64_MAX) return false;
+  return ftruncate(fd, (off_t)length) == 0 && fsync(fd) == 0;
+}
+
+static bool sync_parent_directory(const char *path) {
+  char parent[512];
+  const size_t length = strlen(path);
+  if (length >= sizeof(parent)) return false;
+  memcpy(parent, path, length + 1);
+  char *slash = strrchr(parent, '/');
+  if (!slash) strcpy(parent, ".");
+  else if (slash == parent) slash[1] = '\0';
+  else *slash = '\0';
+  const int fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (fd < 0) return false;
+  const bool synced = fsync(fd) == 0;
+  return close(fd) == 0 && synced;
 }
 
 bool yam_state_write_checkpoint(const char *path, const void *bytes,
@@ -191,13 +237,16 @@ bool yam_state_write_checkpoint(const char *path, const void *bytes,
   if (!path || (!bytes && length != 0)) return false;
   char temporary[512];
   const int temporary_length = snprintf(temporary, sizeof(temporary),
-                                        "%s.tmp.%lu", path,
-                                        (unsigned long)getpid());
+                                        "%s.tmp", path);
   if (temporary_length < 0 || (size_t)temporary_length >= sizeof(temporary))
     return false;
-  const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_EXCL,
-                      S_IRUSR | S_IWUSR);
+  // The exclusive daemon owner may safely reuse its bounded temporary path
+  // after a crash. Validate the inode before truncating an orphaned candidate.
+  const int fd = open(temporary, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
   if (fd < 0) return false;
+  struct stat value;
+  if (fstat(fd, &value) != 0 || !S_ISREG(value.st_mode) || value.st_uid != geteuid() ||
+      fchmod(fd, S_IRUSR | S_IWUSR) != 0 || ftruncate(fd, 0) != 0) { (void)close(fd); return false; }
   const unsigned char *source = bytes;
   size_t offset = 0;
   while (offset < (size_t)length) {
@@ -208,12 +257,26 @@ bool yam_state_write_checkpoint(const char *path, const void *bytes,
     (void)unlink(temporary);
     return false;
   }
-  const bool ok = fsync(fd) == 0 && close(fd) == 0 && rename(temporary, path) == 0;
+  const bool synced = fsync(fd) == 0;
+  const bool closed = close(fd) == 0;
+#if defined(YAM_CRASH_TEST)
+  if (synced && closed && fail_state(9)) (void)raise(SIGSTOP);
+#endif
+  const bool ok = synced && closed && !fail_state(4) && rename(temporary, path) == 0;
+#if defined(YAM_CRASH_TEST)
+  if (ok && fail_state(10)) (void)raise(SIGSTOP);
+#endif
   if (!ok) (void)unlink(temporary);
-  return ok && chmod(path, S_IRUSR | S_IWUSR) == 0;
+  // The temporary inode already has private permissions. Sync the directory
+  // entry too: syncing file contents alone does not persist the replacement.
+  return ok && !fail_state(5) && sync_parent_directory(path);
 }
 
 bool yam_errno_is_eintr(void) { return errno == EINTR; }
+bool yam_state_missing(const char *path) {
+  struct stat value;
+  return path && lstat(path, &value) != 0 && errno == ENOENT;
+}
 
 int yam_state_open_readonly(const char *path) {
   if (!path) return -1;
@@ -287,12 +350,33 @@ bool yam_state_remove_session(const char *events_path) {
   if (length >= sizeof(session) || length < 12 || strcmp(events_path + length - 11, "/events.log") != 0) return false;
   memcpy(session, events_path, length - 11);
   session[length - 11] = '\0';
+  const char *id = session + strlen(prefix);
+  if (!id[0] || strchr(id, '/') || strcmp(id, ".") == 0 || strcmp(id, "..") == 0) return false;
   char checkpoint[sizeof(session) + 1];
   const int checkpoint_length = snprintf(checkpoint, sizeof(checkpoint), "%s/checkpoint", session);
   if (checkpoint_length < 0 || (size_t)checkpoint_length >= sizeof(checkpoint)) return false;
-  return (unlink(events_path) == 0 || errno == ENOENT) &&
-         (unlink(checkpoint) == 0 || errno == ENOENT) &&
-         (rmdir(session) == 0 || errno == ENOENT);
+  // Remove the recovery entry point durably before deleting its journal.
+  // Otherwise a crash can resurrect a checkpoint without its deletion facts.
+  struct stat value;
+  if (lstat(session, &value) != 0)
+    return errno == ENOENT && sync_parent_directory(session);
+  if (!S_ISDIR(value.st_mode) || value.st_uid != geteuid()) return false;
+  if (unlink(checkpoint) != 0 && errno != ENOENT) return false;
+  if (!sync_parent_directory(checkpoint)) return false;
+  if (fail_state(6)) return false;
+  char temporary[512];
+  const int temporary_length = snprintf(temporary, sizeof(temporary), "%s.tmp", checkpoint);
+  if (temporary_length < 0 || (size_t)temporary_length >= sizeof(temporary)) return false;
+  if (unlink(temporary) != 0 && errno != ENOENT) return false;
+  if (unlink(events_path) != 0 && errno != ENOENT) return false;
+  if (!sync_parent_directory(events_path)) return false;
+  char owner[512];
+  const int owner_length = snprintf(owner, sizeof(owner), "%s/owner.lock", session);
+  if (owner_length < 0 || (size_t)owner_length >= sizeof(owner)) return false;
+  // No restore entry point or journal remains before the lock inode is removed.
+  if (unlink(owner) != 0 && errno != ENOENT) return false;
+  if (rmdir(session) != 0 && errno != ENOENT) return false;
+  return sync_parent_directory(session);
 }
 
 bool yam_session_id_generate(char *destination, unsigned long capacity) {
@@ -492,7 +576,12 @@ bool yam_runtime_root(char *destination, unsigned long capacity) {
 
 static int set_nonblocking(int fd) {
   const int flags = fcntl(fd, F_GETFL);
-  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+  const int descriptor_flags = fcntl(fd, F_GETFD);
+  // A pane created while attached must not retain the daemon's socket end:
+  // otherwise detach closes our descriptor but the client never receives EOF.
+  return flags >= 0 && descriptor_flags >= 0 &&
+         fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
+         fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) == 0;
 }
 
 static int set_no_sigpipe(int fd) {

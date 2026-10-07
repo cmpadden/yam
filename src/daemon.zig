@@ -20,9 +20,8 @@ pub const Daemon = struct {
     listener: transport.Listener,
     server: server_mod.Server,
     created_unix_seconds: i64,
-    name: [63]u8 = [_]u8{0} ** 63,
-    name_len: u8 = 0,
     durability_paths: durability.Paths,
+    owner: durability.Owner,
     publish_pending: bool = false,
     last_publish_error: ?anyerror = null,
 
@@ -37,17 +36,21 @@ pub const Daemon = struct {
     }
 
     pub fn createWithId(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
-        var value = try createUnpublished(allocator, size, id, name, false);
+        var value = try createUnpublished(allocator, size, id, name, false, null);
         errdefer value.deinit();
         try value.publish();
         return value;
     }
 
-    fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8, restoring: bool) !Daemon {
+    fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8, restoring: bool, owned: ?durability.Owner) !Daemon {
+        var owner = owned;
+        errdefer if (owner) |*value| value.deinit();
+        if (name.len == 0 or name.len > 63 or !std.unicode.utf8ValidateSlice(name) or std.mem.indexOfAny(u8, name, "\n\r\t\x00") != null) return error.InvalidSessionName;
         const paths = try registry.Paths.init(id);
+        const durability_paths = try durability.Paths.init(id);
+        if (owner == null) owner = try durability.Owner.acquire(durability_paths.ownerPath().ptr);
         var listener = try transport.Listener.create(paths.socketPath().ptr);
         errdefer listener.deinit();
-        const durability_paths = try durability.Paths.init(id);
         var server = if (restoring)
             try server_mod.Server.initDetachedForRestore(allocator, size)
         else
@@ -58,35 +61,52 @@ pub const Daemon = struct {
             try server.session.journal.resumeDurability(durability_paths.eventsPath())
         else
             try server.session.journal.enableDurability(durability_paths.eventsPath());
-        if (name.len == 0 or name.len > 63 or std.mem.indexOfAny(u8, name, "\n\r\t") != null) return error.InvalidSessionName;
-        var value: Daemon = .{
+        if (!restoring) try server.session.setName(name);
+        return .{
             .paths = paths,
             .listener = listener,
             .server = server,
             .created_unix_seconds = registry.nowUnixSeconds(),
             .durability_paths = durability_paths,
+            .owner = owner.?,
         };
-        @memcpy(value.name[0..name.len], name);
-        value.name_len = @intCast(name.len);
-        return value;
     }
 
     pub fn nameSlice(self: *const Daemon) []const u8 {
-        return self.name[0..self.name_len];
+        return self.server.session.nameSlice();
     }
 
     /// Rehydrates only yam-owned metadata from a checkpoint. The server will
     /// spawn fresh shells for its restored panes when its loop starts.
     pub fn restore(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId) !Daemon {
-        try registry.prepareRestore(id);
         const paths = try durability.Paths.init(id);
-        const saved = try durability.readCheckpoint(paths.checkpointPath().ptr, allocator);
-        defer allocator.free(saved);
-        var value = try createUnpublished(allocator, size, id, "restored", true);
-        errdefer value.deinit();
-        const summary = try checkpoint.restoreBytes(saved, &value.server.session);
-        @memcpy(value.name[0..summary.name_len], summary.name[0..summary.name_len]);
-        value.name_len = summary.name_len;
+        var owner = try durability.Owner.acquire(paths.ownerPath().ptr);
+        defer owner.deinit();
+        try registry.prepareRestore(id);
+        const saved: ?[]u8 = durability.readCheckpoint(paths.checkpointPath().ptr, allocator) catch |err| if (err == error.CheckpointTooLarge or (err == error.CheckpointReadFailed and durability.checkpointMissing(paths.checkpointPath().ptr))) null else return err;
+        defer if (saved) |bytes| allocator.free(bytes);
+        var value = try createUnpublished(allocator, size, id, "restored", true, owner.take());
+        // A failed restore must preserve persistent evidence, including in
+        // tests where ordinary daemon teardown removes test state.
+        errdefer {
+            value.listener.deinit();
+            value.server.deinit();
+            value.owner.deinit();
+        }
+        const summary: ?checkpoint.Summary = if (saved) |bytes| checkpoint.restoreBytes(bytes, &value.server.session) catch |err| if (err == error.InvalidCheckpoint) null else return err else null;
+        if (summary) |projection| {
+            // Legacy checkpoints lack a trustworthy replay boundary.
+            if (projection.applied_sequence) |applied| {
+                const tail = value.server.session.journal.next_sequence - 1;
+                if (applied > tail) return error.CheckpointAheadOfJournal;
+                if (applied < tail) try durability.replayEvents(paths.eventsPath().ptr, .{ .after = applied, .context = &value.server.session, .apply = @import("mux_replay.zig").apply });
+            }
+        } else {
+            // New history is canonical; checkpoints are optional projections.
+            try durability.replayEvents(paths.eventsPath().ptr, .{ .after = 0, .context = &value.server.session, .apply = @import("mux_replay.zig").apply });
+            if (value.server.session.name == null) return error.JournalReplayUnsupported;
+        }
+        if (value.server.session.openCount() == 0) return error.SessionDeleted;
         try value.publish();
         return value;
     }
@@ -95,6 +115,7 @@ pub const Daemon = struct {
         registry.remove(self.paths.metadataPath().ptr) catch {};
         self.listener.deinit();
         self.server.deinit();
+        self.owner.deinit();
         if (@import("builtin").is_test) durability.removeSession(self.durability_paths.eventsPath().ptr);
         self.* = undefined;
     }
@@ -116,7 +137,7 @@ pub const Daemon = struct {
         // persistent diagnostic record; registry discovery never calls it.
         if (self.server.delete_requested or self.server.session.openCount() == 0) {
             registry.remove(self.paths.metadataPath().ptr) catch {};
-            durability.removeSession(self.durability_paths.eventsPath().ptr);
+            try durability.removeSessionChecked(self.durability_paths.eventsPath().ptr);
         }
     }
 
@@ -168,16 +189,17 @@ pub const Daemon = struct {
         return input;
     }
 
-    pub fn publish(self: *const Daemon) !void {
-        try checkpoint.write(self.durability_paths.checkpointPath().ptr, &self.server.session, self.nameSlice());
+    pub fn publish(self: *Daemon) !void {
+        try self.server.session.journal.flush();
+        try checkpoint.write(self.durability_paths.checkpointPath().ptr, &self.server.session);
         try registry.publish(self.paths.metadataPath().ptr, .{
             .id = self.paths.id,
             .pid = registry.currentPid(),
             .created_unix_seconds = self.created_unix_seconds,
             .window_count = self.server.session.openCount(),
             .attached = self.server.attachment.attached(),
-            .name = self.name,
-            .name_len = self.name_len,
+            .name = self.server.session.name.?.bytes,
+            .name_len = self.server.session.name.?.length,
         });
     }
 };
@@ -244,13 +266,26 @@ fn expectAccepted(connection: *transport.Connection) !void {
 }
 
 fn expectRuntimeRemoved(daemon: *const Daemon) !void {
-    const deadline = monotonicNanoseconds() + test_timeout_ns;
+    // Session deletion includes durable filesystem cleanup and may take longer
+    // on slower CI disks than ordinary in-process poll-loop expectations.
+    const deadline = monotonicNanoseconds() + 15 * std.time.ns_per_s;
     while (monotonicNanoseconds() < deadline) {
         if (registry.read(daemon.paths.metadataPath().ptr)) |_| {
             _ = c.usleep(1_000);
         } else |_| return;
     }
     return error.TestExpectedRuntimeRemoval;
+}
+
+test "durable owner lock protects live history even without registry metadata" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    _ = try daemon.server.session.createWindow("main");
+    try daemon.publish();
+    try registry.remove(daemon.paths.metadataPath().ptr);
+    try std.testing.expectError(error.SessionAlreadyLive, Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, daemon.paths.id));
+    try std.testing.expectEqual(@as(usize, 1), daemon.server.session.openCount());
+    try std.testing.expect(durability.hasJournal(daemon.durability_paths.eventsPath().ptr));
 }
 
 test "pending persistence publication is observable and retryable" {
@@ -265,18 +300,217 @@ test "pending persistence publication is observable and retryable" {
     try std.testing.expect(daemon.persistenceHealth().last_error == null);
 }
 
+test "checkpoint publication never outruns a failed journal flush" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    _ = try daemon.server.session.createWindow("main");
+    try daemon.publish();
+    const before = try durability.readCheckpoint(daemon.durability_paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(before);
+    try daemon.server.session.record(.client_attached, .{}, .none);
+    durability.injectTestFailure(.append_sync);
+    defer durability.injectTestFailure(.none);
+    try std.testing.expectError(error.JournalSyncFailed, daemon.publish());
+    try std.testing.expectError(error.JournalNeedsRecovery, daemon.publish());
+    const after = try durability.readCheckpoint(daemon.durability_paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
 test "daemon persists canonical events before exposing its server" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
     const initial = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator);
     defer std.testing.allocator.free(initial);
-    try std.testing.expect(std.mem.indexOf(u8, initial, "\tsession_created\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, initial, "\"kind\":\"session_created\"") != null);
 
     try daemon.server.session.record(.resized, .{}, .{ .resize = .{ .columns = 120, .rows = 40 } });
     const updated = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator);
     defer std.testing.allocator.free(updated);
-    try std.testing.expect(std.mem.indexOf(u8, updated, "\tresized\t") != null);
-    try std.testing.expect(std.mem.indexOf(u8, updated, "\tresize:120x40\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, updated, "\"kind\":\"resized\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, updated, "\"detail\":\"resize:120x40\"") != null);
+}
+
+test "daemon restore repairs a torn journal suffix before new appends" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    const next_sequence = original.server.session.journal.next_sequence;
+    var torn_buffer: [64]u8 = undefined;
+    const torn = try std.fmt.bufPrint(&torn_buffer, "{d}\tpartial", .{next_sequence});
+    try durability.appendEvent(original.durability_paths.eventsPath().ptr, torn, false);
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(u64, @intCast(torn.len)), restored.server.session.journal.recovered_tail_bytes);
+    try std.testing.expectEqual(next_sequence, try restored.server.session.journal.append(.client_attached, .{}, .none));
+    try std.testing.expectEqual(next_sequence, try durability.lastEventSequence(restored.durability_paths.eventsPath().ptr));
+    try std.testing.expectEqual(@as(usize, 1), restored.server.session.openCount());
+}
+
+test "restore replays committed window facts after a stale checkpoint" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    const saved = try durability.readCheckpoint(original.durability_paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(saved);
+    try original.server.session.record(.window_renamed, .{ .window = 0 }, .{ .window_name = .fromSlice("new-name") });
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    const paths = try durability.Paths.init(id);
+    defer durability.removeSession(paths.eventsPath().ptr);
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("new-name", restored.server.session.active().nameSlice());
+    const before = try checkpointSummarySequence(saved);
+    const after = (try checkpoint.summary(paths.checkpointPath().ptr)).applied_sequence.?;
+    try std.testing.expect(after > before);
+}
+
+test "restore replays a new split without spawning or replaying input" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    _ = try original.server.session.journal.appendBatch(&.{.{ .kind = .pane_split, .target = .{ .window = 0, .pane = 1 }, .detail = .{ .split = .vertical }, .split_source = 0 }});
+    try original.server.session.record(.pane_input_accepted, .{ .window = 0, .pane = 1 }, .{ .bytes = 42 });
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 2), restored.server.session.active().paneCount());
+    var panes = restored.server.session.active().panes.valueIterator();
+    while (panes.next()) |pane| {
+        try std.testing.expect(pane.handle == null);
+        try std.testing.expect(!pane.inputPending());
+    }
+    try std.testing.expectEqual(@as(usize, 0), restored.server.session.journal.events.items.len);
+}
+
+test "pane closure derives identical focus before and after node compaction" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    const window = original.server.session.active();
+    _ = try window.splitFocused(.horizontal);
+    window.focused_pane = 0;
+    _ = try window.splitFocused(.vertical);
+    window.focused_pane = 0;
+    try original.publish();
+    try original.server.session.closePane(0, 0, false);
+    const expected = window.focused_pane;
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(expected, restored.server.session.active().focused_pane);
+    try std.testing.expectEqual(@as(u32, 1), expected.?);
+}
+
+test "restore replays final pane exit and replacement window atomically" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    const first = try original.server.session.createWindow("first");
+    const second = try original.server.session.createWindow("second");
+    try original.publish();
+    try original.server.session.closePane(first, 0, true);
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.server.session.openCount());
+    try std.testing.expectEqual(second, restored.server.session.active_window);
+    try std.testing.expectEqualStrings("second", restored.server.session.active().nameSlice());
+}
+
+test "resize replay preserves geometry across checkpoint node compaction" {
+    const geometry_mod = @import("mux_geometry.zig");
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    const window = original.server.session.active();
+    const removed = try window.splitFocused(.vertical);
+    try std.testing.expect(window.removePane(removed));
+    _ = try window.splitFocused(.vertical);
+    try original.publish();
+    const runtime_nodes = window.tree.nodes.items.len;
+    try std.testing.expect(try original.server.session.resizePane(0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2));
+    const expected = try geometry_mod.capture(&window.tree);
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expect(restored.server.session.active().tree.nodes.items.len < runtime_nodes);
+    try std.testing.expectEqualDeep(expected, try geometry_mod.capture(&restored.server.session.active().tree));
+}
+
+test "unsupported legacy split replay preserves checkpoint evidence" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    const saved = try durability.readCheckpoint(original.durability_paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(saved);
+    try original.server.session.record(.pane_split, .{ .window = 0, .pane = 1 }, .{ .split = .vertical });
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    const paths = try durability.Paths.init(id);
+    defer durability.removeSession(paths.eventsPath().ptr);
+    try std.testing.expectError(error.JournalReplayUnsupported, Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id));
+    const after = try durability.readCheckpoint(paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(saved, after);
+}
+
+fn checkpointSummarySequence(bytes: []const u8) !u64 {
+    var session = @import("session.zig").Session.initForRestore(std.testing.allocator);
+    defer session.deinit();
+    return (try checkpoint.restoreBytes(bytes, &session)).applied_sequence.?;
+}
+
+test "restore refuses a checkpoint ahead of the journal" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    const tail = original.server.session.journal.next_sequence;
+    // Model a persisted checkpoint whose journal record was lost.
+    original.server.session.journal.next_sequence += 1;
+    try original.publish();
+    original.server.session.journal.next_sequence = tail;
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    const paths = try durability.Paths.init(id);
+    defer durability.removeSession(paths.eventsPath().ptr);
+    try std.testing.expectError(error.CheckpointAheadOfJournal, Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id));
+    try std.testing.expect((try checkpoint.summary(paths.checkpointPath().ptr)).applied_sequence != null);
 }
 
 test "restored daemon continues its durable journal sequence" {
@@ -290,6 +524,7 @@ test "restored daemon continues its durable journal sequence" {
     try registry.remove(original.paths.metadataPath().ptr);
     original.listener.deinit();
     original.server.deinit();
+    original.owner.deinit();
     original = undefined;
 
     var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
@@ -300,12 +535,12 @@ test "restored daemon continues its durable journal sequence" {
 
     const events = try durability.readEvents(restored.durability_paths.eventsPath().ptr, std.testing.allocator);
     defer std.testing.allocator.free(events);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, events, "\tsession_created\t"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, events, "\"kind\":\"session_created\""));
     var prefix: [32]u8 = undefined;
-    const sequence_prefix = try std.fmt.bufPrint(&prefix, "{d}\t", .{next_sequence});
+    const sequence_prefix = try std.fmt.bufPrint(&prefix, "\"first_sequence\":{d},", .{next_sequence});
     var matching_lines: usize = 0;
     var lines = std.mem.splitScalar(u8, events, '\n');
-    while (lines.next()) |line| if (std.mem.startsWith(u8, line, sequence_prefix)) {
+    while (lines.next()) |line| if (std.mem.indexOf(u8, line, sequence_prefix) != null) {
         matching_lines += 1;
     };
     try std.testing.expectEqual(@as(usize, 1), matching_lines);
@@ -407,7 +642,7 @@ test "daemon control split works while detached and returns the created pane" {
     try std.testing.expectEqual(@as(usize, 2), daemon.server.session.active().paneCount());
     const events = try durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator);
     defer std.testing.allocator.free(events);
-    try std.testing.expect(std.mem.indexOf(u8, events, "\tpane_split\t0\t1\tsplit:vertical\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, events, "\"kind\":\"pane_split\",\"window\":0,\"pane\":1,\"detail\":\"split:vertical\"") != null);
 }
 
 test "closing the final pane acknowledges before stopping the daemon" {
@@ -453,6 +688,91 @@ test "control pane target is window-scoped and preserves active window" {
     var missing = request;
     missing.pane_id = 99;
     try std.testing.expectError(error.ControlPaneNotFound, client_mod.requestControl(daemon.paths.socketPath().ptr, missing, "\x00"));
+}
+
+test "durable control retry returns its original outcome before and after restart" {
+    const protocol = @import("protocol.zig");
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    var original_owned = true;
+    defer if (original_owned) original.deinit();
+    const request = protocol.Control.split(.vertical);
+    const retry: @import("request_receipt.zig").Request = .{ .id = [_]u8{1} ** 16, .base_sequence = original.server.session.journal.next_sequence };
+    var runner = TestDaemonThread{ .daemon = &original };
+    try runner.start("/bin/sh");
+    defer runner.stopAndJoin();
+    const first = try client_mod.requestControlRetry(original.paths.socketPath().ptr, request, "", retry);
+    const second = try client_mod.requestControlRetry(original.paths.socketPath().ptr, request, "", retry);
+    try std.testing.expectEqualDeep(first, second);
+    try std.testing.expectError(error.RequestConflict, client_mod.requestControlRetry(original.paths.socketPath().ptr, request, "different", retry));
+    runner.stopAndJoin();
+    try std.testing.expectEqual(@as(usize, 2), original.server.session.active().paneCount());
+    original_owned = false;
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    original = undefined;
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    var restarted = TestDaemonThread{ .daemon = &restored };
+    try restarted.start("/bin/sh");
+    defer restarted.stopAndJoin();
+    const third = try client_mod.requestControlRetry(restored.paths.socketPath().ptr, request, "", retry);
+    try std.testing.expectEqualDeep(first, third);
+    restarted.stopAndJoin();
+    try std.testing.expectEqual(@as(usize, 2), restored.server.session.active().paneCount());
+    try std.testing.expectEqual(@as(usize, 0), restored.server.session.journal.events.items.len);
+}
+
+test "targeted final-pane close does not select another background window" {
+    const protocol = @import("protocol.zig");
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const active = try daemon.server.session.createWindow("active");
+    const target = try daemon.server.session.createWindow("target");
+    _ = try daemon.server.session.createWindow("other");
+    const before = daemon.server.session.journal.events.items.len;
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start("/bin/sh");
+    defer runner.stopAndJoin();
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_close), .direction = 0, .window_id = target, .pane_id = 0 };
+    _ = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "");
+    runner.stopAndJoin();
+    try std.testing.expectEqual(active, daemon.server.session.active_window);
+    try std.testing.expect(daemon.server.session.windows[target] == null);
+    const facts = daemon.server.session.journal.events.items[before..];
+    try std.testing.expectEqual(@as(usize, 2), facts.len);
+    try std.testing.expectEqual(@as(u8, 2), facts[0].batch_count);
+    for (facts) |event| try std.testing.expect(event.kind != .window_selected);
+}
+
+test "cross-window control focus validates before selecting and commits one batch" {
+    const protocol = @import("protocol.zig");
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const active = try daemon.server.session.createWindow("active");
+    const target = try daemon.server.session.createWindow("target");
+    _ = try daemon.server.session.windows[target].?.splitFocused(.vertical);
+    const before = daemon.server.session.journal.events.items.len;
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start("/bin/sh");
+    defer runner.stopAndJoin();
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_focus), .direction = 0, .window_id = target, .pane_id = 0 };
+    try std.testing.expectError(error.InvalidControlCommand, client_mod.requestControl(daemon.paths.socketPath().ptr, request, "invalid"));
+    const listing = try client_mod.requestInspect(daemon.paths.socketPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(listing);
+    try std.testing.expect(std.mem.indexOf(u8, listing, "active_window=0\n") != null);
+    _ = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "");
+    runner.stopAndJoin();
+    try std.testing.expectEqual(@as(u16, 0), active);
+    try std.testing.expectEqual(target, daemon.server.session.active_window);
+    const facts = daemon.server.session.journal.events.items[before..];
+    try std.testing.expectEqual(@as(usize, 2), facts.len);
+    try std.testing.expectEqual(@as(u8, 2), facts[0].batch_count);
+    try std.testing.expectEqual(@as(u8, 1), facts[1].batch_index);
 }
 
 test "control list response uses explicit end frame and pane-only records" {
@@ -508,9 +828,7 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
     try expectMetadata(&daemon, true, 2);
 
-    message.clearRetainingCapacity();
-    try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
-    try std.testing.expectEqual(message.items.len, try second.write(message.items));
+    try client_mod.requestDelete(daemon.paths.socketPath().ptr);
     try expectRuntimeRemoved(&daemon);
     runner.join();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));

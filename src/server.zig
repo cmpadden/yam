@@ -522,7 +522,7 @@ pub const Server = struct {
         var owned = self.pending_attachment.?;
         self.pending_attachment = null;
         defer owned.received.deinit(self.allocator);
-        if (message.tag != .ping and message.tag != .control and (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid())) {
+        if (message.tag != .ping and message.tag != .control and message.tag != .control_retry and (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid())) {
             reject(&owned.connection, self.allocator);
             owned.connection.deinit();
             return error.InvalidAttach;
@@ -540,7 +540,14 @@ pub const Server = struct {
             owned.connection.deinit();
             return error.InvalidMessage;
         }
-        if (message.tag == .control and message.payload.len >= @sizeOf(protocol.Control)) {
+        if ((message.tag == .control or message.tag == .control_retry) and message.payload.len >= @sizeOf(protocol.Control)) {
+            const header_size: usize = if (message.tag == .control_retry) @sizeOf(protocol.RetryControl) else @sizeOf(protocol.Control);
+            if (message.payload.len < header_size) {
+                reject(&owned.connection, self.allocator);
+                owned.connection.deinit();
+                return error.InvalidControl;
+            }
+            const retry = if (message.tag == .control_retry) std.mem.bytesAsValue(protocol.RetryControl, message.payload[0..header_size]).*.request else null;
             const request = std.mem.bytesAsValue(protocol.Control, message.payload[0..@sizeOf(protocol.Control)]).*;
             if (!request.valid() or self.controlShell() == null) {
                 reject(&owned.connection, self.allocator);
@@ -554,7 +561,7 @@ pub const Server = struct {
             }
             var control = PendingControl{ .connection = owned.connection };
             errdefer control.deinit(self.allocator);
-            self.handleControl(&control, request, message.payload[@sizeOf(protocol.Control)..]) catch |err| {
+            self.handleControl(&control, request, message.payload[header_size..], retry) catch |err| {
                 const code = controlErrorCode(err) orelse return err;
                 const response = protocol.ControlError{ .code = @intFromEnum(code) };
                 try control.output.enqueue(self.allocator, .control_error, std.mem.asBytes(&response));
@@ -710,10 +717,28 @@ pub const Server = struct {
     /// Executes a bounded daemon control request without acquiring a terminal
     /// attachment. State changes use the same split operation and journal path
     /// as their interactive binding counterparts.
-    fn handleControl(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8) !void {
+    fn handleControl(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !void {
         const output = &control.output;
         const shell = self.controlShell() orelse return error.ControlUnavailable;
         const operation = request.operationValue() orelse return error.InvalidControl;
+        const digest = requestDigest(request, payload);
+        if (retry) |key| {
+            if (!operation.retrySupported()) return error.RequestUnsupported;
+            if (key.base_sequence == 0 or key.base_sequence > self.session.journal.next_sequence or std.mem.allEqual(u8, &key.id, 0)) return error.InvalidControl;
+            if (try self.session.journal.requests.lookup(key, digest)) |outcome| {
+                const result = protocol.ControlResult{ .operation = outcome.operation, .window_id = outcome.window_id, .pane_id = outcome.pane_id };
+                try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
+                return;
+            }
+        }
+        if (operation == .session_delete) {
+            if (payload.len != 0) return error.InvalidControl;
+            const window_id = self.session.active_window;
+            try self.requestDelete();
+            const result = protocol.ControlResult{ .operation = request.operation, .window_id = window_id, .pane_id = std.math.maxInt(u32) };
+            try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
+            return;
+        }
         if (operation == .window_list or operation == .pane_list or operation == .session_inspect) {
             if (payload.len != 0) return error.InvalidControl;
             control.text_response = true;
@@ -722,8 +747,8 @@ pub const Server = struct {
             const only_window = if (request.window_id == std.math.maxInt(u16)) null else request.window_id;
             if (only_window) |id| if (id >= self.session.windows.len or self.session.windows[id] == null) return error.WindowNotFound;
             if (operation == .session_inspect) {
-                var bytes: [256]u8 = undefined;
-                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attachment.attached()) }));
+                var bytes: [512]u8 = undefined;
+                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\njournal_recovered_tail_bytes={d}\njournal_needs_recovery={d}\njournal_next_sequence={d}\nrequest_sequence_floor={d}\njournal_max_bytes={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attachment.attached()), self.session.journal.recovered_tail_bytes, @intFromBool(self.session.journal.append_failed), self.session.journal.next_sequence, self.session.journal.requests.floor, @import("durability.zig").max_journal_bytes }));
             } else if (operation == .pane_list) {
                 const start: usize = if (only_window) |id| windowPosition(&self.session, id) orelse return error.WindowNotFound else 0;
                 const end: usize = if (only_window != null) start + 1 else self.session.order_len;
@@ -772,13 +797,12 @@ pub const Server = struct {
         const original_active_window = self.session.active_window;
         if (operation == .pane_focus and (request.pane_id == std.math.maxInt(u32) or !self.session.windows[targeted_window].?.panes.contains(request.pane_id))) return error.PaneNotFound;
         const original_target_focus = self.session.windows[targeted_window].?.focused_pane;
-        errdefer {
+        var routing_uncommitted = true;
+        errdefer if (routing_uncommitted) {
             self.session.active_window = original_active_window;
             if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
-        }
-        if (operation == .pane_focus) {
-            try self.session.selectWindow(targeted_window);
-        } else if (operation != .window_select and operation != .window_create and operation != .window_close and operation != .session_detach and operation != .window_list and operation != .pane_list and operation != .session_inspect) {
+        };
+        if (operation != .pane_focus and operation != .window_select and operation != .window_create and operation != .window_close and operation != .session_detach and operation != .window_list and operation != .pane_list and operation != .session_inspect) {
             self.session.active_window = targeted_window;
         }
         const target_window = self.session.active();
@@ -829,28 +853,46 @@ pub const Server = struct {
             },
             .pane_close => if (payload.len != 0) return error.InvalidControl else .{ .pane_close = if (request.pane_id == std.math.maxInt(u32)) target_window.focused_pane orelse return error.PaneNotFound else request.pane_id },
             .session_detach => if (payload.len != 0) return error.InvalidControl else .session_detach,
-            .window_list, .pane_list, .session_inspect => unreachable,
+            .window_list, .pane_list, .session_inspect, .session_delete => unreachable,
         };
-        const result_value = self.executeIntent(shell, self.launch_command, intent) catch |err| {
-            self.session.active_window = original_active_window;
-            if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
-            return err;
+        const retry_outcome = if (retry != null) try self.retryOutcome(request, intent, targeted_window) else null;
+        if (retry) |key| try self.session.journal.beginRequest(.{ .request = key, .digest = digest, .outcome = retry_outcome.? });
+        defer self.session.journal.pending_receipt = null;
+        const result_value = result: {
+            if (operation == .pane_focus) {
+                try self.session.focusPane(targeted_window, request.pane_id);
+                break :result IntentResult{ .window_id = targeted_window, .pane_id = request.pane_id };
+            }
+            if (operation == .pane_close) {
+                // Restore the real selection before deciding which window
+                // replaces a closed one. Routing isn't a durable selection.
+                self.session.active_window = original_active_window;
+                const pane = intent.pane_close;
+                try self.session.closePane(targeted_window, pane, false);
+                break :result IntentResult{ .window_id = self.session.active_window, .pane_id = if (self.session.openCount() == 0) std.math.maxInt(u32) else self.session.active().focused_pane orelse std.math.maxInt(u32) };
+            }
+            break :result self.executeIntent(shell, self.launch_command, intent) catch |err| {
+                self.session.active_window = original_active_window;
+                if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
+                return err;
+            };
         };
         if (operation != .window_select and operation != .window_create and operation != .pane_focus and self.session.windows[original_active_window] != null) self.session.active_window = original_active_window;
         if ((operation == .pane_send_keys or operation == .pane_resize) and self.session.windows[targeted_window] != null) self.session.windows[targeted_window].?.focused_pane = original_target_focus;
+        routing_uncommitted = false;
+        if (retry != null) try self.session.journal.finishRequest();
         if (self.session.openCount() != 0) try self.relayout();
         self.presentation.frame_dirty = self.attachment.attached() and self.session.openCount() != 0;
         self.presentation.full_redraw_pending = self.attachment.attached() and self.session.openCount() != 0;
         _ = self.notifyLifecycle();
-        const result = protocol.ControlResult{ .operation = request.operation, .window_id = result_value.window_id, .pane_id = result_value.pane_id };
+        const result = protocol.ControlResult{ .operation = request.operation, .window_id = if (retry_outcome) |value| value.window_id else result_value.window_id, .pane_id = if (retry_outcome) |value| value.pane_id else result_value.pane_id };
         try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
         if (self.session.openCount() == 0) self.stop();
     }
 
     fn requestDelete(self: *Server) !void {
         if (self.delete_requested) return;
-        while (self.session.order_len != 0) try self.session.closeWindow(self.session.order[0]);
-        try self.session.record(.session_deleted, .{}, .none);
+        try self.session.delete();
         self.delete_requested = true;
     }
 
@@ -1245,7 +1287,7 @@ pub const Server = struct {
         // A recovered checkpoint restores yam's tree and panes, but never the
         // former processes. Give each restored pane a fresh shell before it
         // enters the ordinary PTY poll loop.
-        try self.spawnMissingPanes(context.shell, context.command);
+        try self.spawnMissingPanes(context.shell);
         try self.relayout();
         if (attachment_slot.attached()) {
             try session.record(.client_attached, .{}, .none);
@@ -1515,17 +1557,10 @@ pub const Server = struct {
         }
         for (closed.items) |target| {
             const window = &(session.windows[target.window] orelse continue);
-            if (self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane) self.ui.scrolling = false;
-            if (window.removePane(target.pane)) {
-                try session.record(.pane_process_exited, .{ .window = target.window, .pane = target.pane }, .none);
-                try session.record(.pane_closed, .{ .window = target.window, .pane = target.pane }, .none);
-            }
+            const clear_scroll = self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane;
+            try session.closePane(target.window, target.pane, true);
+            if (clear_scroll) self.ui.scrolling = false;
             layout_changed = true;
-        }
-        for (&session.windows, 0..) |*maybe_window, index| {
-            if (maybe_window.*) |*window| {
-                if (window.paneCount() == 0) try session.closeWindow(@intCast(index));
-            }
         }
         return layout_changed;
     }
@@ -1574,12 +1609,34 @@ pub const Server = struct {
 
     const IntentResult = struct { window_id: session_mod.WindowId, pane_id: layout.PaneId };
 
+    /// Retry replies name the affected target, not incidental post-command
+    /// selection. Closures return the closed window and a no-pane sentinel.
+    fn retryOutcome(self: *Server, request: protocol.Control, intent: Intent, target: u16) !@import("request_receipt.zig").Outcome {
+        var window = target;
+        const pane: u32 = switch (intent) {
+            .split => self.session.windows[target].?.tree.next_pane_id,
+            .window_create => value: {
+                window = try self.session.availableWindow();
+                break :value 0;
+            },
+            .window_select => |id| value: {
+                window = id;
+                break :value self.session.windows[id].?.focused_pane orelse return error.PaneNotFound;
+            },
+            .pane_focus => |id| id,
+            .pane_resize => |change| change.pane orelse self.session.windows[target].?.focused_pane orelse return error.PaneNotFound,
+            .pane_close, .window_close => std.math.maxInt(u32),
+            .window_rename => self.session.windows[target].?.focused_pane orelse return error.PaneNotFound,
+            else => return error.RequestUnsupported,
+        };
+        return .{ .operation = request.operation, .window_id = window, .pane_id = pane };
+    }
+
     fn executeIntent(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8, intent: Intent) !IntentResult {
         switch (intent) {
             .split => |split| if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed,
             .window_create => |name| {
-                const id = try createWindow(&self.session, shell, command, self.size, name, self.sessionId());
-                try self.session.selectWindow(id);
+                _ = try createWindow(&self.session, shell, command, self.size, name, self.sessionId());
             },
             .window_select => |id| try self.session.selectWindow(id),
             .window_rename => |name| try setWindowName(&self.session, name),
@@ -1589,27 +1646,17 @@ pub const Server = struct {
                 const window = self.session.active();
                 if (!window.panes.contains(pane_id)) return error.PaneNotFound;
                 if (window.focused_pane != pane_id) {
-                    window.focused_pane = pane_id;
                     try self.session.record(.pane_focused, .{ .window = self.session.active_window, .pane = pane_id }, .none);
+                    window.focused_pane = pane_id;
                 }
             },
             .pane_resize => |change| {
                 const window = self.session.active();
-                const previous = window.focused_pane;
-                if (change.pane) |pane| {
-                    if (!window.panes.contains(pane)) return error.PaneNotFound;
-                    window.focused_pane = pane;
-                }
-                const changed = window.resizeFocused(change.direction, .{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, change.amount);
-                window.focused_pane = previous;
-                if (!changed) return error.InvalidResize;
-                try self.session.record(.pane_resized, .{ .window = self.session.active_window, .pane = change.pane orelse previous }, .none);
+                const pane = change.pane orelse window.focused_pane orelse return error.PaneNotFound;
+                if (!try self.session.resizePane(pane, change.direction, .{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, change.amount)) return error.InvalidResize;
             },
             .pane_close => |pane_id| {
-                const window = self.session.active();
-                if (!window.removePane(pane_id)) return error.PaneNotFound;
-                try self.session.record(.pane_closed, .{ .window = self.session.active_window, .pane = pane_id }, .none);
-                if (window.paneCount() == 0) try self.session.closeWindow(self.session.active_window);
+                try self.session.closePane(self.session.active_window, pane_id, false);
             },
             .session_detach => try self.detach(),
         }
@@ -1669,8 +1716,8 @@ pub const Server = struct {
             const window = session.active();
             if (window.panes.contains(pane_id)) {
                 const previous = window.focused_pane;
-                window.focused_pane = pane_id;
                 if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
+                window.focused_pane = pane_id;
             }
         } else if (!config.matches(.pane_label_cancel, byte)) {
             try writeFocused(session, &.{byte});
@@ -1896,7 +1943,7 @@ pub const Server = struct {
         } else if (config.matches(.close_pane, byte)) {
             const window = session.active();
             if (window.focused_pane) |pane| {
-                if (window.removePane(pane)) try session.record(.pane_closed, .{ .window = session.active_window, .pane = pane }, .none);
+                try session.closePane(session.active_window, pane, false);
             }
             effects.layout_changed = true;
         }
@@ -1907,7 +1954,11 @@ pub const Server = struct {
         const window = session.active();
         const pane = window.focused_pane orelse return;
         if (pane == previous) return;
+        // Directional navigation prepared its choice in the focus slot. Put
+        // back the old value before the fallible commit, then publish it.
+        window.focused_pane = previous;
         try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
+        window.focused_pane = pane;
         effects.layout_changed = true;
     }
 
@@ -1922,32 +1973,37 @@ pub const Server = struct {
     fn splitFocusedPaneWithLaunch(self: *Server, shell: [*:0]const u8, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
         const session = &self.session;
         const window = session.active();
-        const pane = window.splitFocused(direction) catch |err| {
+        const split_source = window.focused_pane orelse {
+            self.diagnostics.spawn.record(error.NoFocusedPane);
+            return false;
+        };
+        var candidate = try window.tree.cloneLive(session.allocator);
+        defer candidate.deinit();
+        const pane = try candidate.splitPane(split_source, direction);
+        _ = try @import("mux_geometry.zig").capture(&candidate);
+        // Reserve the pane registry before committing; installation afterwards
+        // performs no allocation. Candidate IDs never leak into the live tree.
+        try window.panes.ensureUnusedCapacity(session.allocator, 1);
+        var handle = pane_mod.Handle.spawnInSession(shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
             self.diagnostics.spawn.record(err);
             return false;
         };
-        const handle = pane_mod.Handle.spawnInSession(shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
-            _ = window.removePane(pane);
-            self.diagnostics.spawn.record(err);
-            return false;
-        };
-        window.attachHandle(pane, handle) catch |err| {
-            var owned = handle;
-            owned.deinit();
-            _ = window.removePane(pane);
-            self.diagnostics.spawn.record(err);
-            return false;
-        };
-        try session.record(.pane_split, .{ .window = session.active_window, .pane = pane }, .{ .split = if (direction == .vertical) .vertical else .horizontal });
+        errdefer handle.deinit();
+        _ = try session.journal.appendBatch(&.{.{ .kind = .pane_split, .target = .{ .window = session.active_window, .pane = pane }, .detail = .{ .split = if (direction == .vertical) .vertical else .horizontal }, .split_source = split_source }});
+        std.mem.swap(layout.Tree, &window.tree, &candidate);
+        window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle });
+        window.focused_pane = pane;
         return true;
     }
 
-    fn spawnMissingPanes(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8) !void {
+    fn spawnMissingPanes(self: *Server, shell: [*:0]const u8) !void {
         for (&self.session.windows) |*maybe_window| if (maybe_window.*) |*window| {
             var iterator = window.panes.iterator();
             while (iterator.next()) |entry| {
                 if (entry.value_ptr.handle != null) continue;
-                const handle = try pane_mod.Handle.spawnInSession(shell, command, null, 1, 1, self.sessionId());
+                // Even a configured default command may have external effects.
+                // Recovery starts shells only; commands are for new panes.
+                const handle = try pane_mod.Handle.spawnInSession(shell, null, null, 1, 1, self.sessionId());
                 entry.value_ptr.handle = handle;
             }
         };
@@ -1955,27 +2011,47 @@ pub const Server = struct {
 };
 
 fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[*:0]const u8, size: attachment.Size, name: []const u8, session_id: ?[*:0]const u8) !session_mod.WindowId {
-    const id = try session.createWindow(name);
-    errdefer session.closeWindow(id) catch {};
-    const window = &(session.windows[id].?);
-    const pane = window.focused_pane.?;
-    const handle = try pane_mod.Handle.spawnInSession(shell, command, null, size.columns, size.rows, session_id);
-    errdefer {
-        var owned = handle;
-        owned.deinit();
-    }
-    try window.attachHandle(pane, handle);
+    const id = try session.availableWindow();
+    var window = window_mod.Window.init(session.allocator, name);
+    errdefer window.deinit();
+    const pane = try window.createInitialPane();
+    var handle = try pane_mod.Handle.spawnInSession(shell, command, null, size.columns, size.rows, session_id);
+    window.attachHandle(pane, handle) catch |err| {
+        handle.deinit();
+        return err;
+    };
+    try session.installWindow(id, window, true);
     return id;
+}
+
+fn requestDigest(request: protocol.Control, payload: []const u8) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    // Hash values, never padding from the local extern wire struct.
+    hash.update(&.{ request.version_, request.operation, request.direction });
+    var window: [2]u8 = undefined;
+    var pane: [4]u8 = undefined;
+    std.mem.writeInt(u16, &window, request.window_id, .little);
+    std.mem.writeInt(u32, &pane, request.pane_id, .little);
+    hash.update(&window);
+    hash.update(&pane);
+    hash.update(payload);
+    return hash.finalResult();
 }
 
 fn controlErrorCode(err: anyerror) ?protocol.ControlError.Code {
     return switch (err) {
-        error.InvalidControl, error.InvalidCommand, error.InvalidCharacter, error.Overflow => .invalid_command,
+        error.InvalidControl, error.InvalidCommand, error.InvalidCharacter, error.Overflow, error.InvalidJournal, error.InvalidSessionName => .invalid_command,
         error.WindowNotFound => .window_not_found,
         error.PaneNotFound => .pane_not_found,
         error.InvalidResize => .invalid_resize,
         error.SpawnFailed, error.ControlFailed => .spawn_failed,
-        error.TooManyWindows => .operation_failed,
+        error.TooManyWindows, error.TooManyNodes, error.PaneIdentityExhausted, error.PaneInputBackpressure, error.InvalidMuxGeometry => .operation_failed,
+        error.RequestConflict => .request_conflict,
+        error.RequestExpired => .request_expired,
+        error.RequestUnsupported => .request_unsupported,
+        error.JournalLimitReached => .journal_full,
+        error.JournalNeedsRecovery, error.JournalAppendFailed, error.JournalSyncFailed => .needs_recovery,
+        error.InvalidRequestReceipt => .invalid_command,
         else => null,
     };
 }
@@ -2003,9 +2079,8 @@ fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
 fn resizeFocusedPane(session: *session_mod.Session, size: attachment.Size, config: config_mod.Config, key: u8) !bool {
     const direction = resizeDirection(config, key) orelse return false;
     const window = session.active();
-    if (!window.resizeFocused(direction, .{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, pane_resize_step)) return false;
-    try session.record(.pane_resized, .{ .window = session.active_window, .pane = window.focused_pane }, .none);
-    return true;
+    const pane = window.focused_pane orelse return false;
+    return session.resizePane(pane, direction, .{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, pane_resize_step);
 }
 
 fn isPrintable(byte: u8) bool {
@@ -2020,17 +2095,18 @@ fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
     const window = session.active();
     const pane_id = window.focused_pane orelse return;
     const pane = window.panes.getPtr(pane_id) orelse return;
-    try pane.queueInput(bytes);
+    try pane.prepareInput(bytes.len);
     try session.record(.pane_input_accepted, .{ .window = session.active_window, .pane = pane_id }, .{ .bytes = bytes.len });
+    pane.pending_input.appendSliceAssumeCapacity(bytes);
     _ = try pane.flushInput();
 }
 
 fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
     const window = session.active();
+    const prepared = journal.Event.Detail.Name.fromSlice(name);
+    try session.record(.window_renamed, .{ .window = session.active_window }, .{ .window_name = prepared });
     @memset(&window.name, 0);
-    const length = @min(name.len, window.name.len - 1);
-    @memcpy(window.name[0..length], name[0..length]);
-    try session.record(.window_renamed, .{ .window = session.active_window }, .{ .window_name = .fromSlice(window.nameSlice()) });
+    @memcpy(window.name[0..prepared.length], prepared.bytes[0..prepared.length]);
 }
 
 fn terminalSize(fd: c_int) !attachment.Size {
@@ -2206,12 +2282,63 @@ test "failed attach preparation leaves the server detached at its retained size"
     try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
 }
 
+test "failed split commit preserves live tree focus and pane identities" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    _ = try server.session.createWindow("work");
+    const tree = &server.session.active().tree;
+    const before = try std.testing.allocator.dupe(layout.Node, tree.nodes.items);
+    defer std.testing.allocator.free(before);
+    const next = tree.next_pane_id;
+    const focus = server.session.active().focused_pane;
+    try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/nonexistent/yam/events.log"));
+    try std.testing.expectError(error.JournalNeedsRecovery, server.splitFocusedPaneWithLaunch("/bin/sh", .vertical, null, null));
+    try std.testing.expectEqualDeep(before, tree.nodes.items);
+    try std.testing.expectEqual(next, tree.next_pane_id);
+    try std.testing.expectEqual(focus, server.session.active().focused_pane);
+    try std.testing.expectEqual(@as(usize, 1), server.session.active().paneCount());
+}
+
+test "runtime window creation failure does not publish compensating lifecycle events" {
+    var session = try session_mod.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const paths = try @import("durability.zig").Paths.init(try transport.SessionId.generate());
+    defer @import("durability.zig").removeSession(paths.eventsPath().ptr);
+    try session.journal.enableDurability(paths.eventsPath());
+    @import("durability.zig").injectTestFailure(.partial_append);
+    defer @import("durability.zig").injectTestFailure(.none);
+    try std.testing.expectError(error.JournalAppendFailed, createWindow(&session, "/bin/sh", null, .{ .columns = 80, .rows = 24 }, "work", null));
+    try std.testing.expectEqual(@as(usize, 0), session.openCount());
+    try std.testing.expectEqual(@as(usize, 1), session.journal.events.items.len);
+    try std.testing.expectEqual(journal.Kind.session_created, session.journal.events.items[0].kind);
+    const recovered = try @import("durability.zig").recoverEventSequence(paths.eventsPath().ptr);
+    try std.testing.expectEqual(@as(u64, 1), recovered.sequence);
+}
+
+test "failed input bookkeeping does not enqueue terminal bytes for later delivery" {
+    var session = try session_mod.Session.init(std.testing.allocator);
+    defer session.deinit();
+    _ = try session.createWindow("work");
+    try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
+    try std.testing.expectError(error.JournalNeedsRecovery, writeFocused(&session, "must not be delivered"));
+    try std.testing.expect(!session.active().panes.get(0).?.inputPending());
+}
+
+test "failed rename commit preserves the prior window name" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    _ = try server.session.createWindow("before");
+    try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/nonexistent/yam/events.log"));
+    try std.testing.expectError(error.JournalNeedsRecovery, setWindowName(&server.session, "after"));
+    try std.testing.expectEqualStrings("before", server.session.active().nameSlice());
+}
+
 test "failed attach journal write does not install the client" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/dev/null/events.log"));
 
-    try std.testing.expectError(error.JournalAppendFailed, server.attach(.{
+    try std.testing.expectError(error.JournalNeedsRecovery, server.attach(.{
         .input_fd = 3,
         .output_fd = 4,
         .resize_fd = 3,
@@ -2231,7 +2358,7 @@ test "failed resize journal write rolls back prepared geometry" {
     const original_cells = server.presentation.desired.cells.ptr;
     try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/dev/null/events.log"));
 
-    try std.testing.expectError(error.JournalAppendFailed, server.resize(.{ .columns = 120, .rows = 40 }));
+    try std.testing.expectError(error.JournalNeedsRecovery, server.resize(.{ .columns = 120, .rows = 40 }));
     try std.testing.expect(server.attachment.attached());
     try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
     try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);

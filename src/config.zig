@@ -297,7 +297,7 @@ pub const Config = struct {
             if (key >= 0x01 and key <= 0x1a) {
                 try writer.print("ctrl-{c}", .{key + 'a' - 1});
             } else {
-                try writer.writeAll(keyName(key));
+                if (keyName(key)) |name| try writer.writeAll(name) else try writer.writeByte(key);
             }
         }
         return writer.buffered();
@@ -549,7 +549,9 @@ fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
     config.bindings[@intFromEnum(action)] = parseBinding(value) orelse return;
 }
 
-fn keyName(key: u8) []const u8 {
+/// Named keys return static strings; ordinary bytes are written by value,
+/// never through a slice pointing at this function's stack parameter.
+fn keyName(key: u8) ?[]const u8 {
     return switch (key) {
         0x08 => "delete",
         0x1b => "escape",
@@ -557,7 +559,7 @@ fn keyName(key: u8) []const u8 {
         ' ' => "space",
         '\r' => "enter",
         '\n' => "ctrl-j",
-        else => &.{key},
+        else => null,
     };
 }
 

@@ -43,13 +43,25 @@ bool yam_state_paths(const char *id, char *root, unsigned long root_capacity,
                      char *session, unsigned long session_capacity,
                      char *events, unsigned long events_capacity,
                      char *checkpoint, unsigned long checkpoint_capacity);
+/// Claims a new journal without replacing existing history: 1 success, 2
+/// existing file, 0 uncertain failure. Restoring uses the recovery path.
+int yam_state_create_journal(const char *path);
+/// Exclusive lifetime owner lock: descriptor >= 0, -2 busy, -1 I/O failure.
+/// Close releases the kernel lock, including on process death.
+int yam_state_lock_owner(const char *path);
 /// Appends a complete record to an owner-only journal, optionally fsyncing it.
-bool yam_state_append(const char *path, const void *bytes, unsigned long length,
-                      bool strict);
-/// Reads and validates contiguous event sequence numbers without loading the
-/// complete append-only journal. Returns false for an empty or invalid log.
-bool yam_state_last_event_sequence(const char *path, uint64_t *sequence);
-/// Atomically replaces a checkpoint in the configured yam state root.
+/// Returns 1 on success, 2 when bounded capacity rejects before writing, 0
+/// for an uncertain I/O failure. max_bytes includes existing file contents.
+int yam_state_append(const char *path, const void *bytes, unsigned long length,
+                     bool strict, uint64_t max_bytes);
+bool yam_state_file_size(int fd, uint64_t *size);
+/// Test-build-only one-shot thread-local storage fault injection.
+void yam_test_state_failure(int stage);
+/// Sole-writer startup recovery primitives. Schema and batch policy live in Zig.
+int yam_state_open_recovery(const char *path);
+bool yam_state_sync(const char *path);
+bool yam_state_truncate_recovery(int fd, uint64_t length);
+/// Atomically replaces a checkpoint, syncing both file and parent directory.
 bool yam_state_write_checkpoint(const char *path, const void *bytes,
                                 unsigned long length);
 /// Reads a checkpoint, returning its byte count or -1 on failure.
@@ -58,10 +70,12 @@ long yam_state_read_checkpoint(const char *path, void *bytes,
 /// Opens an owner-owned regular state file without following symlinks.
 int yam_state_open_readonly(const char *path);
 bool yam_errno_is_eintr(void);
+bool yam_state_missing(const char *path);
 /// Lists state-directory IDs that contain an owner-owned checkpoint.
 bool yam_state_list_checkpoints(const char *root, char *destination,
                                 unsigned long capacity);
-/// Removes one test-only session directory; production callers never use it.
+/// Removes a session's checkpoint first, syncing it before journal deletion;
+/// syncs directory removal too. Missing sessions are idempotently clean.
 bool yam_state_remove_session(const char *path);
 
 /// Creates a listener without replacing an existing filesystem entry.
