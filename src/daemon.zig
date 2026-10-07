@@ -266,7 +266,9 @@ fn expectAccepted(connection: *transport.Connection) !void {
 }
 
 fn expectRuntimeRemoved(daemon: *const Daemon) !void {
-    const deadline = monotonicNanoseconds() + test_timeout_ns;
+    // Session deletion includes durable filesystem cleanup and may take longer
+    // on slower CI disks than ordinary in-process poll-loop expectations.
+    const deadline = monotonicNanoseconds() + 15 * std.time.ns_per_s;
     while (monotonicNanoseconds() < deadline) {
         if (registry.read(daemon.paths.metadataPath().ptr)) |_| {
             _ = c.usleep(1_000);

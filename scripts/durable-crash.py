@@ -92,12 +92,13 @@ def detach_regression(env, action, expected_panes):
     original = termios.tcgetattr(slave)
     client = subprocess.Popen([yam, "session", "attach", "crash-test"], env=env,
                               stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
-    os.close(slave)
     try:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             drain_terminal(master)
-            if wait_live(env)["attached"] == "1" and not (termios.tcgetattr(master)[3] & termios.ICANON):
+            if client.poll() is not None:
+                raise RuntimeError(f"terminal client exited before attach (status {client.returncode})")
+            if wait_live(env)["attached"] == "1" and not (termios.tcgetattr(slave)[3] & termios.ICANON):
                 break
             time.sleep(0.01)
         else:
@@ -117,12 +118,13 @@ def detach_regression(env, action, expected_panes):
             time.sleep(0.01)
         client.wait(timeout=1)
         assert client.returncode == 0, "prefix-d client failed instead of restoring the terminal"
-        assert termios.tcgetattr(master)[3] == original[3], "detach did not restore terminal modes"
+        assert termios.tcgetattr(slave)[3] == original[3], "detach did not restore terminal modes"
         assert wait_live(env)["attached"] == "0"
     finally:
         if client.poll() is None:
             client.kill()
             client.wait(timeout=5)
+        os.close(slave)
         os.close(master)
 
 
