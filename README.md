@@ -86,8 +86,6 @@ capacity errors never silently drop facts. The in-memory event view is bounded.
 remain readable, but old snapshot-only histories do not retroactively acquire
 complete replay guarantees.
 
-See [the durability contract](DURABILITY.md) for bounds, compatibility and tests.
-
 ### Scripting
 
 Local control commands talk directly to the daemon; they neither require a

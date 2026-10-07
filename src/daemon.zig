@@ -828,9 +828,7 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
     try expectMetadata(&daemon, true, 2);
 
-    message.clearRetainingCapacity();
-    try protocol.encodeBytes(.delete, "", &message, std.testing.allocator);
-    try std.testing.expectEqual(message.items.len, try second.write(message.items));
+    try client_mod.requestDelete(daemon.paths.socketPath().ptr);
     try expectRuntimeRemoved(&daemon);
     runner.join();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
