@@ -15,8 +15,23 @@ _yam_complete() {
     local i command action command_mode=0
     command=${words[1]}
     if (( cword == 1 )); then
-        COMPREPLY=( $(compgen -W 'sessions session config events window pane --help --version' -- "$cur") )
+        COMPREPLY=( $(compgen -W 'sessions session config events window pane request --help --version' -- "$cur") )
         return
+    fi
+
+    if [[ $command == request ]]; then
+        if (( cword < 4 )); then
+            COMPREPLY=()
+            return
+        elif (( cword == 4 )); then
+            COMPREPLY=( $(compgen -W 'window pane' -- "$cur") )
+            return
+        fi
+        # Strip the durable envelope and reuse ordinary mutation completion.
+        words=("${words[0]}" "${words[@]:4}")
+        cword=$((cword - 3))
+        command=${words[1]}
+        prev=${words[cword-1]}
     fi
 
     # Find selectors already supplied before the cursor. Stop at `--`, where

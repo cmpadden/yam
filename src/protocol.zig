@@ -20,6 +20,7 @@ pub const Tag = enum(u8) {
     control_result = 11,
     control_end = 12,
     control_error = 13,
+    control_retry = 14,
 };
 
 /// Each message has a fixed six-byte little-endian envelope. Length excludes
@@ -70,21 +71,7 @@ pub const Resize = extern struct {
 /// synthetic prefix input as an API.
 pub const Control = extern struct {
     pub const version: u8 = 1;
-    pub const Operation = enum(u8) {
-        split = 1,
-        window_create = 2,
-        window_select = 3,
-        window_rename = 4,
-        window_close = 5,
-        pane_send_keys = 6,
-        window_list = 7,
-        pane_focus = 8,
-        pane_close = 9,
-        pane_list = 10,
-        session_detach = 11,
-        pane_resize = 12,
-        session_inspect = 13,
-    };
+    pub const Operation = @import("control_operation.zig").Operation;
     pub const Direction = enum(u8) { horizontal = 0, vertical = 1 };
     pub const ResizeDirection = enum(u8) { left = 0, right = 1, up = 2, down = 3 };
 
@@ -116,6 +103,11 @@ pub const Control = extern struct {
 
 /// A successful control result carries stable yam identities. The CLI derives
 /// its versioned line-oriented machine output from this one wire value.
+pub const RetryControl = extern struct {
+    control: Control,
+    request: @import("request_receipt.zig").Request,
+};
+
 pub const ControlError = extern struct {
     pub const Code = enum(u8) {
         operation_failed = 1,
@@ -124,6 +116,11 @@ pub const ControlError = extern struct {
         pane_not_found = 4,
         invalid_resize = 5,
         spawn_failed = 6,
+        request_conflict = 7,
+        request_expired = 8,
+        request_unsupported = 9,
+        journal_full = 10,
+        needs_recovery = 11,
     };
 
     code: u8,

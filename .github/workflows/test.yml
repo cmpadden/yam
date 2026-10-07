@@ -42,6 +42,6 @@ jobs:
 
       - name: Run complete test suite
         timeout-minutes: 10
-        run: zig build test --summary all
+        run: zig build test test-crash --summary all
 
       # Benchmarks are opt-in via `just benchmark`; see scripts/benchmark.sh.

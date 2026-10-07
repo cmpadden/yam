@@ -167,8 +167,11 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   child_environment_free(&environment);
 
   const int flags = fcntl(pane->pty_master, F_GETFL);
-  if (flags < 0 ||
+  const int descriptor_flags = fcntl(pane->pty_master, F_GETFD);
+  // Later pane processes must not keep earlier panes' PTY masters alive.
+  if (flags < 0 || descriptor_flags < 0 ||
       fcntl(pane->pty_master, F_SETFL, flags | O_NONBLOCK) == -1 ||
+      fcntl(pane->pty_master, F_SETFD, descriptor_flags | FD_CLOEXEC) == -1 ||
       ghostty_terminal_new(NULL, &pane->terminal, columns, rows) !=
           GHOSTTY_SUCCESS ||
       !(pane->render_cache = yam_vt_render_cache_new())) {

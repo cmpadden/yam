@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const PaneId = u32;
 pub const NodeId = u32;
+pub const max_nodes = 256;
 
 pub const Rect = struct {
     x: u16,
@@ -23,6 +24,22 @@ pub const Rect = struct {
 pub const SplitDirection = enum { vertical, horizontal };
 pub const ResizeDirection = enum { left, right, up, down };
 
+test "repeated split and close compacts historical nodes without reusing pane identities" {
+    var tree = Tree.init(std.testing.allocator);
+    defer tree.deinit();
+    const first = try tree.createInitialPane();
+    for (0..1024) |index| {
+        const added = try tree.splitPane(first, .vertical);
+        try std.testing.expectEqual(@as(PaneId, @intCast(index + 1)), added);
+        try std.testing.expect(tree.removePane(added));
+        try std.testing.expect(tree.nodes.items.len <= max_nodes);
+    }
+    var canonical = try tree.cloneLive(std.testing.allocator);
+    defer canonical.deinit();
+    try std.testing.expectEqual(@as(usize, 1), canonical.nodes.items.len);
+    try std.testing.expectEqual(tree.next_pane_id, canonical.next_pane_id);
+}
+
 pub const Node = union(enum) {
     pane: PaneId,
     split: struct {
@@ -40,8 +57,8 @@ pub const Separator = struct {
     direction: SplitDirection,
 };
 
-/// A window-local binary split tree. Nodes are stable by index: nodes are
-/// never compacted while live, so PTY/input/render state may retain NodeId.
+/// A window-local binary split tree. Pane identities survive compaction;
+/// node indices are internal to a tree value and must never escape it.
 pub const Tree = struct {
     allocator: std.mem.Allocator,
     nodes: std.ArrayListUnmanaged(Node) = .empty,
@@ -64,9 +81,68 @@ pub const Tree = struct {
         return pane;
     }
 
+    /// Bounded canonical copy of the rooted graph. Historical unreachable
+    /// nodes are discarded; all validation/allocation precedes publication.
+    pub fn cloneLive(self: *const Tree, allocator: std.mem.Allocator) !Tree {
+        var result = Tree.init(allocator);
+        errdefer result.deinit();
+        result.next_pane_id = self.next_pane_id;
+        const root = self.root orelse return result;
+        var order: [max_nodes]NodeId = undefined;
+        var stack: [max_nodes]NodeId = undefined;
+        var count: usize = 0;
+        var pending: usize = 1;
+        stack[0] = root;
+        while (pending != 0) {
+            pending -= 1;
+            const id = stack[pending];
+            if (count == max_nodes or id >= self.nodes.items.len) return error.InvalidTree;
+            for (order[0..count]) |seen| if (seen == id) return error.InvalidTree;
+            order[count] = id;
+            count += 1;
+            switch (self.nodes.items[id]) {
+                .pane => {},
+                .split => |split| {
+                    if (pending + 2 > stack.len) return error.InvalidTree;
+                    stack[pending] = split.second;
+                    stack[pending + 1] = split.first;
+                    pending += 2;
+                },
+            }
+        }
+        try result.nodes.ensureTotalCapacityPrecise(allocator, count);
+        for (order[0..count]) |id| {
+            var node = self.nodes.items[id];
+            if (node == .split) {
+                node.split.first = remapNode(order[0..count], node.split.first).?;
+                node.split.second = remapNode(order[0..count], node.split.second).?;
+            }
+            result.nodes.appendAssumeCapacity(node);
+        }
+        result.root = 0;
+        var validation = try result.validate(allocator);
+        validation.deinit(allocator);
+        return result;
+    }
+
+    fn remapNode(order: []const NodeId, old: NodeId) ?NodeId {
+        for (order, 0..) |id, index| if (id == old) return @intCast(index);
+        return null;
+    }
+
     /// Split the leaf containing `target` in half. The existing pane remains
     /// first; `new_pane` is second, matching expected tmux split placement.
     pub fn splitPane(self: *Tree, target: PaneId, direction: SplitDirection) !PaneId {
+        if (self.next_pane_id == std.math.maxInt(PaneId)) return error.PaneIdentityExhausted;
+        if (self.nodes.items.len + 2 > max_nodes) {
+            var compact = try self.cloneLive(self.allocator);
+            errdefer compact.deinit();
+            if (compact.nodes.items.len + 2 > max_nodes) return error.TooManyNodes;
+            const pane = try compact.splitPane(target, direction);
+            self.deinit();
+            self.* = compact;
+            return pane;
+        }
         const leaf = self.findPane(target) orelse return error.PaneNotFound;
         const new_pane = self.allocatePane();
         const old_leaf = try self.append(.{ .pane = target });
@@ -159,7 +235,7 @@ pub const Tree = struct {
     }
 
     fn append(self: *Tree, node: Node) !NodeId {
-        if (self.nodes.items.len > std.math.maxInt(NodeId)) return error.TooManyNodes;
+        if (self.nodes.items.len >= max_nodes) return error.TooManyNodes;
         try self.nodes.append(self.allocator, node);
         return @intCast(self.nodes.items.len - 1);
     }

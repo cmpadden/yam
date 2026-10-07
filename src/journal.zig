@@ -1,100 +1,31 @@
 const std = @import("std");
 const durability = @import("durability.zig");
+const codec = @import("journal_codec.zig");
+pub const Kind = codec.Kind;
+pub const Target = codec.Target;
+pub const Event = codec.Event;
+const formatDetail = codec.formatDetail;
+pub const max_retained_events = 512;
+const receipts = @import("request_receipt.zig");
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("time.h");
 });
 
-/// A monotonically ordered record of yam-domain operations. The session server
-/// is its sole writer; clients never mutate session state directly.
-///
-/// This first implementation is deliberately in-memory. It establishes the
-/// canonical event vocabulary and makes state-transition tests inspectable.
-/// The daemon vertical slice will provide the file-backed implementation and
-/// append an event before acknowledging its corresponding command.
-pub const Kind = enum {
-    session_created,
-    client_attached,
-    client_detached,
-    resized,
-    window_created,
-    window_closed,
-    window_selected,
-    window_renamed,
-    pane_split,
-    pane_closed,
-    pane_focused,
-    pane_resized,
-    pane_input_accepted,
-    pane_scrolled,
-    pane_process_exited,
-    session_deleted,
-};
-
-pub const Target = struct {
-    window: ?u16 = null,
-    pane: ?u32 = null,
-};
-
-/// Durable journal wire format, one record per line:
-///
-///     <sequence>\t<schema>\t<monotonic_ns>\t<wall_seconds>\t<kind>\t<window>\t<pane>\t<detail>\n
-///
-/// Two parsers depend on this layout and must change together:
-///   - `Log.appendDurable` writes it (Zig).
-///   - `yam_state_last_event_sequence` in transport_bridge.c reads only the
-///     leading `<sequence>\t` prefix to recover the tail on daemon restore.
-/// `test "durable journal tail matches the last appended sequence"` guards the
-/// round trip.
-pub const record_format = "{d}\t{d}\t{d}\t{d}\t{s}\t{?}\t{?}\t{s}\n";
-
-pub const Event = struct {
-    pub const schema_version: u16 = 1;
-
-    sequence: u64,
-    schema: u16 = schema_version,
-    /// The pair makes ordering/debugging useful across process lifetime and
-    /// correlatable with external logs without using wall time for ordering.
-    monotonic_ns: i128,
-    wall_seconds: i64,
-    kind: Kind,
-    target: Target = .{},
-    /// An operation may carry compact, non-sensitive data (for example a
-    /// resize's columns/rows or accepted input byte count). Terminal input
-    /// itself is intentionally not retained: it commonly includes secrets.
-    detail: Detail = .none,
-
-    pub const Detail = union(enum) {
-        none,
-        resize: struct { columns: u16, rows: u16 },
-        window_name: Name,
-        split: SplitDirection,
-        scroll_offset: u64,
-        bytes: usize,
-
-        pub const Name = struct {
-            bytes: [63]u8 = [_]u8{0} ** 63,
-            length: u8 = 0,
-
-            pub fn fromSlice(value: []const u8) Name {
-                var name: Name = .{};
-                const length = @min(value.len, name.bytes.len);
-                @memcpy(name.bytes[0..length], value[0..length]);
-                name.length = @intCast(length);
-                return name;
-            }
-        };
-
-        pub const SplitDirection = enum { horizontal, vertical };
-    };
-};
-
+/// The session server is the sole writer. The codec owns the event vocabulary
+/// and both versions of its wire representation; storage owns only file I/O.
 pub const Log = struct {
     allocator: std.mem.Allocator,
     events: std.ArrayListUnmanaged(Event) = .empty,
     next_sequence: u64 = 1,
     durable_events_path: [512]u8 = undefined,
     durable_events_path_len: ?usize = null,
+    /// A failed filesystem append has an uncertain outcome. Do not reuse its
+    /// sequence in this process; reopening validates/repairs the on-disk tail.
+    append_failed: bool = false,
+    recovered_tail_bytes: u64 = 0,
+    requests: receipts.Cache = .{},
+    pending_receipt: ?receipts.Receipt = null,
 
     pub fn init(allocator: std.mem.Allocator) Log {
         return .{ .allocator = allocator };
@@ -106,8 +37,27 @@ pub const Log = struct {
     }
 
     pub fn enableDurability(self: *Log, path: [:0]const u8) !void {
+        if (self.durable_events_path_len != null) return error.JournalAlreadyInitialized;
+        if (self.earliestSequence() != 1) return error.JournalHistoryUnavailable;
         try self.setDurablePath(path);
-        for (self.events.items) |event| try self.appendDurable(event);
+        durability.createJournal(path.ptr) catch |err| {
+            self.append_failed = true;
+            return err;
+        };
+        var start: usize = 0;
+        while (start < self.events.items.len) {
+            const count = self.events.items[start].batch_count;
+            if (count == 0 or count > self.events.items.len - start) return error.InvalidJournal;
+            var buffer: [codec.max_transaction_bytes]u8 = undefined;
+            const line = try codec.encodeTransaction(self.events.items[start .. start + count], &buffer);
+            var strict = false;
+            for (self.events.items[start .. start + count]) |event| strict = strict or codec.changesMuxState(event.kind);
+            durability.appendEvent(path.ptr, line, strict) catch |err| {
+                self.append_failed = true;
+                return err;
+            };
+            start += count;
+        }
     }
 
     /// Continues an existing append-only journal without replaying it into
@@ -115,10 +65,12 @@ pub const Log = struct {
     /// their first new event follows the validated durable tail.
     pub fn resumeDurability(self: *Log, path: [:0]const u8) !void {
         if (self.events.items.len != 0 or self.durable_events_path_len != null) return error.JournalAlreadyInitialized;
-        const last_sequence = try durability.lastEventSequence(path.ptr);
-        if (last_sequence == std.math.maxInt(u64)) return error.JournalSequenceExhausted;
+        const recovered = try durability.recoverEventSequence(path.ptr);
+        if (recovered.sequence == std.math.maxInt(u64)) return error.JournalSequenceExhausted;
         try self.setDurablePath(path);
-        self.next_sequence = last_sequence + 1;
+        self.next_sequence = recovered.sequence + 1;
+        self.recovered_tail_bytes = recovered.truncated_bytes;
+        self.requests = recovered.requests;
     }
 
     fn setDurablePath(self: *Log, path: [:0]const u8) !void {
@@ -128,34 +80,78 @@ pub const Log = struct {
         self.durable_events_path_len = path.len;
     }
 
-    fn appendDurable(self: *const Log, event: Event) !void {
-        const length = self.durable_events_path_len orelse return;
-        const path = self.durable_events_path[0..length :0];
-        var detail: [128]u8 = undefined;
-        const detail_text = try formatDetail(event.detail, &detail);
-        var bytes: [512]u8 = undefined;
-        const line = try std.fmt.bufPrint(&bytes, record_format, .{ event.sequence, event.schema, event.monotonic_ns, event.wall_seconds, @tagName(event.kind), event.target.window, event.target.pane, detail_text });
-        try durability.appendEvent(path.ptr, line, false);
+    /// A checkpoint watermark must never outrun flushed facts, including
+    /// buffered input/attachment bookkeeping. An uncertain writer is fenced.
+    pub fn flush(self: *Log) !void {
+        if (self.append_failed) return error.JournalNeedsRecovery;
+        if (self.durable_events_path_len) |length| durability.syncJournal(self.durable_events_path[0..length :0].ptr) catch |err| {
+            self.append_failed = true;
+            return err;
+        };
     }
 
-    /// Appends exactly one event and returns its assigned sequence number.
-    /// Sequence zero is reserved as an invalid/unrecorded value.
+    pub fn beginRequest(self: *Log, receipt: receipts.Receipt) !void {
+        if (self.append_failed) return error.JournalNeedsRecovery;
+        if (self.pending_receipt != null) return error.RequestAlreadyPending;
+        try receipts.validate(receipt);
+        if (receipt.request.base_sequence > self.next_sequence) return error.InvalidRequestReceipt;
+        if (try self.requests.lookup(receipt.request, receipt.digest) != null) return error.RequestAlreadyCommitted;
+        self.pending_receipt = receipt;
+    }
+
+    pub fn finishRequest(self: *Log) !void {
+        if (self.pending_receipt != null) _ = try self.append(.request_recorded, .{}, .none);
+    }
+
+    pub const Fact = struct { kind: Kind, target: Target = .{}, detail: Event.Detail = .none, split_source: ?u32 = null, geometry: ?codec.Geometry = null };
+
     pub fn append(self: *Log, kind: Kind, target: Target, detail: Event.Detail) !u64 {
-        const sequence = self.next_sequence;
-        const event = Event{
-            .sequence = sequence,
-            .monotonic_ns = monotonicNanoseconds(),
-            .wall_seconds = c.time(null),
-            .kind = kind,
-            .target = target,
-            .detail = detail,
-        };
-        // The durable record precedes the in-memory publication and any
-        // caller acknowledgement, preserving one canonical mutation order.
-        try self.appendDurable(event);
-        try self.events.append(self.allocator, event);
-        self.next_sequence += 1;
-        return sequence;
+        return self.appendBatch(&.{.{ .kind = kind, .target = target, .detail = detail }});
+    }
+
+    /// One bounded transaction, prepared entirely before I/O. A torn batch is
+    /// discarded on reopen, including any complete records in that batch.
+    pub fn appendBatch(self: *Log, facts: []const Fact) !u64 {
+        if (self.append_failed) return error.JournalNeedsRecovery;
+        if (facts.len == 0 or facts.len > codec.max_batch_events) return error.InvalidJournalBatch;
+        if (facts.len > std.math.maxInt(u64) - self.next_sequence) return error.JournalSequenceExhausted;
+        // Reserve bounded staging capacity without changing the old view on a
+        // failed append. Pruning occurs only after successful durable commit.
+        const needed = @min(self.events.items.len + facts.len, max_retained_events + codec.max_batch_events);
+        if (self.events.capacity < needed) try self.events.ensureTotalCapacityPrecise(self.allocator, needed);
+        var events: [codec.max_batch_events]Event = undefined;
+        var bytes: [codec.max_transaction_bytes]u8 = undefined;
+        const now = monotonicNanoseconds();
+        const wall = c.time(null);
+        var strict = false;
+        for (facts, 0..) |fact, index| {
+            strict = strict or codec.changesMuxState(fact.kind);
+            events[index] = .{ .sequence = self.next_sequence + index, .monotonic_ns = now, .wall_seconds = wall, .kind = fact.kind, .target = fact.target, .detail = fact.detail, .batch_index = @intCast(index), .batch_count = @intCast(facts.len), .split_source = fact.split_source, .geometry = fact.geometry };
+        }
+        const receipt = self.pending_receipt;
+        const line = try codec.encodeCommit(events[0..facts.len], receipt, &bytes);
+        strict = strict or receipt != null;
+        if (self.durable_events_path_len) |length| {
+            durability.appendTransaction(self.durable_events_path[0..length :0].ptr, line, strict, facts[facts.len - 1].kind == .session_deleted) catch |err| {
+                if (err != error.JournalLimitReached) self.append_failed = true;
+                return err;
+            };
+        }
+        const first = self.next_sequence;
+        var removed: usize = 0;
+        while (self.events.items.len - removed + facts.len > max_retained_events) removed += self.events.items[removed].batch_count;
+        if (removed != 0) {
+            std.mem.copyForwards(Event, self.events.items[0 .. self.events.items.len - removed], self.events.items[removed..]);
+            self.events.items.len -= removed;
+        }
+        self.events.appendSliceAssumeCapacity(events[0..facts.len]);
+        self.next_sequence += facts.len;
+        if (receipt) |value| {
+            // Validation before I/O makes this bounded cache update infallible.
+            self.requests.remember(value, self.next_sequence - 1) catch unreachable;
+            self.pending_receipt = null;
+        }
+        return first;
     }
 
     /// The first sequence currently retained. A file-backed journal may
@@ -176,17 +172,6 @@ pub const Log = struct {
         return self.events.items[@intCast(sequence - self.earliestSequence())..];
     }
 };
-
-fn formatDetail(detail: Event.Detail, destination: []u8) ![]const u8 {
-    return switch (detail) {
-        .none => "-",
-        .resize => |value| std.fmt.bufPrint(destination, "resize:{d}x{d}", .{ value.columns, value.rows }),
-        .window_name => |value| std.fmt.bufPrint(destination, "name:{s}", .{value.bytes[0..value.length]}),
-        .split => |value| std.fmt.bufPrint(destination, "split:{s}", .{@tagName(value)}),
-        .scroll_offset => |value| std.fmt.bufPrint(destination, "scroll:{d}", .{value}),
-        .bytes => |value| std.fmt.bufPrint(destination, "bytes:{d}", .{value}),
-    };
-}
 
 fn monotonicNanoseconds() i128 {
     var value: c.timespec = undefined;
@@ -238,13 +223,177 @@ test "durable journal tail matches the last appended sequence" {
     _ = try log.append(.window_created, .{ .window = 1 }, .{ .window_name = .fromSlice("main") });
     const last = try log.append(.pane_input_accepted, .{ .window = 1, .pane = 2 }, .{ .bytes = 42 });
 
-    // The C tail parser must agree with the Zig writer about `record_format`.
+    // The streaming recovery scanner consumes the same codec as the writer.
     try std.testing.expectEqual(last, try durability.lastEventSequence(paths.eventsPath().ptr));
 
     var resumed = Log.init(std.testing.allocator);
     defer resumed.deinit();
     try resumed.resumeDurability(paths.eventsPath());
     try std.testing.expectEqual(last + 1, resumed.next_sequence);
+}
+
+test "allocation failure cannot leave an unpublished filesystem event" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var log = Log.init(failing.allocator());
+    defer log.deinit();
+    try log.enableDurability(paths.eventsPath());
+    try std.testing.expectError(error.OutOfMemory, log.append(.session_created, .{}, .none));
+    const bytes = try durability.readEvents(paths.eventsPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, 0), bytes.len);
+    try std.testing.expectEqual(@as(u64, 1), log.next_sequence);
+    try std.testing.expect(!log.append_failed);
+}
+
+test "failed filesystem append fences subsequent sequence reuse" {
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    try std.testing.expectError(error.JournalAppendFailed, log.enableDurability("/nonexistent/yam/events.log"));
+    try std.testing.expectError(error.JournalNeedsRecovery, log.append(.session_created, .{}, .none));
+    try std.testing.expectError(error.JournalNeedsRecovery, log.append(.session_created, .{}, .none));
+    try std.testing.expectEqual(@as(u64, 1), log.next_sequence);
+    try std.testing.expectEqual(@as(usize, 0), log.events.items.len);
+}
+
+test "journal resume reports repaired bytes and reuses only the torn sequence" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    try durability.appendEvent(paths.eventsPath().ptr, "1\t1\t0\t0\tsession_created\tnull\tnull\t-\n2\tpartial", false);
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    try log.resumeDurability(paths.eventsPath());
+    try std.testing.expectEqual(@as(u64, 9), log.recovered_tail_bytes);
+    try std.testing.expectEqual(@as(u64, 2), try log.append(.client_attached, .{}, .none));
+    try std.testing.expectEqual(@as(u64, 2), try durability.lastEventSequence(paths.eventsPath().ptr));
+}
+
+test "journal sequence exhaustion does not write or publish" {
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    log.next_sequence = std.math.maxInt(u64);
+    try std.testing.expectError(error.JournalSequenceExhausted, log.append(.resized, .{}, .none));
+    try std.testing.expectEqual(@as(usize, 0), log.events.items.len);
+}
+
+test "batch validation fails before writing or publishing any facts" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    try log.enableDurability(paths.eventsPath());
+    _ = try log.append(.session_created, .{}, .none);
+    try std.testing.expectError(error.InvalidJournal, log.appendBatch(&.{
+        .{ .kind = .window_created, .target = .{ .window = 0 }, .detail = .{ .window_name = .fromSlice("work") } },
+        .{ .kind = .resized },
+    }));
+    try std.testing.expectEqual(@as(u64, 2), log.next_sequence);
+    try std.testing.expectEqual(@as(usize, 1), log.events.items.len);
+    try std.testing.expectEqual(@as(u64, 1), try durability.lastEventSequence(paths.eventsPath().ptr));
+    try std.testing.expect(!log.append_failed);
+}
+
+test "batch append publishes all facts and resumes at the committed boundary" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    try log.enableDurability(paths.eventsPath());
+    try std.testing.expectEqual(@as(u64, 1), try log.appendBatch(&.{
+        .{ .kind = .window_created, .target = .{ .window = 0 }, .detail = .{ .window_name = .fromSlice("work") } },
+        .{ .kind = .window_selected, .target = .{ .window = 0 } },
+    }));
+    try std.testing.expectEqual(@as(u8, 2), log.events.items[0].batch_count);
+    try std.testing.expectEqual(@as(u8, 1), log.events.items[1].batch_index);
+    var resumed = Log.init(std.testing.allocator);
+    defer resumed.deinit();
+    try resumed.resumeDurability(paths.eventsPath());
+    try std.testing.expectEqual(@as(u64, 3), resumed.next_sequence);
+}
+
+test "storage faults fence publication and reopen resolves uncertain outcomes" {
+    const transport = @import("transport.zig");
+    for ([_]durability.TestFailure{ .partial_append, .append_sync, .append_directory_sync }) |failure| {
+        const paths = try durability.Paths.init(try transport.SessionId.generate());
+        defer durability.removeSession(paths.eventsPath().ptr);
+        var log = Log.init(std.testing.allocator);
+        defer log.deinit();
+        try log.enableDurability(paths.eventsPath());
+        _ = try log.append(.session_created, .{}, .none);
+        durability.injectTestFailure(failure);
+        defer durability.injectTestFailure(.none);
+        try std.testing.expectError(error.JournalAppendFailed, log.append(.window_created, .{ .window = 0 }, .{ .window_name = .fromSlice("work") }));
+        try std.testing.expectEqual(@as(usize, 1), log.events.items.len);
+        try std.testing.expectEqual(@as(u64, 2), log.next_sequence);
+        try std.testing.expectError(error.JournalNeedsRecovery, log.append(.client_attached, .{}, .none));
+        var resumed = Log.init(std.testing.allocator);
+        defer resumed.deinit();
+        try resumed.resumeDurability(paths.eventsPath());
+        if (failure == .partial_append) {
+            try std.testing.expectEqual(@as(u64, 2), resumed.next_sequence);
+            try std.testing.expectEqual(@as(u64, 7), resumed.recovered_tail_bytes);
+        } else {
+            // Sync errors cannot prove absence: the complete transaction exists
+            // and recovery must not reuse its identities or sequence.
+            try std.testing.expectEqual(@as(u64, 3), resumed.next_sequence);
+            try std.testing.expectEqual(@as(u64, 0), resumed.recovered_tail_bytes);
+        }
+    }
+}
+
+test "in-memory retention prunes whole batches and remains bounded" {
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    for (0..max_retained_events) |_| _ = try log.appendBatch(&.{ .{ .kind = .client_attached }, .{ .kind = .client_detached } });
+    try std.testing.expect(log.events.items.len <= max_retained_events);
+    try std.testing.expect(log.events.capacity <= max_retained_events + codec.max_batch_events);
+    try std.testing.expectEqual(@as(u8, 0), log.events.items[0].batch_index);
+    try std.testing.expectEqual(@as(usize, 0), log.eventsSince(log.next_sequence).len);
+    try std.testing.expectEqual(log.earliestSequence(), log.eventsSince(log.earliestSequence())[0].sequence);
+}
+
+test "durable receipt cache reconstructs conflicts and expiry from retained history" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    try log.enableDurability(paths.eventsPath());
+    for (0..receipts.max_receipts + 1) |index| {
+        var id = [_]u8{0} ** 16;
+        std.mem.writeInt(u64, id[0..8], index + 1, .little);
+        try log.beginRequest(.{ .request = .{ .id = id, .base_sequence = log.next_sequence }, .digest = [_]u8{1} ** 32, .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } });
+        try log.finishRequest();
+    }
+    var resumed = Log.init(std.testing.allocator);
+    defer resumed.deinit();
+    try resumed.resumeDurability(paths.eventsPath());
+    try std.testing.expectEqual(log.requests.floor, resumed.requests.floor);
+    var old = [_]u8{0} ** 16;
+    old[0] = 1;
+    try std.testing.expectError(error.RequestExpired, resumed.requests.lookup(.{ .id = old, .base_sequence = 1 }, [_]u8{1} ** 32));
+    old[0] = 2;
+    try std.testing.expect((try resumed.requests.lookup(.{ .id = old, .base_sequence = 2 }, [_]u8{1} ** 32)) != null);
+    try std.testing.expectError(error.RequestConflict, resumed.requests.lookup(.{ .id = old, .base_sequence = 2 }, [_]u8{2} ** 32));
+}
+
+test "new writers never overwrite retained history or checkpoint uncertain writes" {
+    const paths = try durability.Paths.init(try @import("transport.zig").SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    var original = Log.init(std.testing.allocator);
+    defer original.deinit();
+    try original.enableDurability(paths.eventsPath());
+    _ = try original.append(.session_created, .{}, .none);
+    var duplicate = Log.init(std.testing.allocator);
+    defer duplicate.deinit();
+    try std.testing.expectError(error.JournalAlreadyExists, duplicate.enableDurability(paths.eventsPath()));
+    try std.testing.expectEqual(@as(u64, 1), try durability.lastEventSequence(paths.eventsPath().ptr));
+    try std.testing.expectError(error.JournalNeedsRecovery, duplicate.flush());
 }
 
 test "journal detail formatting is bounded and preserves each event shape" {

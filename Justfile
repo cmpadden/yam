@@ -6,7 +6,7 @@ build:
     zig build
 
 test:
-    zig build test
+    zig build test test-crash
 
 # Compare the current checkout against a base revision (default: main).
 benchmark base="main":
