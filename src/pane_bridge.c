@@ -434,8 +434,11 @@ ssize_t yam_pane_drain(YamPane *pane) {
 }
 
 bool yam_pane_exited(YamPane *pane) {
+  // Exit is an edge, not state: callers turn this observation into one
+  // durable pane-closed transition. Once waitpid reaps the child, reporting
+  // another exit would repeat that transition on every event-loop turn.
   if (!pane || pane->child <= 0)
-    return true;
+    return false;
   const pid_t result = waitpid(pane->child, NULL, WNOHANG);
   if (result == 0)
     return false;

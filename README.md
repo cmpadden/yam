@@ -9,16 +9,22 @@
 
 ## Build
 
-Requires Zig 0.16.0 or newer:
+Requires Zig **0.16.0**. The bundled Ghostty build dependencies currently
+use Zig 0.16 build APIs and do not build with Zig 0.17.
+
+[mise](https://mise.jdx.dev/) is recommended for selecting the project-pinned
+version; `mise.toml` declares it:
 
 ```sh
-just run
-just build
-just test
-just install
+mise install
+mise exec -- zig version # 0.16.0
+mise exec -- just run
+mise exec -- just build
+mise exec -- just test
+mise exec -- just install
 
 # SIGKILL recovery test (requires Python 3; isolated temporary state)
-zig build test-crash
+mise exec -- zig build test-crash
 ```
 
 ### Bash completion

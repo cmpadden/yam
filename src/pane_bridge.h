@@ -59,7 +59,8 @@ ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
 /// count, 0 for EOF, or -1 on error. EAGAIN/EWOULDBLOCK are reported as -2.
 ssize_t yam_pane_drain(YamPane *pane);
 
-/// Nonblocking process-state check. Returns true once the child was reaped.
+/// Nonblocking process-state check. Returns true only for the call that
+/// reaps the child; subsequent calls return false.
 bool yam_pane_exited(YamPane *pane);
 
 #endif

@@ -174,6 +174,24 @@ test "pane runs a configured shell command" {
     try std.testing.expect(std.mem.indexOf(u8, text.items, "<yam-command>") != null);
 }
 
+test "pane exit is reported once" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "exit 0";
+    var handle = try Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
+    defer handle.deinit();
+
+    var observed = false;
+    for (0..1_000) |_| {
+        if (handle.exited()) {
+            observed = true;
+            break;
+        }
+        _ = c.usleep(1_000);
+    }
+    try std.testing.expect(observed);
+    try std.testing.expect(!handle.exited());
+}
+
 test "pane snapshot is a complete Ghostty snapshot stream" {
     const shell = "/bin/sh";
     var handle = try Handle.spawn(shell, 80, 24);

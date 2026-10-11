@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-10-11
+
+### Fixed
+
+- Prevent duplicate pane-exit events from repeatedly closing an already reaped pane.
+
+### Changed
+
+- Pin builds to Zig 0.16.0 and document mise setup; Zig 0.17 is currently incompatible with bundled Ghostty build dependencies.
+
 ## [0.0.5] - 2026-10-11
 
 ### Fixed
