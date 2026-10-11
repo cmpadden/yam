@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const package_version = @import("build.zig.zon").version;
 
 pub fn build(b: *std.Build) void {
@@ -8,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
     const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize });
+    const libc_file = appleSdkLibcFile(b, target, ghostty);
 
     const yam = b.addExecutable(.{
         .name = "yam",
@@ -27,6 +29,7 @@ pub fn build(b: *std.Build) void {
     yam.root_module.addIncludePath(ghostty.path("include"));
     yam.root_module.addCMacro("GHOSTTY_STATIC", "");
     yam.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    if (libc_file) |file| yam.setLibCFile(file);
     b.installArtifact(yam);
 
     const run = b.addRunArtifact(yam);
@@ -54,6 +57,7 @@ pub fn build(b: *std.Build) void {
     benchmark.root_module.addIncludePath(ghostty.path("include"));
     benchmark.root_module.addCMacro("GHOSTTY_STATIC", "");
     benchmark.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    if (libc_file) |file| benchmark.setLibCFile(file);
     const run_benchmark = b.addRunArtifact(benchmark);
     const benchmark_step = b.step("benchmark", "Run common-path performance benchmarks");
     benchmark_step.dependOn(&run_benchmark.step);
@@ -76,6 +80,7 @@ pub fn build(b: *std.Build) void {
     frame_tests.root_module.addCMacro("GHOSTTY_STATIC", "");
     frame_tests.root_module.addCMacro("YAM_TESTING", "1");
     frame_tests.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    if (libc_file) |file| frame_tests.setLibCFile(file);
     // Separate process fixture uses production storage paths and never forks
     // from the multithreaded unit-test runner. Python supplies SIGKILL/reaping.
     const crash_fixture = b.addExecutable(.{
@@ -96,6 +101,7 @@ pub fn build(b: *std.Build) void {
     crash_fixture.root_module.addCMacro("GHOSTTY_STATIC", "");
     crash_fixture.root_module.addCMacro("YAM_CRASH_TEST", "1");
     crash_fixture.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
+    if (libc_file) |file| crash_fixture.setLibCFile(file);
     const crash_run = b.addSystemCommand(&.{"python3"});
     crash_run.addFileArg(b.path("scripts/durable-crash.py"));
     crash_run.addArtifactArg(crash_fixture);
@@ -106,4 +112,27 @@ pub fn build(b: *std.Build) void {
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_frame_tests.step);
+}
+
+/// Zig 0.16's bundled float.h lacks the Xcode 27 protocol for requesting
+/// INFINITY and NAN. Use Ghostty's compatibility math.h as the libc include
+/// directory, matching Ghostty's own Apple SDK configuration.
+fn appleSdkLibcFile(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    ghostty: *std.Build.Dependency,
+) ?std.Build.LazyPath {
+    if (builtin.os.tag != .macos or !target.result.os.tag.isDarwin()) return null;
+
+    var libc = std.zig.LibCInstallation.findNative(b.allocator, b.graph.io, .{
+        .environ_map = &b.graph.environ_map,
+        .target = &target.result,
+        .verbose = false,
+    }) catch @panic("unable to find the Apple SDK");
+    libc.include_dir = ghostty.path("pkg/apple-sdk/include").getPath(b);
+
+    var stream: std.Io.Writer.Allocating = .init(b.allocator);
+    defer stream.deinit();
+    libc.render(&stream.writer) catch @panic("unable to render Apple libc configuration");
+    return b.addWriteFiles().add("libc.txt", stream.written());
 }

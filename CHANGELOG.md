@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-10-11
+
+### Fixed
+
+- Build successfully with Zig 0.16 and the Xcode 27/macOS SDK, without requiring a local Zig toolchain patch.
+
 ## [0.0.4] - 2026-10-07
 
 ### Added
