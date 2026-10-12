@@ -12,20 +12,23 @@
 Requires Zig **0.16.0**. The bundled Ghostty build dependencies currently
 use Zig 0.16 build APIs and do not build with Zig 0.17.
 
-[mise](https://mise.jdx.dev/) is recommended for selecting the project-pinned
-version; `mise.toml` declares it:
+The project [Nix flake](flake.nix) provides that compiler and `just`; CI runs
+inside the same development shell:
 
 ```sh
-mise install
-mise exec -- zig version # 0.16.0
-mise exec -- just run
-mise exec -- just build
-mise exec -- just test
-mise exec -- just install
+nix develop
+zig version # 0.16.0
+just run
+just build
+just test
+just install
 
 # SIGKILL recovery test (requires Python 3; isolated temporary state)
-mise exec -- zig build test-crash
+zig build test-crash
 ```
+
+Outside Nix, [mise](https://mise.jdx.dev/) can install the same pinned compiler
+from `mise.toml`: `mise install && mise exec -- just test`.
 
 ### Bash completion
 

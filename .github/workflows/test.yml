@@ -12,9 +12,6 @@ concurrency:
   group: test-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  ZIG_VERSION: 0.16.0
-
 jobs:
   test:
     name: Zig ${{ matrix.os }}
@@ -29,19 +26,17 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
 
       - name: Check formatting
-        run: zig fmt --check build.zig build.zig.zon src
+        run: nix develop --command zig fmt --check build.zig build.zig.zon src
 
       - name: Build
-        run: zig build
+        run: nix develop --command zig build
 
       - name: Run complete test suite
         timeout-minutes: 10
-        run: zig build test test-crash --summary all
+        run: nix develop --command zig build test test-crash --summary all
 
       # Benchmarks are opt-in via `just benchmark`; see scripts/benchmark.sh.
