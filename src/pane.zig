@@ -56,6 +56,13 @@ pub const Handle = struct {
         return c.yam_pane_scroll(self.raw, rows);
     }
 
+    pub fn codepoint(self: Handle, x: u16, y: u16) ?u21 {
+        var value: u32 = 0;
+        if (!c.yam_pane_codepoint(self.raw, x, y, &value) or value > std.math.maxInt(u21)) return null;
+        return @intCast(value);
+    }
+
+
     pub fn setSelection(self: Handle, anchor: Point, endpoint: Point, rectangle: bool) !void {
         if (!c.yam_pane_selection(self.raw, anchor.x, anchor.y, endpoint.x, endpoint.y, rectangle)) return error.SelectionFailed;
     }

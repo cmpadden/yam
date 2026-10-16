@@ -150,12 +150,15 @@ printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 | --- | --- |
 | `h` / `j` / `k` / `l` | Move the logical cursor left / down / up / right. |
 | `0` / `$` | Move to the start / end of the visible row. |
+| `w` / `W` / `b` / `B` / `e` / `E` / `ge` | Move to the next word, next full word, previous word, previous full word, word end, full word end, or previous word end. |
 | `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
+| `Ctrl-b` / `Ctrl-f` | Move up / down one pane. |
 | `g` / `G` | Move to the top / bottom of history. |
-| `v` or Space | Begin a linear selection at the logical cursor. |
-| `V` | Select the visible row. |
-| `Ctrl-v` | Toggle rectangular selection. |
-| `y` | Yank the active selection into yam's paste buffer. |
+| `v` or Space | Enter or leave characterwise visual selection. |
+| `V` | Enter or leave linewise visual selection. |
+| `Ctrl-v` | Enter rectangular visual selection. |
+| `o` | Swap the active selection endpoint and anchor. |
+| `y` | Yank the active selection into yam's paste buffer and the terminal clipboard; remain in copy mode. |
 | Escape | Clear the active selection and remain in copy mode. |
 | `q` | Return to the live pane viewport without yanking. |
 

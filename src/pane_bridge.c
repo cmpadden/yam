@@ -149,7 +149,7 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   }
   pane->pty_master = -1;
 
-  const struct winsize size = {.ws_col = columns, .ws_row = rows};
+  struct winsize size = {.ws_col = columns, .ws_row = rows};
   pane->child = forkpty(&pane->pty_master, NULL, NULL, &size);
   if (pane->child == -1) {
     child_environment_free(&environment);
@@ -305,6 +305,23 @@ uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {
       });
   return target;
 }
+
+bool yam_pane_codepoint(const YamPane *pane, uint16_t x, uint16_t y,
+                        uint32_t *codepoint) {
+  if (!pane || !pane->terminal || !codepoint) return false;
+  GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  const GhosttyPoint point = {
+      .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+      .value.coordinate = {.x = x, .y = y},
+  };
+  GhosttyCell cell = 0;
+  if (ghostty_terminal_grid_ref(pane->terminal, point, &ref) != GHOSTTY_SUCCESS ||
+      ghostty_grid_ref_cell(&ref, &cell) != GHOSTTY_SUCCESS)
+    return false;
+  return ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CODEPOINT, codepoint) ==
+         GHOSTTY_SUCCESS;
+}
+
 
 bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
                         uint16_t cursor_x, uint16_t cursor_y, bool rectangle) {

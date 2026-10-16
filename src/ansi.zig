@@ -53,6 +53,17 @@ fn presentRows(allocator: std.mem.Allocator, previous: *const frame.Frame, next:
     if (styled) try output.appendSlice(allocator, "\x1b[0m");
 }
 
+/// Append an OSC 52 write to the terminal's clipboard. The payload is base64
+/// encoded, so selected terminal text cannot terminate or alter the sequence.
+pub fn clipboard(allocator: std.mem.Allocator, text: []const u8, output: *Buffer) !void {
+    try output.appendSlice(allocator, "\x1b]52;c;");
+    const encoded_length = std.base64.standard.Encoder.calcSize(text.len);
+    const start = output.items.len;
+    try output.resize(allocator, start + encoded_length);
+    _ = std.base64.standard.Encoder.encode(output.items[start..], text);
+    try output.append(allocator, '\x07');
+}
+
 pub fn fullRedraw(allocator: std.mem.Allocator, next: *const frame.Frame, output: *Buffer) !void {
     try output.appendSlice(allocator, "\x1b[0m\x1b[2J");
     var active_style = frame.Style{};
@@ -121,6 +132,15 @@ fn appendFmt(allocator: std.mem.Allocator, output: *Buffer, comptime format: []c
     var temporary: [96]u8 = undefined;
     const result = try std.fmt.bufPrint(&temporary, format, args);
     try output.appendSlice(allocator, result);
+}
+
+test "clipboard emits an OSC 52 sequence" {
+    var output: Buffer = .empty;
+    defer output.deinit(std.testing.allocator);
+
+    try clipboard(std.testing.allocator, "hello", &output);
+
+    try std.testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x07", output.items);
 }
 
 test "style is emitted once for a contiguous changed run" {

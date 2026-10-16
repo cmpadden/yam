@@ -33,6 +33,10 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
 bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
                      bool *visible);
 uint64_t yam_pane_scroll(YamPane *pane, int64_t rows);
+/// Read the primary codepoint from a viewport-local cell. Empty cells report
+/// zero; false means the point could not be resolved.
+bool yam_pane_codepoint(const YamPane *pane, uint16_t x, uint16_t y,
+                        uint32_t *codepoint);
 /// Install or clear an inclusive viewport-local selection. Coordinates outside
 /// the visible pane are rejected. Rectangle controls block selection.
 bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,

@@ -48,6 +48,10 @@ pub const Presentation = struct {
     /// bounded protocol frames. In-process attachments write it directly.
     render_bytes: ansi.Buffer = .empty,
     render_start: usize = 0,
+    /// OSC 52 is retained separately so its protocol chunks cannot interleave
+    /// with a frame transaction in the outer terminal stream.
+    clipboard_bytes: ansi.Buffer = .empty,
+    clipboard_start: usize = 0,
     output: output_queue.Queue = .{},
     damage: frame.Damage,
     overlay_damage: frame.Damage,
@@ -80,6 +84,7 @@ pub const Presentation = struct {
         self.presented.deinit();
         self.separators.deinit(allocator);
         self.render_bytes.deinit(allocator);
+        self.clipboard_bytes.deinit(allocator);
         self.output.deinit(allocator);
         self.damage.deinit();
         self.overlay_damage.deinit();
@@ -147,6 +152,8 @@ pub const RepeatState = struct {
     deadline_ms: u64,
 };
 
+const CopySelection = enum { character, line, block };
+
 pub const UiState = struct {
     prefix_pending: bool = false,
     repeat: ?RepeatState = null,
@@ -161,7 +168,8 @@ pub const UiState = struct {
     copy_cursor_x: u16 = 0,
     copy_cursor_y: u16 = 0,
     copy_anchor: ?pane_mod.Point = null,
-    copy_rectangle: bool = false,
+    copy_selection: CopySelection = .character,
+    copy_g_pending: bool = false,
     rename_buffer: [window_mod.NameMax]u8 = undefined,
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
@@ -218,7 +226,8 @@ pub const UiState = struct {
         self.copy_cursor_x = 0;
         self.copy_cursor_y = 0;
         self.copy_anchor = null;
-        self.copy_rectangle = false;
+        self.copy_selection = .character;
+        self.copy_g_pending = false;
         self.rename_length = 0;
     }
 };
@@ -983,19 +992,51 @@ pub const Server = struct {
     }
 
     fn presentationPending(self: *const Server) bool {
-        return self.socket_client != null and self.presentation.render_start < self.presentation.render_bytes.items.len;
+        return self.socket_client != null and (self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len or self.presentation.render_start < self.presentation.render_bytes.items.len);
     }
 
-    /// Queue one protocol-sized output slice. The single queue bound remains
-    /// strict while arbitrarily large ANSI transactions drain in order.
+    /// Queue one protocol-sized output slice. A clipboard transaction goes
+    /// first and drains completely, so its OSC 52 envelope remains contiguous
+    /// in the outer terminal stream.
     fn queueOutputChunk(self: *Server) !void {
-        if (!self.presentationPending() or self.presentation.output.pending() != 0) return;
+        if (self.socket_client == null or self.presentation.output.pending() != 0) return;
+        if (self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len) {
+            const end = @min(self.presentation.clipboard_bytes.items.len, self.presentation.clipboard_start + protocol.max_payload_bytes);
+            try self.queueProtocol(.output, self.presentation.clipboard_bytes.items[self.presentation.clipboard_start..end]);
+            self.presentation.clipboard_start = end;
+            if (self.presentation.clipboard_start == self.presentation.clipboard_bytes.items.len) {
+                self.presentation.clipboard_bytes.clearRetainingCapacity();
+                self.presentation.clipboard_start = 0;
+            }
+            return;
+        }
+        if (self.presentation.render_start >= self.presentation.render_bytes.items.len) return;
         const end = @min(self.presentation.render_bytes.items.len, self.presentation.render_start + protocol.max_payload_bytes);
         try self.queueProtocol(.output, self.presentation.render_bytes.items[self.presentation.render_start..end]);
         self.presentation.render_start = end;
         if (self.presentation.render_start == self.presentation.render_bytes.items.len) {
             self.presentation.render_bytes.clearRetainingCapacity();
             self.presentation.render_start = 0;
+        }
+    }
+
+    /// Prepare a terminal-local clipboard write from the canonical session
+    /// paste buffer. Replacing a delayed request keeps only the newest yank.
+    fn queueClipboard(self: *Server, text: []const u8) !void {
+        // Once the first chunk has entered the socket queue, replacing its
+        // backing buffer would splice two OSC sequences together. Preserve
+        // that completed terminal effect; the session paste buffer still
+        // immediately owns the newer yank.
+        if (self.presentation.clipboard_start != 0) return;
+        var transaction: ansi.Buffer = .empty;
+        errdefer transaction.deinit(self.allocator);
+        try ansi.clipboard(self.allocator, text, &transaction);
+        self.presentation.clipboard_bytes.deinit(self.allocator);
+        self.presentation.clipboard_bytes = transaction;
+        self.presentation.clipboard_start = 0;
+        if (self.socket_client == null) {
+            try self.presentation.output.append(self.allocator, self.presentation.clipboard_bytes.items);
+            self.presentation.clipboard_bytes.clearRetainingCapacity();
         }
     }
 
@@ -1782,40 +1823,64 @@ pub const Server = struct {
         const previous_offset = ui.scroll_offset;
         const height = pane.rect.height;
         const width = pane.rect.width;
-        if (config.matches(.scroll_select, byte)) {
-            handle.clearSelection();
-            ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
-            ui.copy_rectangle = false;
+        if (ui.copy_g_pending) {
+            ui.copy_g_pending = false;
+            if (config.matches(.scroll_word_end, byte)) {
+                copyWordBackward(handle, ui, width, height, true);
+            } else {
+                ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
+                ui.copy_cursor_y = 0;
+            }
+        } else if (config.matches(.scroll_select, byte)) {
+            if (ui.copy_anchor != null) {
+                ui.copy_anchor = null;
+                handle.clearSelection();
+            } else {
+                handle.clearSelection();
+                ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+                ui.copy_selection = .character;
+            }
         } else if (config.matches(.scroll_select_line, byte)) {
-            handle.clearSelection();
-            ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
-            ui.copy_cursor_x = @intCast(width -| 1);
-            ui.copy_rectangle = false;
+            if (ui.copy_anchor != null and ui.copy_selection == .line) {
+                ui.copy_anchor = null;
+                handle.clearSelection();
+            } else {
+                handle.clearSelection();
+                ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
+                ui.copy_selection = .line;
+            }
         } else if (config.matches(.scroll_select_rectangle, byte)) {
-            if (ui.copy_anchor != null) ui.copy_rectangle = !ui.copy_rectangle;
+            if (ui.copy_anchor == null) ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+            ui.copy_selection = .block;
+        } else if (config.matches(.scroll_select_swap, byte)) {
+            if (ui.copy_anchor) |anchor| {
+                ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+                ui.copy_cursor_x = anchor.x;
+                ui.copy_cursor_y = anchor.y;
+            }
         } else if (config.matches(.scroll_yank, byte)) {
             if (ui.copy_anchor != null) {
                 const copied = try handle.copySelection(self.allocator);
                 defer self.allocator.free(copied);
                 try session.replacePasteBuffer(copied);
+                try self.queueClipboard(session.paste_buffer.items);
                 ui.copy_anchor = null;
-                ui.copy_rectangle = false;
                 handle.clearSelection();
             }
         } else if (config.matches(.scroll_clear_selection, byte)) {
+            ui.copy_g_pending = false;
             ui.copy_anchor = null;
-            ui.copy_rectangle = false;
             handle.clearSelection();
-        } else if (config.matches(.scroll_half_up, byte)) {
-            const amount: u16 = @intCast(@max(1, height / 2));
-            if (ui.copy_cursor_y < amount) ui.scroll_offset = handle.scroll(-@as(i64, @intCast(amount - ui.copy_cursor_y))) else ui.copy_cursor_y -= amount;
-        } else if (config.matches(.scroll_half_down, byte)) {
-            const amount: u16 = @intCast(@max(1, height / 2));
-            if (ui.copy_cursor_y + amount >= height) ui.scroll_offset = handle.scroll(@intCast(ui.copy_cursor_y + amount - (height - 1))) else ui.copy_cursor_y += amount;
+        } else if (config.matches(.scroll_half_up, byte) or config.matches(.scroll_page_up, byte)) {
+            const amount: u16 = if (config.matches(.scroll_page_up, byte)) height else @intCast(@max(1, height / 2));
+            copyScrollViewport(handle, ui, -@as(i64, amount));
+        } else if (config.matches(.scroll_half_down, byte) or config.matches(.scroll_page_down, byte)) {
+            const amount: u16 = if (config.matches(.scroll_page_down, byte)) height else @intCast(@max(1, height / 2));
+            copyScrollViewport(handle, ui, amount);
         } else if (config.matches(.scroll_up, byte)) {
-            if (ui.copy_cursor_y == 0) ui.scroll_offset = handle.scroll(-1) else ui.copy_cursor_y -= 1;
+            copyMoveVertical(handle, ui, height, -1);
         } else if (config.matches(.scroll_down, byte)) {
-            if (ui.copy_cursor_y + 1 >= height) ui.scroll_offset = handle.scroll(1) else ui.copy_cursor_y += 1;
+            copyMoveVertical(handle, ui, height, 1);
         } else if (config.matches(.scroll_left, byte) and ui.copy_cursor_x > 0) {
             ui.copy_cursor_x -= 1;
         } else if (config.matches(.scroll_right, byte) and ui.copy_cursor_x + 1 < width) {
@@ -1824,9 +1889,20 @@ pub const Server = struct {
             ui.copy_cursor_x = 0;
         } else if (config.matches(.scroll_line_end, byte) and width != 0) {
             ui.copy_cursor_x = @intCast(width - 1);
+        } else if (config.matches(.scroll_word_forward, byte)) {
+            copyWordForward(handle, ui, width, height);
+        } else if (config.matches(.scroll_word_forward_full, byte)) {
+            copyWordForwardFull(handle, ui, width, height);
+        } else if (config.matches(.scroll_word_backward, byte)) {
+            copyWordBackward(handle, ui, width, height, false);
+        } else if (config.matches(.scroll_word_backward_full, byte)) {
+            copyWordBackwardFull(handle, ui, width, height);
+        } else if (config.matches(.scroll_word_end, byte)) {
+            copyWordEnd(handle, ui, width, height);
+        } else if (config.matches(.scroll_word_end_full, byte)) {
+            copyWordEndFull(handle, ui, width, height);
         } else if (config.matches(.scroll_history_top, byte)) {
-            ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
-            ui.copy_cursor_y = 0;
+            ui.copy_g_pending = true;
         } else if (config.matches(.scroll_history_bottom, byte)) {
             handle.scrollBottom();
             ui.scroll_offset = 0;
@@ -1834,16 +1910,142 @@ pub const Server = struct {
         } else if (config.matches(.scroll_cancel, byte)) {
             handle.clearSelection();
             ui.copy_anchor = null;
-            ui.copy_rectangle = false;
             handle.scrollBottom();
             ui.scroll_offset = 0;
             ui.scrolling = false;
         }
         if (ui.copy_anchor) |anchor| {
-            try handle.setSelection(anchor, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, ui.copy_rectangle);
+            const endpoint: pane_mod.Point = switch (ui.copy_selection) {
+                .line => .{ .x = @intCast(width -| 1), .y = ui.copy_cursor_y },
+                else => .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y },
+            };
+            try handle.setSelection(anchor, endpoint, ui.copy_selection == .block);
         }
         if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
         effects.redraw = true;
+    }
+
+    /// Page bindings scroll the viewport even when the logical cursor is not
+    /// at an edge. Cursor motions (`j`/`k`) use `copyMoveVertical` instead.
+    fn copyScrollViewport(handle: pane_mod.Handle, ui: *UiState, rows: i64) void {
+        if (rows != 0) ui.scroll_offset = handle.scroll(rows);
+    }
+
+    fn copyMoveVertical(handle: pane_mod.Handle, ui: *UiState, height: u16, rows: i64) void {
+        if (height == 0 or rows == 0) return;
+        if (rows < 0) {
+            const amount: u16 = @intCast(@min(-rows, @as(i64, std.math.maxInt(u16))));
+            if (amount > ui.copy_cursor_y) {
+                ui.scroll_offset = handle.scroll(-@as(i64, amount - ui.copy_cursor_y));
+                ui.copy_cursor_y = 0;
+            } else ui.copy_cursor_y -= amount;
+        } else {
+            const amount: u16 = @intCast(@min(rows, @as(i64, std.math.maxInt(u16))));
+            const bottom = height - 1;
+            if (amount > bottom - ui.copy_cursor_y) {
+                ui.scroll_offset = handle.scroll(@intCast(amount - (bottom - ui.copy_cursor_y)));
+                ui.copy_cursor_y = bottom;
+            } else ui.copy_cursor_y += amount;
+        }
+    }
+
+    fn copyStep(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, forward: bool) bool {
+        if (width == 0 or height == 0) return false;
+        if (forward) {
+            if (ui.copy_cursor_x + 1 < width) ui.copy_cursor_x += 1 else {
+                // A hard line break is whitespace to a Vim word motion, just
+                // like a soft wrap. Cross it rather than trapping `w` and `e`
+                // at the right edge of ordinary command output.
+                const offset = ui.scroll_offset;
+                copyMoveVertical(handle, ui, height, 1);
+                if (ui.scroll_offset == offset and ui.copy_cursor_y == height - 1) return false;
+                ui.copy_cursor_x = 0;
+            }
+        } else if (ui.copy_cursor_x > 0) ui.copy_cursor_x -= 1 else {
+            const offset = ui.scroll_offset;
+            copyMoveVertical(handle, ui, height, -1);
+            if (ui.scroll_offset == offset and ui.copy_cursor_y == 0) return false;
+            ui.copy_cursor_x = width - 1;
+        }
+        return true;
+    }
+
+    fn copyWordClass(handle: pane_mod.Handle, ui: *const UiState, full: bool) u2 {
+        const codepoint = handle.codepoint(ui.copy_cursor_x, ui.copy_cursor_y) orelse return 0;
+        if (codepoint == ' ' or codepoint == 0) return 0;
+        if (full) return 1;
+        if (codepoint <= 0x7f and (std.ascii.isAlphanumeric(@intCast(codepoint)) or codepoint == '_')) return 2;
+        return 1;
+    }
+
+    fn copyWordForward(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
+        copyWordForwardClass(handle, ui, width, height, false);
+    }
+
+    fn copyWordForwardFull(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
+        copyWordForwardClass(handle, ui, width, height, true);
+    }
+
+    fn copyWordForwardClass(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, full: bool) void {
+        var class = copyWordClass(handle, ui, full);
+        while (copyStep(handle, ui, width, height, true)) {
+            const next = copyWordClass(handle, ui, full);
+            if (class == 0 and next != 0) break;
+            if (class != 0 and next != class) {
+                if (next != 0) break;
+                class = next;
+            } else class = next;
+        }
+    }
+
+    fn copyWordEnd(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
+        copyWordEndClass(handle, ui, width, height, false);
+    }
+
+    fn copyWordEndFull(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
+        copyWordEndClass(handle, ui, width, height, true);
+    }
+
+    fn copyWordEndClass(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, full: bool) void {
+        var class = copyWordClass(handle, ui, full);
+        // At a word end, advance past the boundary before finding the next
+        // end. Otherwise repeated `e` would keep restoring this same cell.
+        if (class != 0 and copyStep(handle, ui, width, height, true)) {
+            class = copyWordClass(handle, ui, full);
+        }
+        if (class == 0) while (copyStep(handle, ui, width, height, true)) {
+            class = copyWordClass(handle, ui, full);
+            if (class != 0) break;
+        };
+        while (copyStep(handle, ui, width, height, true)) {
+            const next = copyWordClass(handle, ui, full);
+            if (next != class) {
+                _ = copyStep(handle, ui, width, height, false);
+                break;
+            }
+        }
+    }
+
+    fn copyWordBackward(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, end: bool) void {
+        copyWordBackwardClass(handle, ui, width, height, end, false);
+    }
+
+    fn copyWordBackwardFull(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
+        copyWordBackwardClass(handle, ui, width, height, false, true);
+    }
+
+    fn copyWordBackwardClass(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, end: bool, full: bool) void {
+        var class = copyWordClass(handle, ui, full);
+        while (copyStep(handle, ui, width, height, false)) {
+            const previous = copyWordClass(handle, ui, full);
+            if (previous != 0 and (class == 0 or previous != class)) {
+                if (end) {
+                    _ = copyStep(handle, ui, width, height, true);
+                }
+                break;
+            }
+            class = previous;
+        }
     }
 
     /// A repeat table lets the key that follows a prefix command be pressed
@@ -1906,7 +2108,8 @@ pub const Server = struct {
             ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
             ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
             ui.copy_anchor = null;
-            ui.copy_rectangle = false;
+            ui.copy_selection = .character;
+            ui.copy_g_pending = false;
             handle.clearSelection();
             ui.scrolling = true;
             effects.redraw = true;
@@ -2689,6 +2892,104 @@ fn testInputServer(shell: [*:0]const u8) !Server {
     try server.session.selectWindow(window_id);
     try server.relayout();
     return server;
+}
+
+test "visual word motions advance through successive words" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "printf 'one two three'";
+    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
+    defer handle.deinit();
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+
+    var ui = UiState{};
+    ui.copy_anchor = .{ .x = 0, .y = 0 };
+    Server.copyWordEnd(handle, &ui, 80, 24);
+    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
+    Server.copyWordEnd(handle, &ui, 80, 24);
+    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try std.testing.expectEqual(@as(u16, 6), ui.copy_cursor_x);
+    Server.copyWordEnd(handle, &ui, 80, 24);
+    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try std.testing.expectEqual(@as(u16, 12), ui.copy_cursor_x);
+
+    ui.copy_cursor_x = 0;
+    handle.clearSelection();
+    Server.copyWordForward(handle, &ui, 80, 24);
+    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try std.testing.expectEqual(@as(u16, 4), ui.copy_cursor_x);
+    Server.copyWordForward(handle, &ui, 80, 24);
+    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try std.testing.expectEqual(@as(u16, 8), ui.copy_cursor_x);
+}
+
+test "full word end includes punctuation" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "printf 'one.two three'";
+    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
+    defer handle.deinit();
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+
+    var ui = UiState{};
+    Server.copyWordEnd(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
+
+    ui.copy_cursor_x = 0;
+    Server.copyWordForward(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 3), ui.copy_cursor_x);
+
+    ui.copy_cursor_x = 0;
+    Server.copyWordForwardFull(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 8), ui.copy_cursor_x);
+
+    ui.copy_cursor_x = 0;
+    Server.copyWordEndFull(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 6), ui.copy_cursor_x);
+
+    ui.copy_cursor_x = 6;
+    Server.copyWordBackwardFull(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 0), ui.copy_cursor_x);
+}
+
+test "copy half-page scroll changes the viewport regardless of cursor position" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "i=1; while [ $i -le 50 ]; do echo $i; i=$((i + 1)); done";
+    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
+    defer handle.deinit();
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+
+    handle.scrollBottom();
+    const before = handle.scrollbar().?.offset;
+    var ui = UiState{ .copy_cursor_y = 12 };
+    Server.copyScrollViewport(handle, &ui, -12);
+    try std.testing.expect(ui.scroll_offset < before);
+}
+
+test "word motions cross hard terminal line breaks" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "printf 'one\\ntwo'";
+    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
+    defer handle.deinit();
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+
+    var ui = UiState{};
+    Server.copyWordEnd(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
+    Server.copyWordForward(handle, &ui, 80, 24);
+    try std.testing.expectEqual(@as(u16, 0), ui.copy_cursor_x);
+    try std.testing.expectEqual(@as(u16, 1), ui.copy_cursor_y);
 }
 
 test "prefix snapshot command requests a checkpoint without changing the layout" {

@@ -68,17 +68,26 @@ pub const Action = enum(u8) {
     rename_backspace,
     scroll_half_up,
     scroll_half_down,
+    scroll_page_up,
+    scroll_page_down,
     scroll_up,
     scroll_down,
     scroll_left,
     scroll_right,
     scroll_line_start,
     scroll_line_end,
+    scroll_word_forward,
+    scroll_word_forward_full,
+    scroll_word_backward,
+    scroll_word_backward_full,
+    scroll_word_end,
+    scroll_word_end_full,
     scroll_history_top,
     scroll_history_bottom,
     scroll_select,
     scroll_select_line,
     scroll_select_rectangle,
+    scroll_select_swap,
     scroll_clear_selection,
     scroll_yank,
     scroll_cancel,
@@ -124,17 +133,26 @@ pub const Action = enum(u8) {
         "rename-backspace",
         "scroll-half-up",
         "scroll-half-down",
+        "scroll-page-up",
+        "scroll-page-down",
         "scroll-up",
         "scroll-down",
         "scroll-left",
         "scroll-right",
         "scroll-line-start",
         "scroll-line-end",
+        "scroll-word-forward",
+        "scroll-word-forward-full",
+        "scroll-word-backward",
+        "scroll-word-backward-full",
+        "scroll-word-end",
+        "scroll-word-end-full",
         "scroll-history-top",
         "scroll-history-bottom",
         "scroll-select",
         "scroll-select-line",
         "scroll-select-rectangle",
+        "scroll-select-swap",
         "scroll-clear-selection",
         "scroll-yank",
         "scroll-cancel",
@@ -193,17 +211,26 @@ pub const Action = enum(u8) {
             .rename_backspace => Binding.init(&.{ 0x08, 0x7f }),
             .scroll_half_up => Binding.init(&.{0x15}),
             .scroll_half_down => Binding.init(&.{0x04}),
+            .scroll_page_up => Binding.init(&.{0x02}),
+            .scroll_page_down => Binding.init(&.{0x06}),
             .scroll_up => Binding.init(&.{'k'}),
             .scroll_down => Binding.init(&.{'j'}),
             .scroll_left => Binding.init(&.{'h'}),
             .scroll_right => Binding.init(&.{'l'}),
             .scroll_line_start => Binding.init(&.{'0'}),
             .scroll_line_end => Binding.init(&.{'$'}),
+            .scroll_word_forward => Binding.init(&.{'w'}),
+            .scroll_word_forward_full => Binding.init(&.{'W'}),
+            .scroll_word_backward => Binding.init(&.{'b'}),
+            .scroll_word_backward_full => Binding.init(&.{'B'}),
+            .scroll_word_end => Binding.init(&.{'e'}),
+            .scroll_word_end_full => Binding.init(&.{'E'}),
             .scroll_history_top => Binding.init(&.{'g'}),
             .scroll_history_bottom => Binding.init(&.{'G'}),
             .scroll_select => Binding.init(&.{ 'v', ' ' }),
             .scroll_select_line => Binding.init(&.{'V'}),
             .scroll_select_rectangle => Binding.init(&.{0x16}),
+            .scroll_select_swap => Binding.init(&.{'o'}),
             .scroll_clear_selection => Binding.init(&.{0x1b}),
             .scroll_yank => Binding.init(&.{'y'}),
             .scroll_cancel => Binding.init(&.{'q'}),
@@ -457,17 +484,26 @@ pub const DefaultFile =
     \\bind-rename-backspace = backspace, delete
     \\bind-scroll-half-up = ctrl-u
     \\bind-scroll-half-down = ctrl-d
+    \\bind-scroll-page-up = ctrl-b
+    \\bind-scroll-page-down = ctrl-f
     \\bind-scroll-up = k
     \\bind-scroll-down = j
     \\bind-scroll-left = h
     \\bind-scroll-right = l
     \\bind-scroll-line-start = 0
     \\bind-scroll-line-end = $
+    \\bind-scroll-word-forward = w
+    \\bind-scroll-word-forward-full = W
+    \\bind-scroll-word-backward = b
+    \\bind-scroll-word-backward-full = B
+    \\bind-scroll-word-end = e
+    \\bind-scroll-word-end-full = E
     \\bind-scroll-history-top = g
     \\bind-scroll-history-bottom = G
     \\bind-scroll-select = v, space
     \\bind-scroll-select-line = V
     \\bind-scroll-select-rectangle = ctrl-v
+    \\bind-scroll-select-swap = o
     \\bind-scroll-clear-selection = escape
     \\bind-scroll-yank = y
     \\bind-scroll-cancel = q
@@ -670,7 +706,7 @@ test "action registry owns config names, defaults, and help bindings" {
     try std.testing.expectEqualStrings("new window", Action.new_window.label());
     try std.testing.expectEqualStrings("copy mode", Action.scroll_mode.label());
 
-    var buffer: [32]u8 = undefined;
+    var buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings("ctrl-n, N", try configured.formatBinding(.new_window, &buffer));
     try std.testing.expectEqualStrings("P", try configured.formatBinding(.picker, &buffer));
     try std.testing.expectEqual(@as(usize, 7), Action.help_actions.len);
