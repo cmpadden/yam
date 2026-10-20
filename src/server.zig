@@ -1847,6 +1847,8 @@ pub const Server = struct {
             } else {
                 handle.clearSelection();
                 ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
+                // Keep the logical cursor aligned with the linewise endpoint.
+                ui.copy_cursor_x = width -| 1;
                 ui.copy_selection = .line;
             }
         } else if (config.matches(.scroll_select_rectangle, byte)) {
@@ -2892,6 +2894,23 @@ fn testInputServer(shell: [*:0]const u8) !Server {
     try server.session.selectWindow(window_id);
     try server.relayout();
     return server;
+}
+
+test "linewise visual selection moves its endpoint to the line end" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    var effects = Server.InputEffects{};
+    server.ui.scrolling = true;
+    server.ui.copy_cursor_x = 17;
+    server.ui.copy_cursor_y = 12;
+
+    try server.handleCopyModeByte(&config, 'V', &effects);
+
+    try std.testing.expectEqual(@as(u16, 79), server.ui.copy_cursor_x);
+    try std.testing.expectEqual(CopySelection.line, server.ui.copy_selection);
+    try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.copy_anchor.?);
 }
 
 test "visual word motions advance through successive words" {
