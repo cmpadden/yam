@@ -27,8 +27,6 @@ just install
 zig build test-crash
 ```
 
-Outside Nix, [mise](https://mise.jdx.dev/) can install the same pinned compiler
-from `mise.toml`: `mise install && mise exec -- just test`.
 
 ### Bash completion
 
