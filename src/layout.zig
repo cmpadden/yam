@@ -321,13 +321,24 @@ pub const Tree = struct {
             .split => |split| {
                 const first = self.removeFrom(split.first, pane) orelse return null;
                 if (first.removed) {
-                    if (first.node) |survivor| self.nodes.items[id].split.first = survivor;
-                    return .{ .node = first.node orelse split.second, .removed = true };
+                    // A nested removal may leave a reduced first subtree. Only
+                    // collapse this split when that subtree is actually empty.
+                    if (first.node) |survivor| {
+                        self.nodes.items[id].split.first = survivor;
+                        return .{ .node = id, .removed = true };
+                    }
+                    return .{ .node = split.second, .removed = true };
                 }
                 const second = self.removeFrom(split.second, pane) orelse return null;
                 if (second.removed) {
-                    if (second.node) |survivor| self.nodes.items[id].split.second = survivor;
-                    return .{ .node = second.node orelse split.first, .removed = true };
+                    // As above, retain this split when its reduced second
+                    // subtree still exists rather than promoting it past this
+                    // ancestor.
+                    if (second.node) |survivor| {
+                        self.nodes.items[id].split.second = survivor;
+                        return .{ .node = id, .removed = true };
+                    }
+                    return .{ .node = split.first, .removed = true };
                 }
                 return .{ .node = id, .removed = false };
             },
@@ -415,6 +426,26 @@ test "directional resize moves the nearest shared separator" {
     try tree.assignRects(bounds, &rects, &separators);
     try std.testing.expectEqual(@as(u16, 16), rects.get(top).?.height);
     try std.testing.expectEqual(@as(u16, 7), rects.get(bottom).?.height);
+}
+
+test "removing a nested pane retains ancestor siblings" {
+    var tree = Tree.init(std.testing.allocator);
+    defer tree.deinit();
+    const left = try tree.createInitialPane();
+    const right_top = try tree.splitPane(left, .horizontal);
+    const right_bottom = try tree.splitPane(right_top, .vertical);
+    try std.testing.expect(tree.removePane(right_bottom));
+
+    var rects: std.AutoHashMapUnmanaged(PaneId, Rect) = .empty;
+    defer rects.deinit(std.testing.allocator);
+    var separators: std.ArrayListUnmanaged(Separator) = .empty;
+    defer separators.deinit(std.testing.allocator);
+    try tree.assignRects(.{ .x = 0, .y = 0, .width = 80, .height = 24 }, &rects, &separators);
+
+    try std.testing.expectEqual(@as(usize, 2), rects.count());
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 39, .height = 24 }, rects.get(left).?);
+    try std.testing.expectEqual(Rect{ .x = 40, .y = 0, .width = 40, .height = 24 }, rects.get(right_top).?);
+    try std.testing.expectEqual(@as(usize, 1), separators.items.len);
 }
 
 test "removing a pane promotes its sibling subtree" {
