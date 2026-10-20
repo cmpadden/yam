@@ -43,8 +43,10 @@ bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
                         uint16_t cursor_x, uint16_t cursor_y, bool rectangle);
 void yam_pane_clear_selection(YamPane *pane);
 /// Format the active selection as plain text, unwrapping soft-wrapped lines
-/// and trimming trailing whitespace. Caller frees with yam_pane_bytes_free.
-bool yam_pane_selection_copy_alloc(YamPane *pane, uint8_t **bytes, size_t *length);
+/// and trimming trailing whitespace. A linewise selection retains its final
+/// row as a terminating newline. Caller frees with yam_pane_bytes_free.
+bool yam_pane_selection_copy_alloc(YamPane *pane, bool linewise,
+                                   uint8_t **bytes, size_t *length);
 void yam_pane_bytes_free(uint8_t *bytes, size_t length);
 void yam_pane_scroll_bottom(YamPane *pane);
 bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,

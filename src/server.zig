@@ -1862,7 +1862,7 @@ pub const Server = struct {
             }
         } else if (config.matches(.scroll_yank, byte)) {
             if (ui.copy_anchor != null) {
-                const copied = try handle.copySelection(self.allocator);
+                const copied = try handle.copySelection(self.allocator, ui.copy_selection == .line);
                 defer self.allocator.free(copied);
                 try session.replacePasteBuffer(copied);
                 try self.queueClipboard(session.paste_buffer.items);

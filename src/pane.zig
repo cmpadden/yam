@@ -62,7 +62,6 @@ pub const Handle = struct {
         return @intCast(value);
     }
 
-
     pub fn setSelection(self: Handle, anchor: Point, endpoint: Point, rectangle: bool) !void {
         if (!c.yam_pane_selection(self.raw, anchor.x, anchor.y, endpoint.x, endpoint.y, rectangle)) return error.SelectionFailed;
     }
@@ -71,10 +70,10 @@ pub const Handle = struct {
         c.yam_pane_clear_selection(self.raw);
     }
 
-    pub fn copySelection(self: Handle, allocator: std.mem.Allocator) ![]u8 {
+    pub fn copySelection(self: Handle, allocator: std.mem.Allocator, linewise: bool) ![]u8 {
         var bytes: ?[*]u8 = null;
         var length: usize = 0;
-        if (!c.yam_pane_selection_copy_alloc(self.raw, &bytes, &length)) return error.SelectionCopyFailed;
+        if (!c.yam_pane_selection_copy_alloc(self.raw, linewise, &bytes, &length)) return error.SelectionCopyFailed;
         defer if (bytes) |value| c.yam_pane_bytes_free(value, length);
         if (length == 0) return allocator.alloc(u8, 0);
         return allocator.dupe(u8, bytes.?[0..length]);
@@ -128,6 +127,25 @@ pub const Handle = struct {
 pub const Cursor = struct { x: u16, y: u16, visible: bool };
 pub const Point = struct { x: u16, y: u16 };
 pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
+
+test "updating a linewise selection retains its bottom row" {
+    const shell = "/bin/sh";
+    const command: [:0]const u8 = "printf 'top\\nmiddle\\n'";
+    var handle = try Handle.spawnInSession(shell.ptr, command.ptr, null, 80, 24, null);
+    defer handle.deinit();
+
+    for (0..100) |_| {
+        _ = handle.drain();
+        _ = c.usleep(1_000);
+    }
+
+    try handle.setSelection(.{ .x = 0, .y = 0 }, .{ .x = 79, .y = 0 }, false);
+    try handle.setSelection(.{ .x = 0, .y = 1 }, .{ .x = 79, .y = 1 }, false);
+    try handle.setSelection(.{ .x = 0, .y = 2 }, .{ .x = 79, .y = 2 }, false);
+    const copied = try handle.copySelection(std.testing.allocator, true);
+    defer std.testing.allocator.free(copied);
+    try std.testing.expectEqualStrings("top\nmiddle\n", copied);
+}
 
 pub const DrainResult = union(enum) {
     bytes: usize,

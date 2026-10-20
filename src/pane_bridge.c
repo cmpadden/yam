@@ -359,7 +359,8 @@ void yam_pane_clear_selection(YamPane *pane) {
     (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
 }
 
-bool yam_pane_selection_copy_alloc(YamPane *pane, uint8_t **bytes, size_t *length) {
+bool yam_pane_selection_copy_alloc(YamPane *pane, bool linewise,
+                                   uint8_t **bytes, size_t *length) {
   if (!pane || !pane->terminal || !bytes || !length) return false;
   *bytes = NULL;
   *length = 0;
@@ -370,12 +371,40 @@ bool yam_pane_selection_copy_alloc(YamPane *pane, uint8_t **bytes, size_t *lengt
       .trim = true,
       .selection = NULL,
   };
-  return ghostty_terminal_selection_format_alloc(pane->terminal, NULL, options,
-                                                  bytes, length) == GHOSTTY_SUCCESS;
+  if (ghostty_terminal_selection_format_alloc(pane->terminal, NULL, options,
+                                              bytes, length) != GHOSTTY_SUCCESS)
+    return false;
+
+  // Ghostty intentionally omits pending blank rows at the end of formatted
+  // output. A linewise yank must retain that final selected row, including
+  // when it is blank. Copy into bridge-owned storage so its lifetime remains
+  // uniform after adding that newline.
+  const bool append_newline = linewise &&
+      (*length == 0 || (*bytes)[*length - 1] != '\n');
+  const size_t copied_length = *length + (append_newline ? 1 : 0);
+  if (copied_length == 0) {
+    if (*bytes) ghostty_free(NULL, *bytes, *length);
+    *bytes = NULL;
+    return true;
+  }
+  uint8_t *copied_bytes = malloc(copied_length);
+  if (!copied_bytes) {
+    if (*bytes) ghostty_free(NULL, *bytes, *length);
+    *bytes = NULL;
+    *length = 0;
+    return false;
+  }
+  if (*length != 0) memcpy(copied_bytes, *bytes, *length);
+  if (*bytes) ghostty_free(NULL, *bytes, *length);
+  if (append_newline) copied_bytes[*length] = '\n';
+  *bytes = copied_bytes;
+  *length = copied_length;
+  return true;
 }
 
 void yam_pane_bytes_free(uint8_t *bytes, size_t length) {
-  ghostty_free(NULL, bytes, length);
+  (void)length;
+  free(bytes);
 }
 
 void yam_pane_scroll_bottom(YamPane *pane) {
