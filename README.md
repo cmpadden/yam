@@ -58,11 +58,10 @@ yam
 # create named session
 yam session create <name>
 
-# attach, restore a snapshotted workspace (with fresh shells), or delete
+# attach a live or snapshotted session, or delete
 yam sessions list
-yam session attach <name>
-yam session restore <name-or-id>
-yam session delete <name>
+yam session attach <name-or-id>
+yam session delete <name-or-id>
 
 # view event log
 yam events <name,id>
@@ -75,8 +74,9 @@ Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
 Client disconnects leave the daemon and its pane processes running. New sessions
 commit mux metadata as flushed JSONL transactions. After daemon death,
-`session restore` rebuilds committed state from a checkpoint plus its journal
-tail, or from complete new-format history if the checkpoint is missing/corrupt.
+Attaching a snapshotted session rebuilds committed state from a checkpoint plus
+its journal tail, or from complete new-format history if the checkpoint is
+missing/corrupt.
 Recovery starts **fresh shells**, not former commands/processes. Terminal input,
 terminal contents and external effects are not replayed or undone.
 

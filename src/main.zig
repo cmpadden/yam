@@ -64,11 +64,10 @@ fn printHelp() void {
         \\
         \\Usage:
         \\  yam                                           Create or attach a session
-        \\  yam sessions list                             List live sessions
+        \\  yam sessions list                             List sessions
         \\  yam session create [name]                     Create and attach a named session
-        \\  yam session attach <name-or-id>               Attach a live session
-        \\  yam session restore <name-or-id>              Restore a saved workspace with fresh shells
-        \\  yam session delete <name-or-id>               Delete a live session
+        \\  yam session attach <name-or-id>               Attach a session, recovering a snapshot if needed
+        \\  yam session delete <name-or-id>               Delete a session
         \\  yam config init                               Create the default config file
         \\  yam config list                               Print the current config file
         \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
@@ -121,17 +120,17 @@ fn errorMessage(err: anyerror) []const u8 {
         error.AmbiguousSessionName => "session name is ambiguous; use its generated ID from `yam sessions list`",
         error.InvalidSessionId => "invalid internal session ID",
         error.MultipleSessions => "multiple live sessions; use `yam sessions list` then `yam session attach <id>`",
-        error.SessionAlreadyLive => "session is still live; attach to it instead of restoring its checkpoint",
-        error.JournalReplayUnsupported => "journal contains a mux operation without sufficient replay data; restore refused",
+        error.SessionAlreadyLive => "session is already live; attach to it",
+        error.JournalReplayUnsupported => "journal contains a mux operation without sufficient replay data; recovery refused",
         error.InvalidCheckpointWatermark => "checkpoint sequence is not a committed journal transaction boundary",
         error.InvalidMuxEvent => "journal contains an invalid mux state transition",
         error.SessionDeleted => "session was closed or deleted in its committed journal",
         error.SessionCleanupFailed => "session stopped but durable state cleanup failed; retained files require cleanup",
-        error.CheckpointAheadOfJournal => "checkpoint references missing journal facts; restore refused",
+        error.CheckpointAheadOfJournal => "checkpoint references missing journal facts; recovery refused",
         error.UnsupportedJournalSchema => "journal schema is not supported by this yam version",
         error.InvalidJournal => "journal is corrupt or has invalid transaction framing",
         error.JournalLimitReached => "session history is full; start a new session or delete this one (history is never silently dropped)",
-        error.JournalAlreadyExists => "retained history already exists; restore the session instead of creating over it",
+        error.JournalAlreadyExists => "retained history already exists; attach the session instead of creating over it",
         error.JournalHistoryUnavailable => "cannot persist a journal whose initial in-memory history was already pruned",
         error.TooManyNodes => "pane layout reached its bounded node limit",
         error.PaneIdentityExhausted => "pane identity space is exhausted; start a new session",
@@ -205,11 +204,15 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
     }
     const text_id = args.next() orelse return error.InvalidCommand;
     if (args.next() != null) return error.InvalidCommand;
-    if (std.mem.eql(u8, action, "restore")) {
+    if (std.mem.eql(u8, action, "attach")) {
         try requireTerminal(init);
-        const id = try resolveCheckpoint(text_id);
-        const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
-        return restoreAndAttach(shell.ptr, id);
+        const record = resolveSession(text_id) catch |err| {
+            if (err != error.SessionNotFound) return err;
+            const id = try resolveCheckpoint(text_id);
+            const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
+            return recoverAndAttach(shell.ptr, id);
+        };
+        return attachRecord(record);
     }
     const record = resolveSession(text_id) catch |err| {
         if (err != error.SessionNotFound or !std.mem.eql(u8, action, "delete")) return err;
@@ -224,10 +227,6 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
         return;
     };
     const paths = try registry.Paths.init(record.id);
-    if (std.mem.eql(u8, action, "attach")) {
-        try requireTerminal(init);
-        return client.run(paths.socketPath().ptr);
-    }
     if (std.mem.eql(u8, action, "delete")) return client.requestDelete(paths.socketPath().ptr);
     return error.InvalidCommand;
 }
@@ -613,7 +612,7 @@ fn requireTerminal(init: std.process.Init) !void {
     if (!try std.Io.File.stdin().isTty(init.io)) return error.NotATerminal;
 }
 
-fn restoreAndAttach(shell: [*:0]const u8, id: transport.SessionId) !void {
+fn recoverAndAttach(shell: [*:0]const u8, id: transport.SessionId) !void {
     var value = try daemon.Daemon.restore(std.heap.c_allocator, .{ .columns = 80, .rows = 24 }, id);
     const pid = c.fork();
     if (pid < 0) {
