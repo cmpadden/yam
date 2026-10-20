@@ -130,7 +130,7 @@ pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
 
 test "updating a linewise selection retains its bottom row" {
     const shell = "/bin/sh";
-    const command: [:0]const u8 = "printf 'top\\nmiddle\\n'";
+    const command: [:0]const u8 = "printf 'top\\nmiddle\\nbottom\\n'";
     var handle = try Handle.spawnInSession(shell.ptr, command.ptr, null, 80, 24, null);
     defer handle.deinit();
 
@@ -144,7 +144,7 @@ test "updating a linewise selection retains its bottom row" {
     try handle.setSelection(.{ .x = 0, .y = 2 }, .{ .x = 79, .y = 2 }, false);
     const copied = try handle.copySelection(std.testing.allocator, true);
     defer std.testing.allocator.free(copied);
-    try std.testing.expectEqualStrings("top\nmiddle\n", copied);
+    try std.testing.expectEqualStrings("top\nmiddle\nbottom\n", copied);
 }
 
 pub const DrainResult = union(enum) {
