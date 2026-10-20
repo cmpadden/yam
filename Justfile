@@ -1,16 +1,16 @@
 # `just run sessions list` and `just run -- sessions list` both forward args.
 run *args:
-    args='{{args}}'; zig build run -- ${args#-- }
+    args='{{ args }}'; nix develop --command zig build run -- ${args#-- }
 
 build:
-    zig build
+    nix develop --command zig build
 
 test:
-    zig build test test-crash
+    nix develop --command zig build test test-crash
 
 # Compare the current checkout against a base revision (default: main).
 benchmark base="main":
-    scripts/benchmark.sh {{base}}
+    nix develop --command scripts/benchmark.sh {{ base }}
 
 install:
-    revision="$(git rev-parse --short=12 HEAD)"; dirty=""; test -z "$(git status --porcelain --untracked-files=no)" || dirty=".dirty"; zig build -Doptimize=ReleaseFast -Dversion="dev+${revision}${dirty}" --prefix ~/.local
+    revision="$(git rev-parse --short=12 HEAD)"; dirty=""; test -z "$(git status --porcelain --untracked-files=no)" || dirty=".dirty"; nix develop --command zig build -Doptimize=ReleaseFast -Dversion="dev+${revision}${dirty}" --prefix ~/.local
