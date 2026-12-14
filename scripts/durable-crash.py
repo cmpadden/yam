@@ -76,12 +76,14 @@ def wait_live(env):
     raise RuntimeError("live daemon did not accept control requests")
 
 
-def drain_terminal(fd):
+def drain_terminal(fd, sink=None):
     for _ in range(8):
         if not select.select([fd], [], [], 0)[0]:
             return
         try:
-            os.read(fd, 65536)
+            chunk = os.read(fd, 65536)
+            if sink is not None:
+                sink.extend(chunk)
         except OSError:
             return
 
@@ -92,13 +94,16 @@ def detach_regression(env, action, expected_panes):
     original = termios.tcgetattr(slave)
     client = subprocess.Popen([yam, "session", "attach", "crash-test"], env=env,
                               stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    captured = bytearray()
     try:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            drain_terminal(master)
+            drain_terminal(master, captured)
             if client.poll() is not None:
-                raise RuntimeError(f"terminal client exited before attach (status {client.returncode})")
-            if wait_live(env)["attached"] == "1" and not (termios.tcgetattr(slave)[3] & termios.ICANON):
+                drain_terminal(master, captured)
+                detail = captured.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"terminal client exited before attach (status {client.returncode}): {detail!r}")
+            if not (termios.tcgetattr(slave)[3] & termios.ICANON) and wait_live(env)["attached"] == "1":
                 break
             time.sleep(0.01)
         else:

@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-14
+
+### Added
+
+- Extended copy mode with Vim word motions (`w`, `W`, `b`, `B`, `e`, `E`, `ge`), full-page scrolling (`Ctrl-b` / `Ctrl-f`), selection anchor swapping (`o`), incremental scrollback search (`/` with `n` / `N` navigation), and OSC 133 shell prompt jumping (`[` / `]`).
+- Synchronized output support (DEC mode 2026): yam holds mid-frame pane redraws within a bounded deadline and wraps outer terminal updates in synchronized output transactions to reduce flicker.
+- Forward pane cursor shapes and blinking via DECSCUSR, hide the physical cursor when a pane is scrolled into history, and render styled underline variants (single, double, curly, dotted, dashed) with underline colors.
+- Bracketed paste encoding (DEC mode 2004) and control-byte sanitization when pasting from yam's paste buffer (`Ctrl-a ]`).
+- Terminal identity and query responses for pane programs (`XTVERSION`, `XTGETTCAP` terminfo name, CSI 14/16/18/19t size reports, and device attributes).
+- Live pane effects: inherit the focused pane's working directory (OSC 7/9/1337) on splits when no explicit `cwd` is set, forward pane bells, show OSC 9/777 desktop notifications as timed notices, accept bounded OSC 52/5522 clipboard writes into yam's paste buffer, and display focused pane title, OSC 7501 program status, and terminal memory usage in the session-details modal.
+- Idle incremental scrollback compression for quiet panes and bounded per-pane scrollback memory limits.
+
+### Changed
+
+- Unified `yam session attach <name-or-id>` to attach live sessions or recover saved workspace snapshots automatically into fresh shells, replacing the separate `yam session restore` subcommand.
+- Upgraded the bundled emulation engine to stable `libghostty-vt` 1.1.0 and moved the build toolchain requirement to Zig 0.17 (0.17.1 in the Nix flake); removed `mise` configuration in favor of the pinned Nix flake.
+- Made copy-mode selection anchors durable across live pane output, scrolling, and resize.
+
+### Fixed
+
+- Fixed nested pane closure so removing a leaf inside a nested split preserves sibling subtrees instead of dropping them from the layout tree.
+- Fixed overlays painted across double-width CJK or emoji glyphs so partial overwrites never leave orphaned wide-cell leads or tails.
+- Retained the trailing newline on linewise copy-mode yanks, including when the final selected row is blank, and kept the logical cursor aligned with the linewise endpoint.
+- Retained render-state caches across pane resizes instead of reallocating them.
+
 ## [0.0.6] - 2026-10-11
 
 ### Fixed

@@ -1585,11 +1585,17 @@ pub const Server = struct {
         self.resetPollSet();
         const poll_fds = &self.poll_fds;
         const targets = &self.poll_targets;
-        const listener_index: ?usize = if (listener) |value| index: {
-            try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
-            try targets.append(allocator, null);
-            break :index poll_fds.items.len - 1;
-        } else null;
+        // Do not accept another connection while one handshake is in flight:
+        // let concurrent control/ping/attach clients wait in the kernel listen
+        // backlog for a fraction of a millisecond instead of rejecting them.
+        const listener_index: ?usize = if (self.pending_attachment == null)
+            if (listener) |value| index: {
+                try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
+                try targets.append(allocator, null);
+                break :index poll_fds.items.len - 1;
+            } else null
+        else
+            null;
         const pending_index: ?usize = if (self.pending_attachment) |pending| index: {
             try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLIN, .revents = 0 });
             try targets.append(allocator, null);
@@ -2919,6 +2925,12 @@ test "server rejects an excess same-user client without disturbing its attachmen
     }
     try std.testing.expectEqual(protocol.Tag.rejected, (rejection orelse return error.TestExpectedRejection).tag);
     try std.testing.expect(server.pending_attachment != null);
+
+    // The poll loop pauses listener acceptance while a handshake is active so
+    // concurrent peers wait in the kernel listen backlog rather than racing.
+    const poll_set = try server.buildPollSet(&listener);
+    try std.testing.expect(poll_set.listener == null);
+    try std.testing.expect(poll_set.pending != null);
 }
 
 test "server expires an incomplete pending handshake" {
