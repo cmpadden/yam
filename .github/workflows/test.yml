@@ -44,6 +44,9 @@ jobs:
       - name: Build
         run: nix develop --command zig build
 
+      - name: Build ReleaseSafe
+        run: nix develop --command zig build -Doptimize=ReleaseSafe
+
       - name: Run complete test suite
         timeout-minutes: 10
         run: nix develop --command zig build test test-crash --summary all
