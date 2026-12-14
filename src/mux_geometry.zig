@@ -5,7 +5,7 @@ pub const max_nodes = layout.max_nodes;
 /// Root-first, first-child-before-second-child split proportions. Traversal
 /// order survives checkpoint node compaction; runtime node indices do not.
 pub const Geometry = struct {
-    ratios: [max_nodes]u16 = [_]u16{0} ** max_nodes,
+    ratios: [max_nodes]u16 = @splat(0),
     count: u16 = 0,
 };
 

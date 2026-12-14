@@ -10,12 +10,7 @@ const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const table_mod = @import("table.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("fcntl.h");
-    @cInclude("time.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 pub fn main(init: std.process.Init) !void {
     run(init) catch |err| {
@@ -198,7 +193,7 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
             defer std.heap.c_allocator.free(output);
             return writeStdout(output);
         }
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.session_detach), .direction = 0 };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.session_detach), .direction = 0 };
         _ = try client.requestControl(paths.socketPath().ptr, request, "");
         return;
     }
@@ -281,7 +276,7 @@ fn windowCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) 
     };
     const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
     const paths = try registry.Paths.init(record.id);
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0, .window_id = target_window orelse std.math.maxInt(u16) };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(operation), .direction = 0, .window_id = target_window orelse std.math.maxInt(u16) };
     if (operation == .window_list) {
         if (retry != null) return error.RequestUnsupported;
         if (argument != null) return error.InvalidCommand;
@@ -334,7 +329,7 @@ fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !v
         if (std.mem.eql(u8, action, "focus") and pane_id == null) return error.InvalidCommand;
         const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(if (std.mem.eql(u8, action, "focus")) protocol.Control.Operation.pane_focus else .pane_close), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(if (std.mem.eql(u8, action, "focus")) protocol.Control.Operation.pane_focus else .pane_close), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
         _ = try sendMutation(paths.socketPath().ptr, request, "", retry);
         return;
     }
@@ -359,11 +354,11 @@ fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !v
         }
         if (amount == 0) return error.InvalidCommand;
         var payload: [3]u8 = undefined;
-        payload[0] = @intFromEnum(direction);
+        payload[0] = @backingInt(direction);
         std.mem.writeInt(u16, payload[1..3], amount, .little);
         const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_resize), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_resize), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
         _ = try sendMutation(paths.socketPath().ptr, request, &payload, retry);
         return;
     }
@@ -389,7 +384,7 @@ fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !v
         if (input.len == 0) return error.InvalidCommand;
         const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_send_keys), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_send_keys), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
         _ = try client.requestControl(paths.socketPath().ptr, request, input);
         return;
     }
@@ -431,7 +426,7 @@ fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !v
     if (command_bytes.items.len > config_mod.Config.MaxLaunchText or (cwd != null and cwd.?.len > config_mod.Config.MaxLaunchText)) return error.InvalidCommand;
     const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
     const paths = try registry.Paths.init(record.id);
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.split), .direction = @intFromEnum(direction orelse return error.InvalidCommand), .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.split), .direction = @backingInt(direction orelse return error.InvalidCommand), .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
     var payload: std.ArrayListUnmanaged(u8) = .empty;
     defer payload.deinit(std.heap.page_allocator);
     try payload.appendSlice(std.heap.page_allocator, command_bytes.items);

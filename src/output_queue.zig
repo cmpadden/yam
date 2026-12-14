@@ -1,10 +1,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("pane_bridge.h");
-});
+const c = @import("c");
 
 /// One complete presentation transaction is the most a client may hold. A
 /// slow client is detached rather than allowing it to grow daemon memory.
@@ -59,7 +56,7 @@ pub const Queue = struct {
 test "queue rejects a transaction that exceeds its bounded capacity" {
     var queue = Queue{};
     defer queue.deinit(std.testing.allocator);
-    try std.testing.expectError(error.Backpressure, queue.appendBounded(std.testing.allocator, &([_]u8{0} ** (max_pending_bytes + 1))));
+    try std.testing.expectError(error.Backpressure, queue.appendBounded(std.testing.allocator, &@as([max_pending_bytes + 1]u8, @splat(0))));
 }
 
 test "queue retains a partial write suffix" {

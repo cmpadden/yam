@@ -84,7 +84,7 @@ pub const Control = extern struct {
     pane_id: u32 = std.math.maxInt(u32),
 
     pub fn split(direction: Direction) Control {
-        return .{ .version_ = Control.version, .operation = @intFromEnum(Operation.split), .direction = @intFromEnum(direction) };
+        return .{ .version_ = Control.version, .operation = @backingInt(Operation.split), .direction = @backingInt(direction) };
     }
 
     pub fn directionValue(self: Control) ?Direction {
@@ -136,7 +136,7 @@ pub const ControlResult = extern struct {
 
 fn appendHeader(header: Header, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
     var bytes: [Header.bytes_len]u8 = undefined;
-    bytes[0] = @intFromEnum(header.tag);
+    bytes[0] = @backingInt(header.tag);
     bytes[1] = header.reserved;
     std.mem.writeInt(u32, bytes[2..6], header.length_le, .little);
     try destination.appendSlice(allocator, &bytes);
@@ -188,7 +188,7 @@ test "control request and result are fixed, versioned envelopes" {
     try std.testing.expect(std.mem.bytesAsValue(Control, request.payload).*.valid());
     consume(&bytes, request);
 
-    const result = ControlResult{ .operation = @intFromEnum(Control.Operation.split), .window_id = 2, .pane_id = 9 };
+    const result = ControlResult{ .operation = @backingInt(Control.Operation.split), .window_id = 2, .pane_id = 9 };
     try encodeFixed(ControlResult, .control_result, result, &bytes, std.testing.allocator);
     const response = (try decode(&bytes)).?;
     try std.testing.expectEqual(Tag.control_result, response.tag);
@@ -217,7 +217,7 @@ test "protocol retains partial envelope and decodes attach" {
 test "protocol rejects oversized, reserved, and unknown envelopes" {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
-    try std.testing.expectError(error.MessageTooLarge, encodeBytes(.input, &[_]u8{0} ** (max_payload_bytes + 1), &bytes, std.testing.allocator));
+    try std.testing.expectError(error.MessageTooLarge, encodeBytes(.input, &@as([max_payload_bytes + 1]u8, @splat(0)), &bytes, std.testing.allocator));
     const invalid = Header{ .tag = .ping, .reserved = 1, .length_le = 0 };
     try appendHeader(invalid, &bytes, std.testing.allocator);
     try std.testing.expectError(error.InvalidMessage, decode(&bytes));

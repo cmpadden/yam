@@ -14,13 +14,7 @@ const transport = @import("transport.zig");
 const journal = @import("journal.zig");
 const window_mod = @import("window.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("poll.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("unistd.h");
-    @cInclude("time.h");
-});
+const c = @import("c");
 
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
@@ -55,7 +49,7 @@ pub const Presentation = struct {
     output: output_queue.Queue = .{},
     damage: frame.Damage,
     overlay_damage: frame.Damage,
-    title: [window_mod.NameMax]u8 = [_]u8{0} ** window_mod.NameMax,
+    title: [window_mod.NameMax]u8 = @splat(0),
     title_len: usize = 0,
     title_valid: bool = false,
     frame_dirty: bool = false,
@@ -572,7 +566,7 @@ pub const Server = struct {
             errdefer control.deinit(self.allocator);
             self.handleControl(&control, request, message.payload[header_size..], retry) catch |err| {
                 const code = controlErrorCode(err) orelse return err;
-                const response = protocol.ControlError{ .code = @intFromEnum(code) };
+                const response = protocol.ControlError{ .code = @backingInt(code) };
                 try control.output.enqueue(self.allocator, .control_error, std.mem.asBytes(&response));
             };
             if (control.text_response) {
@@ -819,8 +813,8 @@ pub const Server = struct {
             if (!target_window.panes.contains(request.pane_id)) return error.PaneNotFound;
             target_window.focused_pane = request.pane_id;
         }
-        var split_command_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (config_mod.Config.MaxLaunchText + 1);
-        var split_cwd_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (config_mod.Config.MaxLaunchText + 1);
+        var split_command_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = @splat(0);
+        var split_cwd_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = @splat(0);
         const intent: Intent = switch (operation) {
             .split => value: {
                 const direction: layout.SplitDirection = switch (request.directionValue() orelse return error.InvalidControl) {

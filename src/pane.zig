@@ -2,11 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const snapshot = @import("snapshot.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("pane_bridge.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 pub const Handle = struct {
     raw: *c.YamPane,
@@ -225,4 +221,20 @@ test "pane snapshot is a complete Ghostty snapshot stream" {
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(bytes.len >= 10);
     try std.testing.expectEqualStrings("GHOSTSNP", bytes[0..8]);
+}
+
+test "pane configures bounded scrollback, continuation tracking, and retains render cache across resize" {
+    var handle = try Handle.spawn("/bin/sh", 40, 12);
+    defer handle.deinit();
+
+    var max_bytes: usize = 0;
+    var continuation_bytes: usize = 0;
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_get(@ptrCast(handle.terminal()), c.GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES, &max_bytes));
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_get(@ptrCast(handle.terminal()), c.GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES, &continuation_bytes));
+    try std.testing.expect(max_bytes > 0 and max_bytes <= 16 * 1024 * 1024);
+    try std.testing.expect(continuation_bytes > 0);
+
+    const cache_before = handle.renderCache();
+    try handle.resize(60, 16);
+    try std.testing.expectEqual(cache_before, handle.renderCache());
 }

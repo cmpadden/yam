@@ -8,12 +8,7 @@ const layout = @import("layout.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("poll.h");
-    @cInclude("time.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 const hot_path_iterations: u64 = 100_000;
 const render_iterations: u64 = 20_000;

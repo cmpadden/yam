@@ -1,13 +1,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("poll.h");
-    @cInclude("fcntl.h");
-    @cInclude("transport_bridge.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 pub fn processAlive(pid: c_int) bool {
     return c.yam_process_alive(pid);

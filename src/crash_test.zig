@@ -5,10 +5,7 @@ const daemon_mod = @import("daemon.zig");
 const transport = @import("transport.zig");
 const geometry_mod = @import("mux_geometry.zig");
 const receipts = @import("request_receipt.zig");
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("transport_bridge.h");
-});
+const c = @import("c");
 
 fn ready(id: transport.SessionId) !void {
     var buffer: [128]u8 = undefined;
@@ -48,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, scenario, "checkpoint-before")) c.yam_test_state_failure(9);
         if (std.mem.eql(u8, scenario, "checkpoint-after")) c.yam_test_state_failure(10);
         const base = daemon.server.session.journal.next_sequence;
-        try daemon.server.session.journal.beginRequest(.{ .request = .{ .id = [_]u8{1} ** 16, .base_sequence = base }, .digest = [_]u8{2} ** 32, .outcome = .{ .operation = 2, .window_id = 1, .pane_id = 0 } });
+        try daemon.server.session.journal.beginRequest(.{ .request = .{ .id = @splat(1), .base_sequence = base }, .digest = @splat(2), .outcome = .{ .operation = 2, .window_id = 1, .pane_id = 0 } });
         const late = try daemon.server.session.createWindow("journal-window");
         const window = &daemon.server.session.windows[late].?;
         const pane = try window.splitFocused(.vertical);
@@ -76,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
         if (geometry.count != 1 or geometry.ratios[0] <= 500) return error.TestWrongGeometry;
     }
     if (!std.mem.eql(u8, scenario, "partial")) {
-        const outcome = try restored.server.session.journal.requests.lookup(receipts.Request{ .id = [_]u8{1} ** 16, .base_sequence = 5 }, [_]u8{2} ** 32);
+        const outcome = try restored.server.session.journal.requests.lookup(receipts.Request{ .id = @splat(1), .base_sequence = 5 }, @splat(2));
         if (outcome == null or outcome.?.window_id != 1) return error.TestMissingReceipt;
     }
     for (&restored.server.session.windows) |*maybe| if (maybe.*) |*window| {

@@ -7,10 +7,7 @@ const durability = @import("durability.zig");
 const server_mod = @import("server.zig");
 const transport = @import("transport.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 /// Owns the externally discoverable lifetime of one durable session server.
 /// The listener socket is authoritative; metadata is only a discoverable hint
@@ -653,7 +650,7 @@ test "closing the final pane acknowledges before stopping the daemon" {
     var runner = TestDaemonThread{ .daemon = &daemon };
     try runner.start(shell.ptr);
     defer runner.stopAndJoin();
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_close), .direction = 0 };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_close), .direction = 0 };
     const result = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "");
     try std.testing.expectEqual(std.math.maxInt(u32), result.pane_id);
     runner.join();
@@ -674,8 +671,8 @@ test "control pane target is window-scoped and preserves active window" {
 
     const request = protocol.Control{
         .version_ = protocol.Control.version,
-        .operation = @intFromEnum(protocol.Control.Operation.split),
-        .direction = @intFromEnum(protocol.Control.Direction.vertical),
+        .operation = @backingInt(protocol.Control.Operation.split),
+        .direction = @backingInt(protocol.Control.Direction.vertical),
         .window_id = 1,
         .pane_id = 0,
     };
@@ -699,7 +696,7 @@ test "durable control retry returns its original outcome before and after restar
     var original_owned = true;
     defer if (original_owned) original.deinit();
     const request = protocol.Control.split(.vertical);
-    const retry: @import("request_receipt.zig").Request = .{ .id = [_]u8{1} ** 16, .base_sequence = original.server.session.journal.next_sequence };
+    const retry: @import("request_receipt.zig").Request = .{ .id = @splat(1), .base_sequence = original.server.session.journal.next_sequence };
     var runner = TestDaemonThread{ .daemon = &original };
     try runner.start("/bin/sh");
     defer runner.stopAndJoin();
@@ -738,7 +735,7 @@ test "targeted final-pane close does not select another background window" {
     var runner = TestDaemonThread{ .daemon = &daemon };
     try runner.start("/bin/sh");
     defer runner.stopAndJoin();
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_close), .direction = 0, .window_id = target, .pane_id = 0 };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_close), .direction = 0, .window_id = target, .pane_id = 0 };
     _ = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "");
     runner.stopAndJoin();
     try std.testing.expectEqual(active, daemon.server.session.active_window);
@@ -760,7 +757,7 @@ test "cross-window control focus validates before selecting and commits one batc
     var runner = TestDaemonThread{ .daemon = &daemon };
     try runner.start("/bin/sh");
     defer runner.stopAndJoin();
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.pane_focus), .direction = 0, .window_id = target, .pane_id = 0 };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_focus), .direction = 0, .window_id = target, .pane_id = 0 };
     try std.testing.expectError(error.InvalidControlCommand, client_mod.requestControl(daemon.paths.socketPath().ptr, request, "invalid"));
     const listing = try client_mod.requestInspect(daemon.paths.socketPath().ptr, std.testing.allocator);
     defer std.testing.allocator.free(listing);

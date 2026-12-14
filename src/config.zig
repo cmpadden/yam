@@ -2,15 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("errno.h");
-    @cInclude("fcntl.h");
-    @cInclude("stdio.h");
-    @cInclude("stdlib.h");
-    @cInclude("sys/stat.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 /// A configurable input binding. A binding may have up to four equivalent
 /// keys, which lets defaults retain terminal-compatible aliases (such as CR
@@ -93,7 +85,7 @@ pub const Action = enum(u8) {
     scroll_cancel,
     _count,
 
-    pub const count: usize = @intFromEnum(Action._count);
+    pub const count: usize = @backingInt(Action._count);
     /// Actions displayed by the session-details modal. Their names and current
     /// bindings come from this registry, never a separately maintained help string.
     pub const help_actions = [_]Action{ .session_details, .picker, .pane_labels, .detach, .scroll_mode, .new_window, .session_snapshot };
@@ -159,7 +151,7 @@ pub const Action = enum(u8) {
     };
 
     pub fn configName(self: Action) []const u8 {
-        return config_names[@intFromEnum(self)];
+        return config_names[@backingInt(self)];
     }
 
     pub fn label(self: Action) []const u8 {
@@ -240,7 +232,7 @@ pub const Action = enum(u8) {
 
     pub fn fromConfigName(name: []const u8) ?Action {
         inline for (0..count) |index| {
-            const action: Action = @enumFromInt(index);
+            const action: Action = @fromBackingInt(@intCast(index));
             if (std.mem.eql(u8, name, action.configName())) return action;
         }
         return null;
@@ -249,16 +241,16 @@ pub const Action = enum(u8) {
 
 fn defaultBindings() [Action.count]Binding {
     var result: [Action.count]Binding = undefined;
-    inline for (0..Action.count) |index| result[index] = (@as(Action, @enumFromInt(index))).defaultBinding();
+    inline for (0..Action.count) |index| result[index] = (@as(Action, @fromBackingInt(@intCast(index)))).defaultBinding();
     return result;
 }
 
 pub const SpawnBinding = struct {
     key: Binding,
     direction: layout.SplitDirection,
-    command: [Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (Config.MaxLaunchText + 1),
+    command: [Config.MaxLaunchText + 1]u8 = @splat(0),
     command_len: u8 = 0,
-    cwd: [Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (Config.MaxLaunchText + 1),
+    cwd: [Config.MaxLaunchText + 1]u8 = @splat(0),
     cwd_len: u8 = 0,
 
     pub fn matches(self: *const SpawnBinding, byte: u8) bool {
@@ -283,9 +275,9 @@ pub const Config = struct {
     pub const MaxSpawnBindings = 16;
 
     prefix: u8 = 0x01,
-    default_shell: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
+    default_shell: [MaxLaunchText + 1]u8 = @splat(0),
     default_shell_len: u8 = 0,
-    default_command: [MaxLaunchText + 1]u8 = [_]u8{0} ** (MaxLaunchText + 1),
+    default_command: [MaxLaunchText + 1]u8 = @splat(0),
     default_command_len: u8 = 0,
     spawn_bindings: [MaxSpawnBindings]SpawnBinding = undefined,
     spawn_binding_len: u8 = 0,
@@ -308,7 +300,7 @@ pub const Config = struct {
     }
 
     pub fn binding(self: *const Config, action: Action) Binding {
-        return self.bindings[@intFromEnum(action)];
+        return self.bindings[@backingInt(action)];
     }
 
     pub fn matches(self: *const Config, action: Action, byte: u8) bool {
@@ -382,11 +374,11 @@ pub fn readCurrent(destination: []u8) ![]const u8 {
 fn configPath(buffer: []u8) ?[:0]const u8 {
     if (c.getenv("XDG_CONFIG_HOME")) |raw| {
         const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/yam/config", .{home}) catch null;
+        if (home.len != 0) return std.fmt.bufPrintSentinel(buffer, "{s}/yam/config", .{home}, 0) catch null;
     }
     if (c.getenv("HOME")) |raw| {
         const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/.config/yam/config", .{home}) catch null;
+        if (home.len != 0) return std.fmt.bufPrintSentinel(buffer, "{s}/.config/yam/config", .{home}, 0) catch null;
     }
     return null;
 }
@@ -394,11 +386,11 @@ fn configPath(buffer: []u8) ?[:0]const u8 {
 fn configBaseDirectory(buffer: []u8) ?[:0]const u8 {
     if (c.getenv("XDG_CONFIG_HOME")) |raw| {
         const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}", .{home}) catch null;
+        if (home.len != 0) return std.fmt.bufPrintSentinel(buffer, "{s}", .{home}, 0) catch null;
     }
     if (c.getenv("HOME")) |raw| {
         const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/.config", .{home}) catch null;
+        if (home.len != 0) return std.fmt.bufPrintSentinel(buffer, "{s}/.config", .{home}, 0) catch null;
     }
     return null;
 }
@@ -406,11 +398,11 @@ fn configBaseDirectory(buffer: []u8) ?[:0]const u8 {
 fn configDirectory(buffer: []u8) ?[:0]const u8 {
     if (c.getenv("XDG_CONFIG_HOME")) |raw| {
         const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/yam", .{home}) catch null;
+        if (home.len != 0) return std.fmt.bufPrintSentinel(buffer, "{s}/yam", .{home}, 0) catch null;
     }
     if (c.getenv("HOME")) |raw| {
         const home = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        if (home.len != 0) return std.fmt.bufPrintZ(buffer, "{s}/.config/yam", .{home}) catch null;
+        if (home.len != 0) return std.fmt.bufPrintSentinel(buffer, "{s}/.config/yam", .{home}, 0) catch null;
     }
     return null;
 }
@@ -582,7 +574,7 @@ fn commentStart(line: []const u8) ?usize {
 
 fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
     const action = Action.fromConfigName(name) orelse return;
-    config.bindings[@intFromEnum(action)] = parseBinding(value) orelse return;
+    config.bindings[@backingInt(action)] = parseBinding(value) orelse return;
 }
 
 /// Named keys return static strings; ordinary bytes are written by value,
@@ -714,7 +706,7 @@ test "action registry owns config names, defaults, and help bindings" {
     // There is no hand-maintained string-to-field table: every enum member is
     // accepted by the parser through its registry-owned config name.
     inline for (0..Action.count) |index| {
-        const action: Action = @enumFromInt(index);
+        const action: Action = @fromBackingInt(@intCast(index));
         const line = try std.fmt.bufPrint(&buffer, "bind-{s} = Z", .{action.configName()});
         parseLine(&configured, line);
         try std.testing.expect(configured.matches(action, 'Z'));
@@ -727,7 +719,7 @@ test "default config file agrees with the action registry" {
     var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
     while (lines.next()) |line| parseLine(&parsed, line);
     inline for (0..Action.count) |index| {
-        const action: Action = @enumFromInt(index);
+        const action: Action = @fromBackingInt(@intCast(index));
         try std.testing.expectEqualDeep(action.defaultBinding(), parsed.binding(action));
     }
 }

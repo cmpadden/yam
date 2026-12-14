@@ -150,7 +150,7 @@ pub const Event = struct {
         bytes: usize,
         pub const SplitDirection = enum { horizontal, vertical };
         pub const Name = struct {
-            bytes: [63]u8 = [_]u8{0} ** 63,
+            bytes: [63]u8 = @splat(0),
             length: u8 = 0,
             pub fn fromSlice(value: []const u8) Name {
                 var name: Name = .{};

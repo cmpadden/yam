@@ -25,6 +25,17 @@ static YamColor color_from_style(GhosttyStyleColor color) {
   return result;
 }
 
+static YamUnderline underline_from_style(GhosttyStyle style) {
+  switch (GHOSTTY_STYLE_UNDERLINE(style)) {
+    case GHOSTTY_SGR_UNDERLINE_SINGLE: return YAM_UNDERLINE_SINGLE;
+    case GHOSTTY_SGR_UNDERLINE_DOUBLE: return YAM_UNDERLINE_DOUBLE;
+    case GHOSTTY_SGR_UNDERLINE_CURLY: return YAM_UNDERLINE_CURLY;
+    case GHOSTTY_SGR_UNDERLINE_DOTTED: return YAM_UNDERLINE_DOTTED;
+    case GHOSTTY_SGR_UNDERLINE_DASHED: return YAM_UNDERLINE_DASHED;
+    default: return YAM_UNDERLINE_NONE;
+  }
+}
+
 YamVtRenderCache *yam_vt_render_cache_new(void) {
   YamVtRenderCache *cache = calloc(1, sizeof(*cache));
   if (!cache) return NULL;
@@ -43,6 +54,13 @@ void yam_vt_render_cache_free(YamVtRenderCache *cache) {
   ghostty_render_state_row_iterator_free(cache->iterator);
   ghostty_render_state_free(cache->state);
   free(cache);
+}
+
+bool yam_vt_render_cache_mark_full_dirty(YamVtRenderCache *cache) {
+  if (!cache || !cache->state) return false;
+  const GhosttyRenderStateDirty dirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+  return ghostty_render_state_set(cache->state, GHOSTTY_RENDER_STATE_OPT_DIRTY,
+                                  &dirty) == GHOSTTY_SUCCESS;
 }
 
 static bool cache_iterator(YamVtRenderCache *cache) {
@@ -114,14 +132,19 @@ bool yam_vt_snapshot_dirty(YamVtRenderCache *cache, uint16_t columns,
       cell->grapheme_len = (uint32_t)grapheme.len;
       snapshot->grapheme_len += grapheme.len;
 
-      GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
+      GhosttyStyle style = {0};
       (void)ghostty_render_state_row_cells_get(cache->cells,
           GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
       cell->foreground = color_from_style(style.fg_color);
       cell->background = color_from_style(style.bg_color);
-      cell->bold = style.bold; cell->dim = style.faint; cell->italic = style.italic;
-      cell->underline = style.underline != 0; cell->inverse = style.inverse;
-      cell->invisible = style.invisible; cell->strikethrough = style.strikethrough;
+      cell->underline_color = color_from_style(style.underline_color);
+      cell->bold = (style.flags & GHOSTTY_STYLE_FLAG_BOLD) != 0;
+      cell->dim = (style.flags & GHOSTTY_STYLE_FLAG_FAINT) != 0;
+      cell->italic = (style.flags & GHOSTTY_STYLE_FLAG_ITALIC) != 0;
+      cell->underline = underline_from_style(style);
+      cell->inverse = (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) != 0;
+      cell->invisible = (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) != 0;
+      cell->strikethrough = (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0;
       cell->selected = false;
 
       GhosttyCellContentTag content_tag = GHOSTTY_CELL_CONTENT_CODEPOINT;

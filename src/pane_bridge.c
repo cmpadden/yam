@@ -178,12 +178,21 @@ YamPane *yam_pane_create(const char *shell, const char *command,
     yam_pane_destroy(pane);
     return NULL;
   }
-  // Keep a useful but bounded history by default. This can become a user
-  // setting without changing pane or viewport ownership.
+  // Keep a useful, memory- and line-bounded history by default, and retain
+  // replay-safe VT continuation bytes so terminal snapshots preserve unfinished
+  // escape sequences and UTF-8 clusters.
   const size_t scrollback_lines = 10000;
+  const size_t scrollback_bytes = 16 * 1024 * 1024;
+  const size_t continuation_bytes = 64 * 1024;
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
                             &scrollback_lines);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                            &scrollback_bytes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                            &continuation_bytes);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_USERDATA,
                             pane);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
@@ -254,13 +263,10 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
   const struct winsize size = {.ws_col = columns, .ws_row = rows};
   if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
     return false;
-  // Pane frames are recreated at their new dimensions. A terminal reflow does
-  // not promise that libghostty will report every visible row as dirty, so a
-  // retained render cache could repopulate that new frame only partially.
-  // Recreate it to force a complete snapshot on the next composition.
-  yam_vt_render_cache_free(pane->render_cache);
-  pane->render_cache = yam_vt_render_cache_new();
-  if (!pane->render_cache)
+  // Pane frames are recreated at their new dimensions. Mark the retained
+  // render state fully dirty so the next composition repopulates every row
+  // without reallocating the render cache.
+  if (!yam_vt_render_cache_mark_full_dirty(pane->render_cache))
     return false;
   // TIOCSWINSZ notifies the slave's foreground process group. Do not signal
   // the original forkpty child ourselves: it may no longer be foreground.
@@ -300,7 +306,7 @@ uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {
   ghostty_terminal_scroll_viewport(
       pane->terminal,
       (GhosttyTerminalScrollViewport){
-          .tag = GHOSTTY_SCROLL_VIEWPORT_ROW,
+          .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
           .value.row = (size_t)target,
       });
   return target;
@@ -309,7 +315,7 @@ uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {
 bool yam_pane_codepoint(const YamPane *pane, uint16_t x, uint16_t y,
                         uint32_t *codepoint) {
   if (!pane || !pane->terminal || !codepoint) return false;
-  GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef ref = {0};
   const GhosttyPoint point = {
       .tag = GHOSTTY_POINT_TAG_VIEWPORT,
       .value.coordinate = {.x = x, .y = y},
@@ -326,12 +332,12 @@ bool yam_pane_codepoint(const YamPane *pane, uint16_t x, uint16_t y,
 bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
                         uint16_t cursor_x, uint16_t cursor_y, bool rectangle) {
   if (!pane || !pane->terminal) return false;
-  GhosttyGridRef anchor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  GhosttyGridRef cursor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef anchor = {0};
+  GhosttyGridRef cursor = {0};
   // Once installed, Ghostty owns tracked selection endpoints. Read a fresh
   // anchor snapshot before replacing the selection so scrolling or incoming
   // PTY output cannot turn yam's old viewport coordinates into a new anchor.
-  GhosttySelection existing = GHOSTTY_INIT_SIZED(GhosttySelection);
+  GhosttySelection existing = {0};
   const bool has_existing = ghostty_terminal_get(
       pane->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &existing) == GHOSTTY_SUCCESS;
   const GhosttyPoint anchor_point = {
@@ -346,10 +352,11 @@ bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
        ghostty_terminal_grid_ref(pane->terminal, anchor_point, &anchor) != GHOSTTY_SUCCESS) ||
       ghostty_terminal_grid_ref(pane->terminal, cursor_point, &cursor) != GHOSTTY_SUCCESS)
     return false;
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
-  selection.start = has_existing ? existing.start : anchor;
-  selection.end = cursor;
-  selection.rectangle = rectangle;
+  GhosttySelection selection = {
+      .start = has_existing ? existing.start : anchor,
+      .end = cursor,
+      .rectangle = rectangle,
+  };
   return ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION,
                               &selection) == GHOSTTY_SUCCESS;
 }
@@ -364,16 +371,30 @@ bool yam_pane_selection_copy_alloc(YamPane *pane, bool linewise,
   if (!pane || !pane->terminal || !bytes || !length) return false;
   *bytes = NULL;
   *length = 0;
-  const GhosttyTerminalSelectionFormatOptions options = {
-      .size = sizeof(options),
-      .emit = GHOSTTY_FORMATTER_FORMAT_PLAIN,
-      .unwrap = true,
-      .trim = true,
-      .selection = NULL,
-  };
-  if (ghostty_terminal_selection_format_alloc(pane->terminal, NULL, options,
-                                              bytes, length) != GHOSTTY_SUCCESS)
+  GhosttySelection selection = {0};
+  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_SELECTION,
+                           &selection) != GHOSTTY_SUCCESS)
     return false;
+  GhosttyFormatter formatter = NULL;
+  if (ghostty_formatter_terminal_new(NULL, &formatter, pane->terminal) !=
+      GHOSTTY_SUCCESS)
+    return false;
+  const GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+  const bool unwrap = true;
+  const bool trim = true;
+  const bool ok =
+      ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EMIT, &emit) ==
+          GHOSTTY_SUCCESS &&
+      ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap) ==
+          GHOSTTY_SUCCESS &&
+      ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_TRIM, &trim) ==
+          GHOSTTY_SUCCESS &&
+      ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_SELECTION,
+                            &selection) == GHOSTTY_SUCCESS &&
+      ghostty_formatter_format_alloc(formatter, NULL, bytes, length) ==
+          GHOSTTY_SUCCESS;
+  ghostty_formatter_free(formatter);
+  if (!ok) return false;
 
   // Ghostty intentionally omits pending blank rows at the end of formatted
   // output. A linewise yank must retain that final selected row, including
@@ -412,7 +433,8 @@ void yam_pane_scroll_bottom(YamPane *pane) {
     return;
   ghostty_terminal_scroll_viewport(
       pane->terminal,
-      (GhosttyTerminalScrollViewport){.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM});
+      (GhosttyTerminalScrollViewport){
+          .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM});
 }
 
 bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,

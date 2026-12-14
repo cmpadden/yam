@@ -27,6 +27,15 @@ typedef enum {
   YAM_CELL_WIDE_TAIL,
 } YamCellKind;
 
+typedef enum {
+  YAM_UNDERLINE_NONE = 0,
+  YAM_UNDERLINE_SINGLE = 1,
+  YAM_UNDERLINE_DOUBLE = 2,
+  YAM_UNDERLINE_CURLY = 3,
+  YAM_UNDERLINE_DOTTED = 4,
+  YAM_UNDERLINE_DASHED = 5,
+} YamUnderline;
+
 typedef struct {
   // Offset and byte length into YamVtSnapshot.grapheme_bytes. This is UTF-8
   // and may represent an arbitrary-length combining/ZWJ grapheme cluster.
@@ -35,10 +44,11 @@ typedef struct {
   YamCellKind kind;
   YamColor foreground;
   YamColor background;
+  YamColor underline_color;
   bool bold;
   bool dim;
   bool italic;
-  bool underline;
+  YamUnderline underline;
   bool inverse;
   bool invisible;
   bool strikethrough;
@@ -64,6 +74,9 @@ typedef struct YamVtRenderCache YamVtRenderCache;
 /// across updates and owns all libghostty render-state helper objects.
 YamVtRenderCache *yam_vt_render_cache_new(void);
 void yam_vt_render_cache_free(YamVtRenderCache *cache);
+/// Force the next snapshot to treat every visible row as dirty without
+/// reallocating the render cache.
+bool yam_vt_render_cache_mark_full_dirty(YamVtRenderCache *cache);
 
 /// Update the cache from `terminal`, then return the grapheme capacity needed
 /// for only dirty rows. SIZE_MAX indicates an API/error condition.

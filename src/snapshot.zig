@@ -1,10 +1,7 @@
 const std = @import("std");
 const frame = @import("frame.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("vt_snapshot.h");
-});
+const c = @import("c");
 
 /// Reusable extraction storage owned by a pane. Snapshotting is on the render
 /// hot path, so allocating three buffers for every pane on every frame creates
@@ -63,10 +60,11 @@ pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *fr
             try pane_frame.set(x, y, scratch.graphemes.items[start..end], if (source.kind == c.YAM_CELL_WIDE_TAIL) .wide_tail else .text, .{
                 .foreground = color(source.foreground),
                 .background = color(source.background),
+                .underline_color = color(source.underline_color),
                 .bold = source.bold,
                 .dim = source.dim,
                 .italic = source.italic,
-                .underline = if (source.underline) .single else .none,
+                .underline = underline(source.underline),
                 .invisible = source.invisible,
                 .strikethrough = source.strikethrough,
                 .inverse = source.inverse != source.selected,
@@ -76,6 +74,17 @@ pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *fr
     return changed;
 }
 
+fn underline(value: c.YamUnderline) frame.Underline {
+    return switch (value) {
+        c.YAM_UNDERLINE_SINGLE => .single,
+        c.YAM_UNDERLINE_DOUBLE => .double,
+        c.YAM_UNDERLINE_CURLY => .curly,
+        c.YAM_UNDERLINE_DOTTED => .dotted,
+        c.YAM_UNDERLINE_DASHED => .dashed,
+        else => .none,
+    };
+}
+
 fn color(value: c.YamColor) frame.Color {
     if (value.tag == c.YAM_COLOR_PALETTE) {
         if (value.palette < 16) return .{ .ansi = @intCast(value.palette) };
@@ -83,4 +92,26 @@ fn color(value: c.YamColor) frame.Color {
     }
     if (value.tag == c.YAM_COLOR_RGB) return .{ .rgb = .{ .r = value.r, .g = value.g, .b = value.b } };
     return .default;
+}
+
+test "snapshot preserves styled underline variants and underline color" {
+    var terminal: c.GhosttyTerminal = null;
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_new(null, &terminal, 16, 2));
+    defer c.ghostty_terminal_free(terminal);
+    const cache = c.yam_vt_render_cache_new() orelse return error.CacheInitFailed;
+    defer c.yam_vt_render_cache_free(cache);
+
+    const vt = "\x1b[4:3;58:5:14mA\x1b[4:2;58:2:1:2:3mB\x1b[0m";
+    c.ghostty_terminal_vt_write(terminal, vt.ptr, vt.len);
+
+    var pane_frame = try frame.Frame.init(std.testing.allocator, 16, 2);
+    defer pane_frame.deinit();
+    var scratch: Scratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), @ptrCast(cache), &pane_frame, &scratch, null, 0));
+    try std.testing.expectEqual(frame.Underline.curly, pane_frame.cell(0, 0).style.underline);
+    try std.testing.expectEqual(frame.Color{ .ansi = 14 }, pane_frame.cell(0, 0).style.underline_color);
+    try std.testing.expectEqual(frame.Underline.double, pane_frame.cell(1, 0).style.underline);
+    try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }, pane_frame.cell(1, 0).style.underline_color);
 }

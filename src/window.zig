@@ -104,7 +104,7 @@ pub const Pane = struct {
 test "pane input queues have a hard bound and preserve accepted byte order" {
     var pane: Pane = .{};
     defer pane.deinit();
-    try pane.queueInput(&([_]u8{'x'} ** Pane.max_input_bytes));
+    try pane.queueInput(&@as([Pane.max_input_bytes]u8, @splat('x')));
     try std.testing.expectError(error.PaneInputBackpressure, pane.queueInput("y"));
     try std.testing.expectEqual(@as(usize, Pane.max_input_bytes), pane.pending_input.items.len);
     pane.input_start = Pane.max_input_bytes - 1;
@@ -116,7 +116,7 @@ pub const NameMax = 64;
 
 pub const Window = struct {
     allocator: std.mem.Allocator,
-    name: [NameMax]u8 = [_]u8{0} ** NameMax,
+    name: [NameMax]u8 = @splat(0),
     tree: layout.Tree,
     panes: std.AutoHashMapUnmanaged(PaneId, Pane) = .empty,
     focused_pane: ?PaneId = null,

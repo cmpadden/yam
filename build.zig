@@ -1,15 +1,52 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const translate_c = @import("translate_c");
 const package_version = @import("build.zig.zon").version;
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const version = b.option([]const u8, "version", "Version string embedded in yam") orelse package_version;
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
-    const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize });
-    const libc_file = appleSdkLibcFile(b, target, ghostty);
+    const ghostty = b.dependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+        .@"vt-features" = "-kitty_graphics,-glyph_protocol,-color",
+    });
+    const ghostty_vt = ghostty.artifact("ghostty-vt-static");
+
+    const c_headers = [_]translate_c.Options.IncludeFile{
+        .{ .path = "errno.h", .type = .system },
+        .{ .path = "fcntl.h", .type = .system },
+        .{ .path = "poll.h", .type = .system },
+        .{ .path = "stdio.h", .type = .system },
+        .{ .path = "stdlib.h", .type = .system },
+        .{ .path = "sys/ioctl.h", .type = .system },
+        .{ .path = "sys/stat.h", .type = .system },
+        .{ .path = "termios.h", .type = .system },
+        .{ .path = "time.h", .type = .system },
+        .{ .path = "unistd.h", .type = .system },
+        .{ .path = "ghostty/vt.h", .type = .system },
+        .{ .path = "pane_bridge.h", .type = .user },
+        .{ .path = "transport_bridge.h", .type = .user },
+        .{ .path = "vt_snapshot.h", .type = .user },
+    };
+    const c_mod = (try translate_c.init(b, .{
+        .source = .{ .includes = .{ .generated_name = "yam_c.h", .files = &c_headers } },
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .include_paths = &.{ b.path("src"), ghostty.path("include") },
+        .extra_args = &.{ "-D_FORTIFY_SOURCE=0", "-DGHOSTTY_STATIC" },
+    })).mod;
+    const c_mod_release_fast = (try translate_c.init(b, .{
+        .source = .{ .includes = .{ .generated_name = "yam_c_bench.h", .files = &c_headers } },
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .include_paths = &.{ b.path("src"), ghostty.path("include") },
+        .extra_args = &.{ "-D_FORTIFY_SOURCE=0", "-DGHOSTTY_STATIC" },
+    })).mod;
 
     const yam = b.addExecutable(.{
         .name = "yam",
@@ -21,6 +58,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     yam.root_module.addOptions("build_options", build_options);
+    yam.root_module.addImport("c", c_mod);
     yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
@@ -28,13 +66,12 @@ pub fn build(b: *std.Build) void {
     yam.root_module.addIncludePath(b.path("src"));
     yam.root_module.addIncludePath(ghostty.path("include"));
     yam.root_module.addCMacro("GHOSTTY_STATIC", "");
-    yam.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
-    if (libc_file) |file| yam.setLibCFile(file);
+    yam.root_module.linkLibrary(ghostty_vt);
     b.installArtifact(yam);
 
     const run = b.addRunArtifact(yam);
     run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     const run_step = b.step("run", "Run yam");
     run_step.dependOn(&run.step);
 
@@ -49,6 +86,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    benchmark.root_module.addImport("c", c_mod_release_fast);
     benchmark.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
@@ -56,8 +94,7 @@ pub fn build(b: *std.Build) void {
     benchmark.root_module.addIncludePath(b.path("src"));
     benchmark.root_module.addIncludePath(ghostty.path("include"));
     benchmark.root_module.addCMacro("GHOSTTY_STATIC", "");
-    benchmark.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
-    if (libc_file) |file| benchmark.setLibCFile(file);
+    benchmark.root_module.linkLibrary(ghostty_vt);
     const run_benchmark = b.addRunArtifact(benchmark);
     const benchmark_step = b.step("benchmark", "Run common-path performance benchmarks");
     benchmark_step.dependOn(&run_benchmark.step);
@@ -71,6 +108,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     frame_tests.root_module.addOptions("build_options", build_options);
+    frame_tests.root_module.addImport("c", c_mod);
     frame_tests.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
@@ -79,8 +117,7 @@ pub fn build(b: *std.Build) void {
     frame_tests.root_module.addIncludePath(ghostty.path("include"));
     frame_tests.root_module.addCMacro("GHOSTTY_STATIC", "");
     frame_tests.root_module.addCMacro("YAM_TESTING", "1");
-    frame_tests.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
-    if (libc_file) |file| frame_tests.setLibCFile(file);
+    frame_tests.root_module.linkLibrary(ghostty_vt);
     // Separate process fixture uses production storage paths and never forks
     // from the multithreaded unit-test runner. Python supplies SIGKILL/reaping.
     const crash_fixture = b.addExecutable(.{
@@ -92,6 +129,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    crash_fixture.root_module.addImport("c", c_mod);
     crash_fixture.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
@@ -100,8 +138,7 @@ pub fn build(b: *std.Build) void {
     crash_fixture.root_module.addIncludePath(ghostty.path("include"));
     crash_fixture.root_module.addCMacro("GHOSTTY_STATIC", "");
     crash_fixture.root_module.addCMacro("YAM_CRASH_TEST", "1");
-    crash_fixture.root_module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
-    if (libc_file) |file| crash_fixture.setLibCFile(file);
+    crash_fixture.root_module.linkLibrary(ghostty_vt);
     const crash_run = b.addSystemCommand(&.{"python3"});
     crash_run.addFileArg(b.path("scripts/durable-crash.py"));
     crash_run.addArtifactArg(crash_fixture);
@@ -112,27 +149,4 @@ pub fn build(b: *std.Build) void {
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_frame_tests.step);
-}
-
-/// Zig 0.16's bundled float.h lacks the Xcode 27 protocol for requesting
-/// INFINITY and NAN. Use Ghostty's compatibility math.h as the libc include
-/// directory, matching Ghostty's own Apple SDK configuration.
-fn appleSdkLibcFile(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    ghostty: *std.Build.Dependency,
-) ?std.Build.LazyPath {
-    if (builtin.os.tag != .macos or !target.result.os.tag.isDarwin()) return null;
-
-    var libc = std.zig.LibCInstallation.findNative(b.allocator, b.graph.io, .{
-        .environ_map = &b.graph.environ_map,
-        .target = &target.result,
-        .verbose = false,
-    }) catch @panic("unable to find the Apple SDK");
-    libc.include_dir = ghostty.path("pkg/apple-sdk/include").getPath(b);
-
-    var stream: std.Io.Writer.Allocating = .init(b.allocator);
-    defer stream.deinit();
-    libc.render(&stream.writer) catch @panic("unable to render Apple libc configuration");
-    return b.addWriteFiles().add("libc.txt", stream.written());
 }

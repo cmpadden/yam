@@ -49,15 +49,15 @@ pub fn validate(receipt: Receipt) !void {
 test "receipt eviction rejects old witnesses rather than repeating expired requests" {
     var cache: Cache = .{};
     for (0..max_receipts + 1) |index| {
-        var id = [_]u8{0} ** 16;
+        var id: [16]u8 = @splat(0);
         std.mem.writeInt(u64, id[0..8], index + 1, .little);
-        const receipt: Receipt = .{ .request = .{ .id = id, .base_sequence = index + 1 }, .digest = [_]u8{1} ** 32, .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } };
+        const receipt: Receipt = .{ .request = .{ .id = id, .base_sequence = index + 1 }, .digest = @splat(1), .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } };
         try cache.remember(receipt, index + 1);
     }
-    var old_id = [_]u8{0} ** 16;
+    var old_id: [16]u8 = @splat(0);
     old_id[0] = 1;
-    try std.testing.expectError(error.RequestExpired, cache.lookup(.{ .id = old_id, .base_sequence = 1 }, [_]u8{1} ** 32));
+    try std.testing.expectError(error.RequestExpired, cache.lookup(.{ .id = old_id, .base_sequence = 1 }, @splat(1)));
     old_id[0] = 2;
-    try std.testing.expect((try cache.lookup(.{ .id = old_id, .base_sequence = 2 }, [_]u8{1} ** 32)) != null);
-    try std.testing.expectError(error.RequestConflict, cache.lookup(.{ .id = old_id, .base_sequence = 2 }, [_]u8{2} ** 32));
+    try std.testing.expect((try cache.lookup(.{ .id = old_id, .base_sequence = 2 }, @splat(1))) != null);
+    try std.testing.expectError(error.RequestConflict, cache.lookup(.{ .id = old_id, .base_sequence = 2 }, @splat(2)));
 }

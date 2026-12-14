@@ -7,10 +7,7 @@ pub const Event = codec.Event;
 const formatDetail = codec.formatDetail;
 pub const max_retained_events = 512;
 const receipts = @import("request_receipt.zig");
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("time.h");
-});
+const c = @import("c");
 
 /// The session server is the sole writer. The codec owns the event vocabulary
 /// and both versions of its wire representation; storage owns only file I/O.
@@ -365,21 +362,21 @@ test "durable receipt cache reconstructs conflicts and expiry from retained hist
     defer log.deinit();
     try log.enableDurability(paths.eventsPath());
     for (0..receipts.max_receipts + 1) |index| {
-        var id = [_]u8{0} ** 16;
+        var id: [16]u8 = @splat(0);
         std.mem.writeInt(u64, id[0..8], index + 1, .little);
-        try log.beginRequest(.{ .request = .{ .id = id, .base_sequence = log.next_sequence }, .digest = [_]u8{1} ** 32, .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } });
+        try log.beginRequest(.{ .request = .{ .id = id, .base_sequence = log.next_sequence }, .digest = @splat(1), .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } });
         try log.finishRequest();
     }
     var resumed = Log.init(std.testing.allocator);
     defer resumed.deinit();
     try resumed.resumeDurability(paths.eventsPath());
     try std.testing.expectEqual(log.requests.floor, resumed.requests.floor);
-    var old = [_]u8{0} ** 16;
+    var old: [16]u8 = @splat(0);
     old[0] = 1;
-    try std.testing.expectError(error.RequestExpired, resumed.requests.lookup(.{ .id = old, .base_sequence = 1 }, [_]u8{1} ** 32));
+    try std.testing.expectError(error.RequestExpired, resumed.requests.lookup(.{ .id = old, .base_sequence = 1 }, @splat(1)));
     old[0] = 2;
-    try std.testing.expect((try resumed.requests.lookup(.{ .id = old, .base_sequence = 2 }, [_]u8{1} ** 32)) != null);
-    try std.testing.expectError(error.RequestConflict, resumed.requests.lookup(.{ .id = old, .base_sequence = 2 }, [_]u8{2} ** 32));
+    try std.testing.expect((try resumed.requests.lookup(.{ .id = old, .base_sequence = 2 }, @splat(1))) != null);
+    try std.testing.expectError(error.RequestConflict, resumed.requests.lookup(.{ .id = old, .base_sequence = 2 }, @splat(2)));
 }
 
 test "new writers never overwrite retained history or checkpoint uncertain writes" {

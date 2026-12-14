@@ -1,8 +1,8 @@
 [submodule "deps/ghostty"]
 	path = deps/ghostty
 	url = https://github.com/ghostty-org/ghostty.git
-	# Pinned to a specific main commit rather than a release tag: the latest
-	# release (v1.3.1) predates Zig 0.16 build-API changes and cannot build
-	# under minimum_zig_version. Bump deliberately; `git submodule status`
-	# shows the exact pin. Never track a moving ref (e.g. `tip`) here.
+	# Pinned to an official libghostty-vt release tag (currently vt-1.1.0),
+	# which provides a stable 1.x C ABI and requires Zig 0.17+. Bump
+	# deliberately; `git submodule status` shows the exact pin. Never track
+	# a moving ref (e.g. `tip`) here.
 	branch = main

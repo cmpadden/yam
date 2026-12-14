@@ -4,17 +4,14 @@ const layout = @import("layout.zig");
 const session_mod = @import("session.zig");
 const window_mod = @import("window.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("time.h");
-});
+const c = @import("c");
 
 const MaxNodes = layout.max_nodes;
 const LegacyHeader = "yam-checkpoint-v1";
 const Header = "yam-checkpoint-v2";
 
 pub const Summary = struct {
-    name: [63]u8 = [_]u8{0} ** 63,
+    name: [63]u8 = @splat(0),
     name_len: u8 = 0,
     windows: usize = 0,
     snapshotted_at: i64 = 0,
@@ -105,7 +102,7 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
     var result = Decoded{ .summary = try decodeHeader(&lines) };
     errdefer deinitDecoded(&result, allocator);
     result.active = try parseInt(session_mod.WindowId, try field(lines.next() orelse return error.InvalidCheckpoint, "active", 1));
-    var seen_window_ids = [_]bool{false} ** session_mod.MaxWindows;
+    var seen_window_ids: [session_mod.MaxWindows]bool = @splat(false);
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (!std.mem.startsWith(u8, line, "window\t")) return error.InvalidCheckpoint;
