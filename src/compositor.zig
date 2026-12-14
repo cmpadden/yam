@@ -108,6 +108,8 @@ pub const SessionDetailsView = struct {
     active_name: []const u8,
     window_count: usize,
     pane_count: usize,
+    terminal_memory_bytes: u64 = 0,
+    compressed_pages: u64 = 0,
     bindings: []const BindingHint = &.{},
     diagnostics: ?DiagnosticsView = null,
 };
@@ -120,6 +122,10 @@ pub const ScrollStatus = struct {
     /// Pane-local logical copy cursor. It is painted by yam, so it remains
     /// visible while the application's physical cursor is hidden.
     cursor: ?CopyCursor = null,
+    search_query: ?[]const u8 = null,
+    search_editing: bool = false,
+    search_matches: usize = 0,
+    search_selected: ?usize = null,
 };
 
 /// Every mux overlay supplies the same small contract: identify the rows it
@@ -193,8 +199,19 @@ pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
             }
         }
     }
-    var buffer: [112]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G, q to exit]", .{ status.offset, status.maximum });
+    var buffer: [192]u8 = undefined;
+    const text = if (status.search_editing)
+        try std.fmt.bufPrint(&buffer, "/{s}  [{d} matches, Enter confirm, Esc cancel]", .{ status.search_query orelse "", status.search_matches })
+    else if (status.search_query) |query|
+        if (query.len != 0)
+            if (status.search_selected) |idx|
+                try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  /{s} ({d}/{d})  [n/N w o [] y q]", .{ status.offset, status.maximum, query, idx + 1, status.search_matches })
+            else
+                try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  /{s} ({d})  [n/N w o [] y q]", .{ status.offset, status.maximum, query, status.search_matches })
+        else
+            try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G / w o [] y q]", .{ status.offset, status.maximum })
+    else
+        try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G / w o [] y q]", .{ status.offset, status.maximum });
     const y = desired.height - 1;
     const prompt_style = frame.Style{ .inverse = true };
     for (0..desired.width) |x| desired.setBlank(x, y, prompt_style);
@@ -251,13 +268,21 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
 
     var active: [128]u8 = undefined;
     var counts: [128]u8 = undefined;
+    var memory_buf: [128]u8 = undefined;
     var diagnostics: [160]u8 = undefined;
     const active_line = try std.fmt.bufPrint(&active, "Active window: {d}  {s}", .{ view.active_window, view.active_name });
     const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}  Panes in active window: {d}", .{ view.window_count, view.pane_count });
+    const memory_line: ?[]const u8 = if (view.terminal_memory_bytes != 0)
+        if (view.compressed_pages != 0)
+            try std.fmt.bufPrint(&memory_buf, "Terminal memory: {d} KiB ({d} compressed pages)", .{ (view.terminal_memory_bytes + 1023) / 1024, view.compressed_pages })
+        else
+            try std.fmt.bufPrint(&memory_buf, "Terminal memory: {d} KiB", .{(view.terminal_memory_bytes + 1023) / 1024})
+    else
+        null;
     const diagnostics_line: ?[]const u8 = if (view.diagnostics) |value| try formatDiagnostics(value, &diagnostics) else null;
     const heading_style = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
     const Line = struct { text: []const u8, heading: bool = false };
-    var lines: [13]Line = undefined;
+    var lines: [14]Line = undefined;
     var line_count: usize = 0;
     for ([_]Line{
         .{ .text = "Session details", .heading = true },
@@ -265,6 +290,10 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         .{ .text = count_line },
     }) |line| {
         lines[line_count] = line;
+        line_count += 1;
+    }
+    if (memory_line) |line| {
+        lines[line_count] = .{ .text = line };
         line_count += 1;
     }
     if (diagnostics_line) |line| {

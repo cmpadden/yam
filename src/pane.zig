@@ -6,6 +6,130 @@ const c = @import("c");
 
 pub const CursorShape = snapshot_mod.CursorShape;
 pub const Cursor = snapshot_mod.Cursor;
+pub const Point = struct { x: u16, y: u16 };
+pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
+
+pub const CompressionResult = enum { unsupported, pending, complete };
+
+pub const MemoryUsage = struct {
+    resident_bytes: u64 = 0,
+    compressed_pages: u64 = 0,
+    compression_supported: bool = false,
+};
+
+pub const SearchSummary = struct {
+    total_matches: usize = 0,
+    selected_index: ?usize = null,
+};
+
+/// Durable grid reference owned by copy mode. Tracks its cell through live PTY
+/// output, scrolling, scrollback pruning, and resize without coordinate drift.
+pub const TrackedRef = struct {
+    raw: c.GhosttyTrackedGridRef,
+
+    pub fn trackViewport(handle: Handle, point: Point) !TrackedRef {
+        var gp = std.mem.zeroes(c.GhosttyPoint);
+        gp.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+        gp.value.coordinate = .{ .x = point.x, .y = point.y };
+        var raw: c.GhosttyTrackedGridRef = null;
+        if (c.ghostty_terminal_grid_ref_track(@ptrCast(handle.terminal()), gp, &raw) != c.GHOSTTY_SUCCESS or raw == null) {
+            return error.TrackedRefFailed;
+        }
+        return .{ .raw = raw };
+    }
+
+    pub fn deinit(self: *TrackedRef) void {
+        c.ghostty_tracked_grid_ref_free(self.raw);
+        self.* = undefined;
+    }
+
+    pub fn hasValue(self: TrackedRef) bool {
+        return c.ghostty_tracked_grid_ref_has_value(self.raw);
+    }
+
+    pub fn viewportPoint(self: TrackedRef) ?Point {
+        var coord = std.mem.zeroes(c.GhosttyPointCoordinate);
+        if (c.ghostty_tracked_grid_ref_point(self.raw, c.GHOSTTY_POINT_TAG_VIEWPORT, &coord) != c.GHOSTTY_SUCCESS) return null;
+        if (coord.x > std.math.maxInt(u16) or coord.y > std.math.maxInt(u16)) return null;
+        return .{ .x = @intCast(coord.x), .y = @intCast(coord.y) };
+    }
+
+    pub fn setViewport(self: TrackedRef, handle: Handle, point: Point) !void {
+        var gp = std.mem.zeroes(c.GhosttyPoint);
+        gp.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+        gp.value.coordinate = .{ .x = point.x, .y = point.y };
+        if (c.ghostty_tracked_grid_ref_set(self.raw, @ptrCast(handle.terminal()), gp) != c.GHOSTTY_SUCCESS) {
+            return error.TrackedRefFailed;
+        }
+    }
+
+    pub fn snapshotRef(self: TrackedRef) ?c.GhosttyGridRef {
+        var ref = std.mem.zeroes(c.GhosttyGridRef);
+        if (c.ghostty_tracked_grid_ref_snapshot(self.raw, &ref) != c.GHOSTTY_SUCCESS) return null;
+        return ref;
+    }
+};
+
+/// Incremental scrollback and active-screen search owned by copy mode.
+pub const Search = struct {
+    raw: c.GhosttySearch,
+
+    pub fn init(handle: Handle) !Search {
+        var raw: c.GhosttySearch = null;
+        if (c.ghostty_search_new(null, &raw, @ptrCast(handle.terminal())) != c.GHOSTTY_SUCCESS or raw == null) {
+            return error.SearchInitFailed;
+        }
+        var scroll_policy: c.GhosttySearchScroll = c.GHOSTTY_SEARCH_SCROLL_IF_NEEDED;
+        _ = c.ghostty_search_set(raw, c.GHOSTTY_SEARCH_OPT_SELECT_SCROLL, &scroll_policy);
+        return .{ .raw = raw };
+    }
+
+    pub fn deinit(self: *Search) void {
+        c.ghostty_search_free(self.raw);
+        self.* = undefined;
+    }
+
+    pub fn setNeedle(self: *Search, needle: []const u8) !void {
+        if (needle.len == 0) {
+            if (c.ghostty_search_set(self.raw, c.GHOSTTY_SEARCH_OPT_NEEDLE, null) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+            return;
+        }
+        var str = c.GhosttyString{ .ptr = needle.ptr, .len = needle.len };
+        if (c.ghostty_search_set(self.raw, c.GHOSTTY_SEARCH_OPT_NEEDLE, &str) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+    }
+
+    pub fn run(self: *Search) !void {
+        if (c.ghostty_search_run(self.raw) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+    }
+
+    pub fn selectNext(self: *Search) !bool {
+        const res = c.ghostty_search_select_next(self.raw);
+        if (res == c.GHOSTTY_SUCCESS) return true;
+        if (res == c.GHOSTTY_NO_VALUE) return false;
+        return error.SearchFailed;
+    }
+
+    pub fn selectPrev(self: *Search) !bool {
+        const res = c.ghostty_search_select_prev(self.raw);
+        if (res == c.GHOSTTY_SUCCESS) return true;
+        if (res == c.GHOSTTY_NO_VALUE) return false;
+        return error.SearchFailed;
+    }
+
+    pub fn summary(self: *const Search) SearchSummary {
+        var total: usize = 0;
+        _ = c.ghostty_search_get(self.raw, c.GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
+        var selected: usize = 0;
+        const has_selected = c.ghostty_search_get(self.raw, c.GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &selected) == c.GHOSTTY_SUCCESS;
+        return .{ .total_matches = total, .selected_index = if (has_selected) selected else null };
+    }
+
+    pub fn selectedMatch(self: *const Search) ?c.GhosttySelection {
+        var sel = std.mem.zeroes(c.GhosttySelection);
+        if (c.ghostty_search_get(self.raw, c.GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &sel) != c.GHOSTTY_SUCCESS) return null;
+        return sel;
+    }
+};
 
 pub const Handle = struct {
     raw: *c.YamPane,
@@ -59,43 +183,220 @@ pub const Handle = struct {
         return self.render_cache.cursor(self.terminal());
     }
 
-    pub fn scroll(self: Handle, rows: i64) u64 {
-        return c.yam_pane_scroll(self.raw, rows);
+    pub fn scroll(self: Handle, rows: isize) u64 {
+        var behavior = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
+        behavior.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
+        behavior.value.delta = rows;
+        _ = c.ghostty_terminal_scroll_viewport(@ptrCast(self.terminal()), behavior);
+        return if (self.scrollbar()) |sb| sb.offset else 0;
+    }
+
+    pub fn scrollTop(self: Handle) u64 {
+        var behavior = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
+        behavior.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+        _ = c.ghostty_terminal_scroll_viewport(@ptrCast(self.terminal()), behavior);
+        return if (self.scrollbar()) |sb| sb.offset else 0;
+    }
+
+    pub fn scrollBottom(self: Handle) void {
+        var behavior = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
+        behavior.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+        _ = c.ghostty_terminal_scroll_viewport(@ptrCast(self.terminal()), behavior);
+    }
+
+    /// Jump across semantic shell prompts (OSC 133). Negative moves backward
+    /// toward older prompts; positive moves forward.
+    pub fn scrollPrompt(self: Handle, delta: isize) u64 {
+        var behavior = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
+        behavior.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT;
+        behavior.value.delta_prompt = delta;
+        _ = c.ghostty_terminal_scroll_viewport(@ptrCast(self.terminal()), behavior);
+        return if (self.scrollbar()) |sb| sb.offset else 0;
     }
 
     pub fn codepoint(self: Handle, x: u16, y: u16) ?u21 {
+        var ref = self.viewportGridRef(.{ .x = x, .y = y }) catch return null;
+        var cell: c.GhosttyCell = 0;
+        if (c.ghostty_grid_ref_cell(&ref, &cell) != c.GHOSTTY_SUCCESS) return null;
         var value: u32 = 0;
-        if (!c.yam_pane_codepoint(self.raw, x, y, &value) or value > std.math.maxInt(u21)) return null;
+        if (c.ghostty_cell_get(cell, c.GHOSTTY_CELL_DATA_CODEPOINT, &value) != c.GHOSTTY_SUCCESS or value > std.math.maxInt(u21)) return null;
         return @intCast(value);
     }
 
     pub fn setSelection(self: Handle, anchor: Point, endpoint: Point, rectangle: bool) !void {
-        if (!c.yam_pane_selection(self.raw, anchor.x, anchor.y, endpoint.x, endpoint.y, rectangle)) return error.SelectionFailed;
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        var existing = std.mem.zeroes(c.GhosttySelection);
+        const has_existing = c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_SELECTION, &existing) == c.GHOSTTY_SUCCESS;
+        var anchor_ref = std.mem.zeroes(c.GhosttyGridRef);
+        if (!has_existing) {
+            var ap = std.mem.zeroes(c.GhosttyPoint);
+            ap.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+            ap.value.coordinate = .{ .x = anchor.x, .y = anchor.y };
+            if (c.ghostty_terminal_grid_ref(term, ap, &anchor_ref) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        }
+        var ep = std.mem.zeroes(c.GhosttyPoint);
+        ep.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+        ep.value.coordinate = .{ .x = endpoint.x, .y = endpoint.y };
+        var end_ref = std.mem.zeroes(c.GhosttyGridRef);
+        if (c.ghostty_terminal_grid_ref(term, ep, &end_ref) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        const selection = c.GhosttySelection{
+            .start = if (has_existing) existing.start else anchor_ref,
+            .end = end_ref,
+            .rectangle = rectangle,
+        };
+        if (c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+    }
+
+    /// Install a selection anchored at a durable tracked reference and ending
+    /// at the given viewport coordinate.
+    pub fn setSelectionTracked(self: Handle, anchor: TrackedRef, endpoint: Point, rectangle: bool) !void {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        const start_ref = anchor.snapshotRef() orelse return error.SelectionFailed;
+        var ep = std.mem.zeroes(c.GhosttyPoint);
+        ep.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+        ep.value.coordinate = .{ .x = endpoint.x, .y = endpoint.y };
+        var end_ref = std.mem.zeroes(c.GhosttyGridRef);
+        if (c.ghostty_terminal_grid_ref(term, ep, &end_ref) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        const selection = c.GhosttySelection{ .start = start_ref, .end = end_ref, .rectangle = rectangle };
+        if (c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+    }
+
+    pub fn installSelection(self: Handle, selection: c.GhosttySelection) !void {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        if (c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+    }
+
+    pub fn selectWord(self: Handle, point: Point) !bool {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        var ref = try self.viewportGridRef(point);
+        var opts = std.mem.zeroes(c.GhosttyTerminalSelectWordOptions);
+        opts.size = @sizeOf(c.GhosttyTerminalSelectWordOptions);
+        opts.ref = ref;
+        var sel = std.mem.zeroes(c.GhosttySelection);
+        const res = c.ghostty_terminal_select_word(term, &opts, &sel);
+        if (res == c.GHOSTTY_NO_VALUE) return false;
+        if (res != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        try self.installSelection(sel);
+        _ = &ref;
+        return true;
+    }
+
+    pub fn selectLine(self: Handle, point: Point) !bool {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        const ref = try self.viewportGridRef(point);
+        var opts = std.mem.zeroes(c.GhosttyTerminalSelectLineOptions);
+        opts.size = @sizeOf(c.GhosttyTerminalSelectLineOptions);
+        opts.ref = ref;
+        var sel = std.mem.zeroes(c.GhosttySelection);
+        const res = c.ghostty_terminal_select_line(term, &opts, &sel);
+        if (res == c.GHOSTTY_NO_VALUE) return false;
+        if (res != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        try self.installSelection(sel);
+        return true;
+    }
+
+    /// Select the entire command output block containing `point` (OSC 133).
+    pub fn selectOutput(self: Handle, point: Point) !bool {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        const ref = try self.viewportGridRef(point);
+        var sel = std.mem.zeroes(c.GhosttySelection);
+        const res = c.ghostty_terminal_select_output(term, &ref, &sel);
+        if (res == c.GHOSTTY_NO_VALUE) return false;
+        if (res != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        try self.installSelection(sel);
+        return true;
+    }
+
+    pub fn selectAll(self: Handle) !bool {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        var sel = std.mem.zeroes(c.GhosttySelection);
+        const res = c.ghostty_terminal_select_all(term, &sel);
+        if (res == c.GHOSTTY_NO_VALUE) return false;
+        if (res != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        try self.installSelection(sel);
+        return true;
+    }
+
+    pub fn hasSelection(self: Handle) bool {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        var sel = std.mem.zeroes(c.GhosttySelection);
+        return c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_SELECTION, &sel) == c.GHOSTTY_SUCCESS;
     }
 
     pub fn clearSelection(self: Handle) void {
-        c.yam_pane_clear_selection(self.raw);
+        _ = c.ghostty_terminal_set(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_OPT_SELECTION, null);
     }
 
     pub fn copySelection(self: Handle, allocator: std.mem.Allocator, linewise: bool) ![]u8 {
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        var selection = std.mem.zeroes(c.GhosttySelection);
+        if (c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_SELECTION, &selection) != c.GHOSTTY_SUCCESS) {
+            return error.SelectionCopyFailed;
+        }
+        var formatter: c.GhosttyFormatter = null;
+        if (c.ghostty_formatter_terminal_new(null, &formatter, term) != c.GHOSTTY_SUCCESS or formatter == null) {
+            return error.SelectionCopyFailed;
+        }
+        defer c.ghostty_formatter_free(formatter);
+        var emit: c.GhosttyFormatterFormat = c.GHOSTTY_FORMATTER_FORMAT_PLAIN;
+        var unwrap: bool = true;
+        var trim: bool = true;
+        if (c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_EMIT, &emit) != c.GHOSTTY_SUCCESS or
+            c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap) != c.GHOSTTY_SUCCESS or
+            c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_TRIM, &trim) != c.GHOSTTY_SUCCESS or
+            c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
+        {
+            return error.SelectionCopyFailed;
+        }
         var bytes: ?[*]u8 = null;
         var length: usize = 0;
-        if (!c.yam_pane_selection_copy_alloc(self.raw, linewise, &bytes, &length)) return error.SelectionCopyFailed;
-        defer if (bytes) |value| c.yam_pane_bytes_free(value, length);
-        if (length == 0) return allocator.alloc(u8, 0);
-        return allocator.dupe(u8, bytes.?[0..length]);
-    }
-
-    pub fn scrollBottom(self: Handle) void {
-        c.yam_pane_scroll_bottom(self.raw);
+        if (c.ghostty_formatter_format_alloc(formatter, null, @ptrCast(&bytes), &length) != c.GHOSTTY_SUCCESS) {
+            return error.SelectionCopyFailed;
+        }
+        defer if (bytes) |value| c.ghostty_free(null, value, length);
+        const append_newline = linewise and (length == 0 or bytes.?[length - 1] != '\n');
+        const out_len = length + @intFromBool(append_newline);
+        const out = try allocator.alloc(u8, out_len);
+        if (length != 0) @memcpy(out[0..length], bytes.?[0..length]);
+        if (append_newline) out[length] = '\n';
+        return out;
     }
 
     pub fn scrollbar(self: Handle) ?Scrollbar {
-        var total: u64 = 0;
-        var offset: u64 = 0;
-        var visible_rows: u64 = 0;
-        if (!c.yam_pane_scrollbar(self.raw, &total, &offset, &visible_rows)) return null;
-        return .{ .total = total, .offset = offset, .visible_rows = visible_rows };
+        var raw = std.mem.zeroes(c.GhosttyTerminalScrollbar);
+        if (c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &raw) != c.GHOSTTY_SUCCESS) return null;
+        return .{ .total = raw.total, .offset = raw.offset, .visible_rows = raw.len };
+    }
+
+    pub fn compressionActivity(self: Handle) u64 {
+        var token: u64 = 0;
+        _ = c.ghostty_terminal_compression_activity(@ptrCast(self.terminal()), &token);
+        return token;
+    }
+
+    /// Perform one bounded incremental scrollback compression step suitable
+    /// for an idle event-loop tick.
+    pub fn compressIncremental(self: Handle) CompressionResult {
+        var out: c.GhosttyTerminalCompressionResult = c.GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
+        if (c.ghostty_terminal_compress(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL, &out) != c.GHOSTTY_SUCCESS) {
+            return .unsupported;
+        }
+        return switch (out) {
+            c.GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING => .pending,
+            c.GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE => .complete,
+            else => .unsupported,
+        };
+    }
+
+    pub fn memoryUsage(self: Handle) ?MemoryUsage {
+        var raw = std.mem.zeroes(c.GhosttyTerminalMemoryUsage);
+        raw.size = @sizeOf(c.GhosttyTerminalMemoryUsage);
+        if (c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, &raw) != c.GHOSTTY_SUCCESS) return null;
+        return .{
+            .resident_bytes = raw.primary_resident_bytes + raw.alternate_resident_bytes,
+            .compressed_pages = raw.primary_compressed_pages + raw.alternate_compressed_pages,
+            .compression_supported = raw.compression_supported,
+        };
     }
 
     /// Encode paste text according to this pane's active bracketed paste mode
@@ -119,8 +420,10 @@ pub const Handle = struct {
     pub fn snapshot(self: Handle, allocator: std.mem.Allocator) ![]u8 {
         var bytes: ?[*]u8 = null;
         var length: usize = 0;
-        if (!c.yam_pane_snapshot_alloc(self.raw, &bytes, &length)) return error.SnapshotFailed;
-        defer if (bytes) |value| c.yam_pane_snapshot_free(value, length);
+        if (c.ghostty_snapshot_encode_alloc(@ptrCast(self.terminal()), null, @ptrCast(&bytes), &length) != c.GHOSTTY_SUCCESS) {
+            return error.SnapshotFailed;
+        }
+        defer if (bytes) |value| c.ghostty_free(null, value, length);
         if (length == 0) return allocator.alloc(u8, 0);
         return allocator.dupe(u8, bytes.?[0..length]);
     }
@@ -144,6 +447,17 @@ pub const Handle = struct {
     pub fn exited(self: Handle) bool {
         return c.yam_pane_exited(self.raw);
     }
+
+    fn viewportGridRef(self: Handle, point: Point) !c.GhosttyGridRef {
+        var gp = std.mem.zeroes(c.GhosttyPoint);
+        gp.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+        gp.value.coordinate = .{ .x = point.x, .y = point.y };
+        var ref = std.mem.zeroes(c.GhosttyGridRef);
+        if (c.ghostty_terminal_grid_ref(@ptrCast(self.terminal()), gp, &ref) != c.GHOSTTY_SUCCESS) {
+            return error.SelectionFailed;
+        }
+        return ref;
+    }
 };
 
 pub fn encodePasteBytes(allocator: std.mem.Allocator, bytes: []const u8, bracketed: bool) ![]u8 {
@@ -163,9 +477,6 @@ pub fn encodePasteBytes(allocator: std.mem.Allocator, bytes: []const u8, bracket
     if (written == out.len) return out;
     return allocator.realloc(out, written);
 }
-
-pub const Point = struct { x: u16, y: u16 };
-pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
 
 test "updating a linewise selection retains its bottom row" {
     const shell = "/bin/sh";
@@ -303,4 +614,67 @@ test "pane tracks synchronized output render hold state" {
     const stop = "\x1b[?2026l";
     c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), stop.ptr, stop.len);
     try std.testing.expect(!handle.renderHeld());
+}
+
+test "tracked ref survives scrollback movement and selection helpers format cleanly" {
+    var handle = try Handle.spawn("/bin/sh", 40, 4);
+    defer handle.deinit();
+    const text = "alpha beta gamma\r\nsecond line\r\nthird\r\nfourth\r\nfifth";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
+
+    _ = handle.scrollTop();
+    var anchor = try TrackedRef.trackViewport(handle, .{ .x = 0, .y = 0 });
+    defer anchor.deinit();
+    try std.testing.expect(anchor.hasValue());
+    try std.testing.expectEqual(Point{ .x = 0, .y = 0 }, anchor.viewportPoint().?);
+
+    // Selecting a word extracts exact plain text.
+    try std.testing.expect(try handle.selectWord(.{ .x = 7, .y = 0 }));
+    const word = try handle.copySelection(std.testing.allocator, false);
+    defer std.testing.allocator.free(word);
+    try std.testing.expectEqualStrings("beta", word);
+
+    // Tracked anchor still builds a valid multi-row selection after scrolling down.
+    handle.scrollBottom();
+    try std.testing.expect(anchor.hasValue());
+    try handle.setSelectionTracked(anchor, .{ .x = 4, .y = 3 }, false);
+    const span = try handle.copySelection(std.testing.allocator, false);
+    defer std.testing.allocator.free(span);
+    try std.testing.expect(std.mem.startsWith(u8, span, "alpha beta gamma"));
+    try std.testing.expect(std.mem.endsWith(u8, span, "fifth"));
+}
+
+test "incremental search finds scrollback matches and prompt navigation jumps OSC 133 marks" {
+    var handle = try Handle.spawn("/bin/sh", 40, 3);
+    defer handle.deinit();
+    const vt =
+        "\x1b]133;A\x07$ first\r\n" ++
+        "\x1b]133;C\x07needle-one\r\n" ++
+        "\x1b]133;D;0\x07" ++
+        "\x1b]133;A\x07$ second\r\n" ++
+        "\x1b]133;C\x07other\r\n" ++
+        "needle-two\r\n" ++
+        "\x1b]133;D;0\x07" ++
+        "\x1b]133;A\x07$ third";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), vt.ptr, vt.len);
+
+    var search = try Search.init(handle);
+    defer search.deinit();
+    try search.setNeedle("NEEDLE");
+    try search.run();
+    try std.testing.expectEqual(@as(usize, 2), search.summary().total_matches);
+    try std.testing.expect(try search.selectNext());
+    try std.testing.expect(search.selectedMatch() != null);
+
+    // OSC 133 prompt navigation scrolls backward to an earlier prompt.
+    handle.scrollBottom();
+    const bottom = handle.scrollbar().?.offset;
+    const prev_offset = handle.scrollPrompt(-1);
+    try std.testing.expect(prev_offset < bottom);
+
+    // Memory usage reports resident bytes and incremental compression runs cleanly.
+    const mem = handle.memoryUsage().?;
+    try std.testing.expect(mem.resident_bytes > 0);
+    _ = handle.compressionActivity();
+    _ = handle.compressIncremental();
 }

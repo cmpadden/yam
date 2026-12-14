@@ -10,6 +10,10 @@ pub const PaneId = layout.PaneId;
 /// display updates indefinitely.
 pub const render_hold_timeout_ms: u64 = 150;
 
+/// Minimum idle duration before yam starts incremental scrollback compression
+/// for a quiet pane.
+pub const idle_compression_delay_ms: u64 = 2_000;
+
 /// Migrating ownership means a Pane in Zig holds the process/PTY/terminal
 /// handles that the C bridge (libghostty + forkpty) will attach. The model and
 /// geometry are fully Zig; I/O is delegated to the C VT/PTY bridge.
@@ -20,6 +24,10 @@ pub const Pane = struct {
     /// Monotonic timestamp when this pane entered a synchronized-output hold
     /// (DEC mode 2026), or null when unheld.
     render_hold_since_ms: ?u64 = null,
+    /// Compression activity token last observed for idle scrollback compression.
+    last_compression_activity: u64 = 0,
+    last_activity_ms: u64 = 0,
+    compression_complete: bool = false,
     /// Bytes accepted from outer-terminal input but not yet accepted by this
     /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
     pending_input: std.ArrayListUnmanaged(u8) = .empty,
@@ -59,6 +67,29 @@ pub const Pane = struct {
         if (!handle.renderHeld()) return null;
         const since = self.render_hold_since_ms orelse return null;
         return since + render_hold_timeout_ms;
+    }
+
+    /// Perform at most one bounded incremental scrollback compression step
+    /// once the pane has remained quiet past `idle_compression_delay_ms`.
+    /// Returns true if compression work ran this turn.
+    pub fn stepIdleCompression(self: *Pane, now_ms: u64) bool {
+        const handle = self.handle orelse return false;
+        const activity = handle.compressionActivity();
+        if (activity != self.last_compression_activity or self.last_activity_ms == 0) {
+            self.last_compression_activity = activity;
+            self.last_activity_ms = now_ms;
+            self.compression_complete = false;
+            return false;
+        }
+        if (self.compression_complete) return false;
+        if (now_ms -| self.last_activity_ms < idle_compression_delay_ms) return false;
+        switch (handle.compressIncremental()) {
+            .pending => return true,
+            .complete, .unsupported => {
+                self.compression_complete = true;
+                return true;
+            },
+        }
     }
 
     pub fn resizeHandle(self: *Pane, columns: u16, rows: u16) !void {
