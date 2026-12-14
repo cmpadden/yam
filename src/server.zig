@@ -1585,10 +1585,10 @@ pub const Server = struct {
         self.resetPollSet();
         const poll_fds = &self.poll_fds;
         const targets = &self.poll_targets;
-        // Do not accept another connection while one handshake is in flight:
-        // let concurrent control/ping/attach clients wait in the kernel listen
-        // backlog for a fraction of a millisecond instead of rejecting them.
-        const listener_index: ?usize = if (self.pending_attachment == null)
+        // Do not accept another connection while a handshake or control reply
+        // is in flight: let concurrent peers wait in the kernel listen backlog
+        // for a fraction of a millisecond instead of rejecting with ControlBusy.
+        const listener_index: ?usize = if (self.pending_attachment == null and self.pending_control == null)
             if (listener) |value| index: {
                 try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
                 try targets.append(allocator, null);
