@@ -113,9 +113,12 @@ pub const Frame = struct {
 
     /// Set a cell from a caller-owned UTF-8 grapheme. It is copied into this
     /// frame's arena and may be any byte length; callers validate UTF-8 at the
-    /// libghostty extraction boundary.
+    /// libghostty extraction boundary. Maintains the wide-glyph pairing
+    /// invariant so partial overwrites (such as overlays cutting across a wide
+    /// glyph) never leave orphaned leads or orphaned tails.
     pub fn set(self: *Frame, x: usize, y: usize, grapheme_bytes: []const u8, kind: CellKind, style: Style) !void {
         std.debug.assert(x < self.width and y < self.height);
+        self.clearWideNeighbors(x, y, kind);
         const row = &self.grapheme_rows[y];
         if (grapheme_bytes.len > std.math.maxInt(u32) or row.items.len > std.math.maxInt(u32) or
             grapheme_bytes.len > std.math.maxInt(u32) - row.items.len)
@@ -133,7 +136,18 @@ pub const Frame = struct {
 
     pub fn setBlank(self: *Frame, x: usize, y: usize, style: Style) void {
         std.debug.assert(x < self.width and y < self.height);
+        self.clearWideNeighbors(x, y, .text);
         self.cells[y * self.width + x] = .{ .style = style };
+    }
+
+    fn clearWideNeighbors(self: *Frame, x: usize, y: usize, incoming: CellKind) void {
+        const row_base = y * self.width;
+        if (incoming != .wide_tail and self.cells[row_base + x].kind == .wide_tail and x > 0) {
+            self.cells[row_base + x - 1] = .{ .style = self.cells[row_base + x - 1].style };
+        }
+        if (x + 1 < self.width and self.cells[row_base + x + 1].kind == .wide_tail) {
+            self.cells[row_base + x + 1] = .{ .style = self.cells[row_base + x + 1].style };
+        }
     }
 
     pub fn cellEql(self: *const Frame, other: *const Frame, a: Cell, b: Cell, y: usize) bool {

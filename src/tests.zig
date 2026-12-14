@@ -7,6 +7,7 @@ test {
     _ = @import("table.zig");
     _ = @import("snapshot.zig");
     _ = @import("vt_encode.zig");
+    _ = @import("verify_render.zig");
     _ = @import("compositor.zig");
     _ = @import("pane.zig");
     _ = @import("ansi.zig");
