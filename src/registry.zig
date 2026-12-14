@@ -1,12 +1,7 @@
 const std = @import("std");
 const transport = @import("transport.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("transport_bridge.h");
-    @cInclude("time.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 /// The versioned, line-oriented live-session record. It deliberately avoids a
 /// JSON compatibility contract; unknown future fields may be ignored by a
@@ -58,7 +53,7 @@ pub const Record = struct {
     created_unix_seconds: i64,
     window_count: usize,
     attached: bool,
-    name: [63]u8 = [_]u8{0} ** 63,
+    name: [63]u8 = @splat(0),
     name_len: u8 = 0,
 
     pub fn setName(self: *Record, value: []const u8) !void {
@@ -244,7 +239,7 @@ test "registry publish read and removal round-trip" {
     // remove a stale interrupted-test artifact before publishing.
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    const record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
+    const record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 };
     try publish(paths.metadataPath().ptr, record);
     const loaded = try read(paths.metadataPath().ptr);
     try std.testing.expectEqual(record.pid, loaded.pid);
@@ -256,9 +251,9 @@ test "registry publish read and removal round-trip" {
 
 test "registry liveness requires failed socket and dead PID before stale" {
     const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
-    const dead = Record{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
+    const dead = Record{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 };
     try std.testing.expectEqual(Liveness.stale, liveness(&paths, dead));
-    const current = Record{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
+    const current = Record{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 };
     try std.testing.expectEqual(Liveness.indeterminate, liveness(&paths, current));
 }
 
@@ -266,7 +261,7 @@ test "registry list discovers a published valid metadata record" {
     const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 42, .created_unix_seconds = 1, .window_count = 1, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 42, .created_unix_seconds = 1, .window_count = 1, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 });
     const records = try list(std.testing.allocator, paths.root[0..paths.root_len :0].ptr);
     defer std.testing.allocator.free(records);
     var found = false;
@@ -280,7 +275,7 @@ test "registry discovery removes only a confirmed stale record" {
     const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 });
     const records = try discover(std.testing.allocator);
     defer std.testing.allocator.free(records);
     try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
@@ -290,7 +285,7 @@ test "registry discovery preserves an indeterminate record" {
     const paths = try Paths.init(.{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* });
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 });
+    try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = currentPid(), .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 });
     const records = try discover(std.testing.allocator);
     defer std.testing.allocator.free(records);
     try std.testing.expect((try read(paths.metadataPath().ptr)).pid == currentPid());
@@ -310,7 +305,7 @@ test "registry parser rejects missing and duplicate required fields" {
 
 test "registry records are small versioned line-oriented metadata" {
     const id = transport.SessionId{ .bytes = "01a058a8-95d5-71eb-8b22-b41075c18284".* };
-    const record = Record{ .id = id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ [_]u8{0} ** 59, .name_len = 4 };
+    const record = Record{ .id = id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 };
     var bytes: [256]u8 = undefined;
     const rendered = try record.format(&bytes);
     try std.testing.expectEqualStrings(

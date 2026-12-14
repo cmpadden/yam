@@ -10,8 +10,8 @@ pub const MaxColumns = 8;
 pub const Table = struct {
     allocator: std.mem.Allocator,
     columns: usize,
-    alignments: [MaxColumns]Alignment = [_]Alignment{.left} ** MaxColumns,
-    widths: [MaxColumns]usize = [_]usize{0} ** MaxColumns,
+    alignments: [MaxColumns]Alignment = @splat(.left),
+    widths: [MaxColumns]usize = @splat(0),
     cells: std.ArrayListUnmanaged(Cell) = .empty,
     storage: std.ArrayListUnmanaged(u8) = .empty,
 

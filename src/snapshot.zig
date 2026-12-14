@@ -1,86 +1,281 @@
 const std = @import("std");
 const frame = @import("frame.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("vt_snapshot.h");
-});
+const c = @import("c");
 
-/// Reusable extraction storage owned by a pane. Snapshotting is on the render
-/// hot path, so allocating three buffers for every pane on every frame creates
-/// avoidable allocator traffic even when only one terminal row is dirty.
-pub const Scratch = struct {
-    cells: std.ArrayListUnmanaged(c.YamCell) = .empty,
-    graphemes: std.ArrayListUnmanaged(u8) = .empty,
-    dirty_rows: std.ArrayListUnmanaged(u8) = .empty,
+pub const CursorShape = enum { block, bar, underline, hollow_block };
 
-    pub fn deinit(self: *Scratch, allocator: std.mem.Allocator) void {
-        self.cells.deinit(allocator);
-        self.graphemes.deinit(allocator);
-        self.dirty_rows.deinit(allocator);
-        self.* = .{};
+pub const Cursor = struct {
+    x: u16,
+    y: u16,
+    visible: bool,
+    blinking: bool = false,
+    shape: CursorShape = .block,
+};
+
+/// Persistent libghostty render state for one pane. Tracks dirty rows across
+/// updates and extracts directly into a Zig `frame.Frame` in one pass with no
+/// intermediate C cell copy or per-pane scratch arena.
+pub const RenderCache = struct {
+    state: c.GhosttyRenderState,
+    iterator: c.GhosttyRenderStateRowIterator,
+    cells: c.GhosttyRenderStateRowCells,
+
+    pub fn init() !RenderCache {
+        var state: c.GhosttyRenderState = null;
+        var iterator: c.GhosttyRenderStateRowIterator = null;
+        var cells: c.GhosttyRenderStateRowCells = null;
+        errdefer {
+            if (cells != null) c.ghostty_render_state_row_cells_free(cells);
+            if (iterator != null) c.ghostty_render_state_row_iterator_free(iterator);
+            if (state != null) c.ghostty_render_state_free(state);
+        }
+        if (c.ghostty_render_state_new(null, &state) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
+        if (c.ghostty_render_state_row_iterator_new(null, &iterator) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
+        if (c.ghostty_render_state_row_cells_new(null, &cells) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
+        return .{ .state = state, .iterator = iterator, .cells = cells };
+    }
+
+    pub fn deinit(self: *RenderCache) void {
+        c.ghostty_render_state_row_cells_free(self.cells);
+        c.ghostty_render_state_row_iterator_free(self.iterator);
+        c.ghostty_render_state_free(self.state);
+        self.* = undefined;
+    }
+
+    /// Force the next extraction to repopulate every visible row without
+    /// reallocating the underlying render-state handles.
+    pub fn markFullDirty(self: *const RenderCache) !void {
+        var dirty: c.GhosttyRenderStateDirty = c.GHOSTTY_RENDER_STATE_DIRTY_FULL;
+        if (c.ghostty_render_state_set(self.state, c.GHOSTTY_RENDER_STATE_OPT_DIRTY, &dirty) != c.GHOSTTY_SUCCESS) {
+            return error.RenderStateDirtyFailed;
+        }
+    }
+
+    /// Read viewport-synchronized cursor position, visibility, blinking, and
+    /// visual style from the render state. Ensures the state has been updated
+    /// at least once if queried before the first frame extraction.
+    pub fn cursor(self: *const RenderCache, terminal: *anyopaque) ?Cursor {
+        var cols: u16 = 0;
+        if (c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_COLS, &cols) != c.GHOSTTY_SUCCESS) return null;
+        if (cols == 0) {
+            if (c.ghostty_render_state_update(self.state, @ptrCast(terminal)) != c.GHOSTTY_SUCCESS) return null;
+        }
+        var raw = std.mem.zeroes(c.GhosttyRenderStateCursor);
+        raw.size = @sizeOf(c.GhosttyRenderStateCursor);
+        if (c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_CURSOR, &raw) != c.GHOSTTY_SUCCESS) return null;
+        const visible = raw.visible and raw.viewport_has_value;
+        return .{
+            .x = if (raw.viewport_has_value) raw.viewport_x else 0,
+            .y = if (raw.viewport_has_value) raw.viewport_y else 0,
+            .visible = visible,
+            .blinking = raw.blinking,
+            .shape = switch (raw.visual_style) {
+                c.GHOSTTY_CURSOR_STYLE_BAR => .bar,
+                c.GHOSTTY_CURSOR_STYLE_UNDERLINE => .underline,
+                c.GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => .hollow_block,
+                else => .block,
+            },
+        };
     }
 };
 
-/// Update a persistent pane-local frame from libghostty's dirty viewport rows.
-/// The C cache owns the stateful libghostty render objects; all graphemes are
-/// copied into the pane frame before the bridge buffers are reused.
-pub fn captureDirtyInto(terminal: *anyopaque, cache: *anyopaque, pane_frame: *frame.Frame, scratch: *Scratch, damage: ?*frame.Damage, destination_y: usize) !bool {
+/// Update a persistent pane-local frame from libghostty's dirty viewport rows
+/// in a single pass. Clean panes return immediately after the dirty check.
+pub fn captureDirtyInto(
+    terminal: *anyopaque,
+    cache: *const RenderCache,
+    pane_frame: *frame.Frame,
+    damage: ?*frame.Damage,
+    destination_y: usize,
+) !bool {
     const allocator = pane_frame.allocator;
     if (pane_frame.width == 0 or pane_frame.height == 0) return false;
     if (pane_frame.width > std.math.maxInt(u16) or pane_frame.height > std.math.maxInt(u16)) return error.PaneTooLarge;
     const columns: u16 = @intCast(pane_frame.width);
     const rows: u16 = @intCast(pane_frame.height);
-    const cell_count = pane_frame.width * pane_frame.height;
-    const byte_count = c.yam_vt_snapshot_dirty_grapheme_bytes(@ptrCast(cache), terminal, columns, rows);
-    if (byte_count == std.math.maxInt(usize)) return error.SnapshotFailed;
 
-    try scratch.cells.resize(allocator, cell_count);
-    try scratch.graphemes.resize(allocator, byte_count);
-    try scratch.dirty_rows.resize(allocator, pane_frame.height);
-    var value: c.YamVtSnapshot = .{
-        .cells = scratch.cells.items.ptr,
-        .cell_capacity = scratch.cells.items.len,
-        .grapheme_bytes = if (scratch.graphemes.items.len == 0) null else scratch.graphemes.items.ptr,
-        .grapheme_capacity = scratch.graphemes.items.len,
-        .grapheme_len = 0,
-        .dirty_rows = scratch.dirty_rows.items.ptr,
-        .dirty_rows_capacity = scratch.dirty_rows.items.len,
-    };
-    if (!c.yam_vt_snapshot_dirty(@ptrCast(cache), columns, rows, &value)) return error.SnapshotFailed;
+    if (c.ghostty_render_state_update(cache.state, @ptrCast(terminal)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+
+    var dirty_state: c.GhosttyRenderStateDirty = c.GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+    if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty_state) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+    if (dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FALSE) return false;
+
+    var iterator = cache.iterator;
+    if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, @ptrCast(&iterator)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
 
     var changed = false;
-    for (0..pane_frame.height) |y| {
-        if (scratch.dirty_rows.items[y] == 0) continue;
+    var y: u16 = 0;
+    while (c.ghostty_render_state_row_iterator_next_dirty(iterator, &y)) {
+        if (y >= rows) continue;
+        var row_cells = cache.cells;
+        if (c.ghostty_render_state_row_get(iterator, c.GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, @ptrCast(&row_cells)) != c.GHOSTTY_SUCCESS) continue;
+
+        var row_sel = std.mem.zeroes(c.GhosttyRenderStateRowSelection);
+        row_sel.size = @sizeOf(c.GhosttyRenderStateRowSelection);
+        const has_row_sel = c.ghostty_render_state_row_get(iterator, c.GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &row_sel) == c.GHOSTTY_SUCCESS;
+
         changed = true;
         pane_frame.clearRow(y);
         if (damage) |dirty| dirty.mark(destination_y + y);
-        for (0..pane_frame.width) |x| {
-            const source = scratch.cells.items[y * pane_frame.width + x];
-            const start: usize = source.grapheme_offset;
-            const end = start + source.grapheme_len;
-            if (end > value.grapheme_len) return error.InvalidSnapshot;
-            try pane_frame.set(x, y, scratch.graphemes.items[start..end], if (source.kind == c.YAM_CELL_WIDE_TAIL) .wide_tail else .text, .{
-                .foreground = color(source.foreground),
-                .background = color(source.background),
-                .bold = source.bold,
-                .dim = source.dim,
-                .italic = source.italic,
-                .underline = if (source.underline) .single else .none,
-                .invisible = source.invisible,
-                .strikethrough = source.strikethrough,
-                .inverse = source.inverse != source.selected,
-            });
+
+        var x: u16 = 0;
+        while (x < columns and c.ghostty_render_state_row_cells_next(row_cells)) : (x += 1) {
+            var raw: c.GhosttyCell = 0;
+            _ = c.ghostty_render_state_row_cells_get(row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
+
+            var wide: c.GhosttyCellWide = c.GHOSTTY_CELL_WIDE_NARROW;
+            var content_tag: c.GhosttyCellContentTag = c.GHOSTTY_CELL_CONTENT_CODEPOINT;
+            var has_text: bool = false;
+            var has_styling: bool = false;
+            _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_WIDE, &wide);
+            _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_CONTENT_TAG, &content_tag);
+            _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_HAS_TEXT, &has_text);
+            _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_HAS_STYLING, &has_styling);
+
+            const selected = has_row_sel and x >= row_sel.start_x and x <= row_sel.end_x;
+            const kind: frame.CellKind = if (wide == c.GHOSTTY_CELL_WIDE_SPACER_TAIL) .wide_tail else .text;
+
+            // Default blank cells are already cleared by `clearRow(y)`.
+            if (!has_text and !has_styling and content_tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and kind == .text and !selected) {
+                continue;
+            }
+
+            var cell_style: frame.Style = .{};
+            if (has_styling) {
+                var style = std.mem.zeroes(c.GhosttyStyle);
+                _ = c.ghostty_render_state_row_cells_get(row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
+                cell_style = styleFromGhostty(style, selected);
+            } else if (selected) {
+                cell_style.inverse = true;
+            }
+
+            if (content_tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+                var index: c.GhosttyColorPaletteIndex = 0;
+                _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_COLOR_PALETTE, &index);
+                cell_style.background = paletteColor(index);
+            } else if (content_tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+                var rgb = std.mem.zeroes(c.GhosttyColorRgb);
+                _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_COLOR_RGB, &rgb);
+                cell_style.background = .{ .rgb = .{ .r = rgb.r, .g = rgb.g, .b = rgb.b } };
+            }
+
+            if (!has_text) {
+                if (kind == .wide_tail) {
+                    try pane_frame.set(x, y, "", .wide_tail, cell_style);
+                } else {
+                    pane_frame.setBlank(x, y, cell_style);
+                }
+                continue;
+            }
+
+            var stack_buf: [64]u8 = undefined;
+            var grapheme: c.GhosttyBuffer = .{ .ptr = &stack_buf, .cap = stack_buf.len, .len = 0 };
+            const result = c.ghostty_render_state_row_cells_get(row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &grapheme);
+            if (result == c.GHOSTTY_SUCCESS) {
+                try pane_frame.set(x, y, stack_buf[0..grapheme.len], kind, cell_style);
+            } else if (result == c.GHOSTTY_OUT_OF_SPACE) {
+                const heap_buf = try allocator.alloc(u8, grapheme.len);
+                defer allocator.free(heap_buf);
+                var large: c.GhosttyBuffer = .{ .ptr = heap_buf.ptr, .cap = heap_buf.len, .len = 0 };
+                if (c.ghostty_render_state_row_cells_get(row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &large) != c.GHOSTTY_SUCCESS) {
+                    return error.SnapshotFailed;
+                }
+                try pane_frame.set(x, y, heap_buf[0..large.len], kind, cell_style);
+            } else {
+                return error.SnapshotFailed;
+            }
         }
     }
+
+    _ = c.ghostty_render_state_clean(cache.state);
     return changed;
 }
 
-fn color(value: c.YamColor) frame.Color {
-    if (value.tag == c.YAM_COLOR_PALETTE) {
-        if (value.palette < 16) return .{ .ansi = @intCast(value.palette) };
-        return .{ .indexed = value.palette };
-    }
-    if (value.tag == c.YAM_COLOR_RGB) return .{ .rgb = .{ .r = value.r, .g = value.g, .b = value.b } };
-    return .default;
+fn styleFromGhostty(style: c.GhosttyStyle, selected: bool) frame.Style {
+    const flags = style.flags;
+    const inverse = (flags & c.GHOSTTY_STYLE_FLAG_INVERSE) != 0;
+    const underline_bits: c_int = @intCast((flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) >> c.GHOSTTY_STYLE_UNDERLINE_SHIFT);
+    return .{
+        .foreground = colorFromStyle(style.fg_color),
+        .background = colorFromStyle(style.bg_color),
+        .underline_color = colorFromStyle(style.underline_color),
+        .bold = (flags & c.GHOSTTY_STYLE_FLAG_BOLD) != 0,
+        .dim = (flags & c.GHOSTTY_STYLE_FLAG_FAINT) != 0,
+        .italic = (flags & c.GHOSTTY_STYLE_FLAG_ITALIC) != 0,
+        .underline = switch (underline_bits) {
+            c.GHOSTTY_SGR_UNDERLINE_SINGLE => .single,
+            c.GHOSTTY_SGR_UNDERLINE_DOUBLE => .double,
+            c.GHOSTTY_SGR_UNDERLINE_CURLY => .curly,
+            c.GHOSTTY_SGR_UNDERLINE_DOTTED => .dotted,
+            c.GHOSTTY_SGR_UNDERLINE_DASHED => .dashed,
+            else => .none,
+        },
+        .inverse = inverse != selected,
+        .invisible = (flags & c.GHOSTTY_STYLE_FLAG_INVISIBLE) != 0,
+        .strikethrough = (flags & c.GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0,
+    };
+}
+
+fn colorFromStyle(value: c.GhosttyStyleColor) frame.Color {
+    return switch (value.tag) {
+        c.GHOSTTY_STYLE_COLOR_PALETTE => paletteColor(value.value.palette),
+        c.GHOSTTY_STYLE_COLOR_RGB => .{ .rgb = .{ .r = value.value.rgb.r, .g = value.value.rgb.g, .b = value.value.rgb.b } },
+        else => .default,
+    };
+}
+
+fn paletteColor(index: u8) frame.Color {
+    if (index < 16) return .{ .ansi = @intCast(index) };
+    return .{ .indexed = index };
+}
+
+test "snapshot preserves styled underline variants and underline color" {
+    var terminal: c.GhosttyTerminal = null;
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_new(null, &terminal, 16, 2));
+    defer c.ghostty_terminal_free(terminal);
+    var cache = try RenderCache.init();
+    defer cache.deinit();
+
+    const vt = "\x1b[4:3;58:5:14mA\x1b[4:2;58:2:1:2:3mB\x1b[0m";
+    c.ghostty_terminal_vt_write(terminal, vt.ptr, vt.len);
+
+    var pane_frame = try frame.Frame.init(std.testing.allocator, 16, 2);
+    defer pane_frame.deinit();
+
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &pane_frame, null, 0));
+    try std.testing.expectEqual(frame.Underline.curly, pane_frame.cell(0, 0).style.underline);
+    try std.testing.expectEqual(frame.Color{ .ansi = 14 }, pane_frame.cell(0, 0).style.underline_color);
+    try std.testing.expectEqual(frame.Underline.double, pane_frame.cell(1, 0).style.underline);
+    try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }, pane_frame.cell(1, 0).style.underline_color);
+    // Clean second pass returns false with no work.
+    try std.testing.expect(!try captureDirtyInto(@ptrCast(terminal), &cache, &pane_frame, null, 0));
+}
+
+test "render cache exposes viewport cursor shape, blinking, and scroll visibility" {
+    var terminal: c.GhosttyTerminal = null;
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_new(null, &terminal, 16, 3));
+    defer c.ghostty_terminal_free(terminal);
+    var cache = try RenderCache.init();
+    defer cache.deinit();
+
+    const vt = "\x1b[5 qline1\r\nline2\r\nline3\r\nline4\r\nline5";
+    c.ghostty_terminal_vt_write(terminal, vt.ptr, vt.len);
+
+    var pane_frame = try frame.Frame.init(std.testing.allocator, 16, 3);
+    defer pane_frame.deinit();
+    _ = try captureDirtyInto(@ptrCast(terminal), &cache, &pane_frame, null, 0);
+
+    const active = cache.cursor(@ptrCast(terminal)).?;
+    try std.testing.expect(active.visible);
+    try std.testing.expect(active.blinking);
+    try std.testing.expectEqual(CursorShape.bar, active.shape);
+
+    // Scrolling up moves the active cursor out of the viewport.
+    var top = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
+    top.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+    _ = c.ghostty_terminal_scroll_viewport(terminal, top);
+    _ = try captureDirtyInto(@ptrCast(terminal), &cache, &pane_frame, null, 0);
+    const scrolled = cache.cursor(@ptrCast(terminal)).?;
+    try std.testing.expect(!scrolled.visible);
 }

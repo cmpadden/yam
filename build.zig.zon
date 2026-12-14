@@ -1,10 +1,11 @@
 .{
     .name = .yam,
     .version = "0.0.6",
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .paths = .{""},
     .dependencies = .{
         .ghostty = .{ .path = "deps/ghostty" },
+        .translate_c = .{ .path = "deps/ghostty/pkg/translate-c" },
     },
     .fingerprint = 0xeb84cdce1ca0d8cf,
 }

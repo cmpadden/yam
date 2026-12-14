@@ -8,16 +8,20 @@ const window_mod = @import("window.zig");
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
     if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
     while (iterator.next()) |pane| {
         if (!pane.open) continue;
-        const handle = pane.handle orelse continue;
+        const handle = &(pane.handle orelse continue);
         const rect = pane.rect;
         const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
-        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, &pane.snapshot_scratch, damage, rect.y);
+        // Respect synchronized output (DEC mode 2026) within its bounded
+        // deadline so TUIs do not tear mid-frame; keep the last coherent
+        // `pane_frame` visible until the hold clears or expires.
+        if (pane.renderDeferred(now_ms)) continue;
+        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, damage, rect.y);
     }
 
     // Restore damaged rows from pane-local caches. This also removes any old
@@ -104,6 +108,10 @@ pub const SessionDetailsView = struct {
     active_name: []const u8,
     window_count: usize,
     pane_count: usize,
+    terminal_memory_bytes: u64 = 0,
+    compressed_pages: u64 = 0,
+    pane_title: []const u8 = "",
+    program_status: ?[]const u8 = null,
     bindings: []const BindingHint = &.{},
     diagnostics: ?DiagnosticsView = null,
 };
@@ -116,6 +124,10 @@ pub const ScrollStatus = struct {
     /// Pane-local logical copy cursor. It is painted by yam, so it remains
     /// visible while the application's physical cursor is hidden.
     cursor: ?CopyCursor = null,
+    search_query: ?[]const u8 = null,
+    search_editing: bool = false,
+    search_matches: usize = 0,
+    search_selected: ?usize = null,
 };
 
 /// Every mux overlay supplies the same small contract: identify the rows it
@@ -189,8 +201,19 @@ pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
             }
         }
     }
-    var buffer: [112]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G, q to exit]", .{ status.offset, status.maximum });
+    var buffer: [192]u8 = undefined;
+    const text = if (status.search_editing)
+        try std.fmt.bufPrint(&buffer, "/{s}  [{d} matches, Enter confirm, Esc cancel]", .{ status.search_query orelse "", status.search_matches })
+    else if (status.search_query) |query|
+        if (query.len != 0)
+            if (status.search_selected) |idx|
+                try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  /{s} ({d}/{d})  [n/N w o [] y q]", .{ status.offset, status.maximum, query, idx + 1, status.search_matches })
+            else
+                try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  /{s} ({d})  [n/N w o [] y q]", .{ status.offset, status.maximum, query, status.search_matches })
+        else
+            try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G / w o [] y q]", .{ status.offset, status.maximum })
+    else
+        try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G / w o [] y q]", .{ status.offset, status.maximum });
     const y = desired.height - 1;
     const prompt_style = frame.Style{ .inverse = true };
     for (0..desired.width) |x| desired.setBlank(x, y, prompt_style);
@@ -247,13 +270,25 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
 
     var active: [128]u8 = undefined;
     var counts: [128]u8 = undefined;
+    var memory_buf: [128]u8 = undefined;
+    var pane_title_buf: [128]u8 = undefined;
+    var status_buf: [192]u8 = undefined;
     var diagnostics: [160]u8 = undefined;
     const active_line = try std.fmt.bufPrint(&active, "Active window: {d}  {s}", .{ view.active_window, view.active_name });
     const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}  Panes in active window: {d}", .{ view.window_count, view.pane_count });
+    const pane_title_line: ?[]const u8 = if (view.pane_title.len != 0) try std.fmt.bufPrint(&pane_title_buf, "Pane: {s}", .{view.pane_title}) else null;
+    const status_line: ?[]const u8 = if (view.program_status) |status| try std.fmt.bufPrint(&status_buf, "Status: {s}", .{status}) else null;
+    const memory_line: ?[]const u8 = if (view.terminal_memory_bytes != 0)
+        if (view.compressed_pages != 0)
+            try std.fmt.bufPrint(&memory_buf, "Terminal memory: {d} KiB ({d} compressed pages)", .{ (view.terminal_memory_bytes + 1023) / 1024, view.compressed_pages })
+        else
+            try std.fmt.bufPrint(&memory_buf, "Terminal memory: {d} KiB", .{(view.terminal_memory_bytes + 1023) / 1024})
+    else
+        null;
     const diagnostics_line: ?[]const u8 = if (view.diagnostics) |value| try formatDiagnostics(value, &diagnostics) else null;
     const heading_style = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
     const Line = struct { text: []const u8, heading: bool = false };
-    var lines: [13]Line = undefined;
+    var lines: [16]Line = undefined;
     var line_count: usize = 0;
     for ([_]Line{
         .{ .text = "Session details", .heading = true },
@@ -261,6 +296,18 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         .{ .text = count_line },
     }) |line| {
         lines[line_count] = line;
+        line_count += 1;
+    }
+    if (pane_title_line) |line| {
+        lines[line_count] = .{ .text = line };
+        line_count += 1;
+    }
+    if (status_line) |line| {
+        lines[line_count] = .{ .text = line };
+        line_count += 1;
+    }
+    if (memory_line) |line| {
+        lines[line_count] = .{ .text = line };
         line_count += 1;
     }
     if (diagnostics_line) |line| {
@@ -381,7 +428,7 @@ test "incremental composition restores rows occupied by a removed overlay" {
     var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
     defer overlay_damage.deinit();
 
-    try compose(&window, separators.items, 238, .{}, null, &desired, &damage, &overlay_damage, false);
+    try compose(&window, separators.items, 238, .{}, null, &desired, &damage, &overlay_damage, false, 0);
     try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
     try std.testing.expect(!desired.cell(0, 4).style.inverse);
 }
@@ -423,7 +470,7 @@ test "pane labels are centered and mark their overlay row" {
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
     var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
 
-    try compose(&window, &.{}, 238, .{}, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true);
+    try compose(&window, &.{}, 238, .{}, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true, 0);
     try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
     try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
     try std.testing.expect(desired.cell(4, 2).style.inverse);

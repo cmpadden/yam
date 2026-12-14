@@ -30,7 +30,7 @@
     in {
       default = pkgs.mkShell {
         packages = [
-          zig.packages.${system}."0.16.0"
+          zig.packages.${system}."0.17.1"
           pkgs.just
         ];
       };

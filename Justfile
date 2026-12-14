@@ -8,6 +8,9 @@ build:
 test:
     nix develop --command zig build test test-crash
 
+verify seeds="1000" steps="120":
+    nix develop --command zig build verify -- --seeds {{ seeds }} --steps {{ steps }}
+
 # Compare the current checkout against a base revision (default: main).
 benchmark base="main":
     nix develop --command scripts/benchmark.sh {{ base }}

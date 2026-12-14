@@ -2,13 +2,7 @@ const std = @import("std");
 const transport = @import("transport.zig");
 const codec = @import("journal_codec.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("errno.h");
-    @cInclude("fcntl.h");
-    @cInclude("transport_bridge.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 pub const TestFailure = enum(c_int) {
     none = 0,
@@ -22,7 +16,7 @@ pub const TestFailure = enum(c_int) {
 
 pub fn injectTestFailure(stage: TestFailure) void {
     if (!@import("builtin").is_test) @compileError("storage fault injection is test-only");
-    c.yam_test_state_failure(@intFromEnum(stage));
+    c.yam_test_state_failure(@backingInt(stage));
 }
 
 /// Persistent per-session locations beneath ~/.yam/sessions, separate from
@@ -49,7 +43,7 @@ pub const Paths = struct {
         value.session_len = std.mem.indexOfScalar(u8, &value.session, 0) orelse return error.StatePathFailed;
         value.events_len = std.mem.indexOfScalar(u8, &value.events, 0) orelse return error.StatePathFailed;
         value.checkpoint_len = std.mem.indexOfScalar(u8, &value.checkpoint, 0) orelse return error.StatePathFailed;
-        value.owner_len = (try std.fmt.bufPrintZ(&value.owner, "{s}/owner.lock", .{value.session[0..value.session_len]})).len;
+        value.owner_len = (try std.fmt.bufPrintSentinel(&value.owner, "{s}/owner.lock", .{value.session[0..value.session_len]}, 0)).len;
         return value;
     }
 
@@ -339,7 +333,7 @@ test "history capacity refuses writes without poisoning the deletion budget" {
 test "invalid complete receipt history is rejected before any tail repair" {
     const paths = try Paths.init(try transport.SessionId.generate());
     defer removeSession(paths.eventsPath().ptr);
-    const receipt: codec.Receipt = .{ .request = .{ .id = [_]u8{1} ** 16, .base_sequence = 1 }, .digest = [_]u8{2} ** 32, .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } };
+    const receipt: codec.Receipt = .{ .request = .{ .id = @splat(1), .base_sequence = 1 }, .digest = @splat(2), .outcome = .{ .operation = 1, .window_id = 0, .pane_id = 1 } };
     var buffer: [codec.max_transaction_bytes]u8 = undefined;
     for ([_]u64{ 1, 2 }) |sequence| {
         const event: codec.Event = .{ .sequence = sequence, .monotonic_ns = 0, .wall_seconds = 0, .kind = .request_recorded };
@@ -488,7 +482,7 @@ test "recovery handles a torn first record without inventing an event" {
 test "recovery rejects oversized records without modifying them" {
     const paths = try Paths.init(try transport.SessionId.generate());
     defer removeSession(paths.eventsPath().ptr);
-    const oversized = [_]u8{'x'} ** (codec.max_transaction_bytes + 1);
+    const oversized: [codec.max_transaction_bytes + 1]u8 = @splat('x');
     try appendEvent(paths.eventsPath().ptr, &oversized, false);
     try std.testing.expectError(error.InvalidJournal, recoverEventSequence(paths.eventsPath().ptr));
     const bytes = try readEvents(paths.eventsPath().ptr, std.testing.allocator);

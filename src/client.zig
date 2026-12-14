@@ -3,14 +3,7 @@ const attachment = @import("attachment.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("fcntl.h");
-    @cInclude("poll.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("termios.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
 const stdin_fd = 0;
 const stdout_fd = 1;
@@ -72,7 +65,7 @@ fn requestList(socket_path: [*:0]const u8, operation: protocol.Control.Operation
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @intFromEnum(operation), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16) };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(operation), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16) };
     var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(allocator);
     try outgoing.enqueue(allocator, .control, std.mem.asBytes(&request));
@@ -134,7 +127,7 @@ fn monotonicMilliseconds() u64 {
 pub fn requestDelete(socket_path: [*:0]const u8) !void {
     // Deletion does not acquire a presentation slot or resize panes. Tiny
     // synthetic attach geometry can invalidate a multi-pane layout.
-    _ = try requestControl(socket_path, .{ .version_ = protocol.Control.version, .operation = @intFromEnum(protocol.Control.Operation.session_delete), .direction = 0 }, "");
+    _ = try requestControl(socket_path, .{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.session_delete), .direction = 0 }, "");
 }
 
 pub fn run(socket_path: [*:0]const u8) !void {
@@ -158,7 +151,7 @@ pub fn run(socket_path: [*:0]const u8) !void {
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J");
-    defer writeAll(stdout_fd, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+    defer writeAll(stdout_fd, "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
 
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
     if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;

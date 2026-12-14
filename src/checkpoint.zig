@@ -4,17 +4,14 @@ const layout = @import("layout.zig");
 const session_mod = @import("session.zig");
 const window_mod = @import("window.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("time.h");
-});
+const c = @import("c");
 
 const MaxNodes = layout.max_nodes;
 const LegacyHeader = "yam-checkpoint-v1";
 const Header = "yam-checkpoint-v2";
 
 pub const Summary = struct {
-    name: [63]u8 = [_]u8{0} ** 63,
+    name: [63]u8 = @splat(0),
     name_len: u8 = 0,
     windows: usize = 0,
     snapshotted_at: i64 = 0,
@@ -26,29 +23,37 @@ pub const Summary = struct {
     }
 };
 
-/// Persists only yam-owned mux metadata. Pane processes and terminal contents
-/// are deliberately absent: recovery creates fresh interactive shells.
-pub fn write(path: [*:0]const u8, session: *const session_mod.Session) !void {
+/// Serializes yam-owned mux metadata into a caller-owned buffer without
+/// touching the filesystem or ambient clock.
+pub fn encode(allocator: std.mem.Allocator, session: *const session_mod.Session, snapshotted_at: i64) ![]u8 {
     if (session.name == null) return error.InvalidSessionName;
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(std.heap.c_allocator);
-    try bytes.appendSlice(std.heap.c_allocator, Header ++ "\nname\t");
-    try bytes.appendSlice(std.heap.c_allocator, session.nameSlice());
-    try appendPrint(&bytes, "\nsnapshotted_at\t{d}\napplied_sequence\t{d}\nactive\t", .{ c.time(null), session.journal.next_sequence - 1 });
-    try appendPrint(&bytes, "{d}\n", .{session.active_window});
+    errdefer bytes.deinit(allocator);
+    try bytes.appendSlice(allocator, Header ++ "\nname\t");
+    try bytes.appendSlice(allocator, session.nameSlice());
+    try appendPrintAlloc(allocator, &bytes, "\nsnapshotted_at\t{d}\napplied_sequence\t{d}\nactive\t", .{ snapshotted_at, session.journal.next_sequence - 1 });
+    try appendPrintAlloc(allocator, &bytes, "{d}\n", .{session.active_window});
     for (0..session.order_len) |position| {
         const id = session.order[position];
         const window = session.windows[id].?;
         const focused_pane = window.focused_pane orelse return error.InvalidSession;
-        var canonical = try window.tree.cloneLive(std.heap.c_allocator);
+        var canonical = try window.tree.cloneLive(allocator);
         defer canonical.deinit();
-        try appendPrint(&bytes, "window\t{d}\t{d}\t{s}\nfocus\t{d}\t{d}\ntree\t{d}\t0\t{d}\t{d}\n", .{ position, id, window.nameSlice(), id, focused_pane, id, canonical.next_pane_id, canonical.nodes.items.len });
+        try appendPrintAlloc(allocator, &bytes, "window\t{d}\t{d}\t{s}\nfocus\t{d}\t{d}\ntree\t{d}\t0\t{d}\t{d}\n", .{ position, id, window.nameSlice(), id, focused_pane, id, canonical.next_pane_id, canonical.nodes.items.len });
         for (canonical.nodes.items, 0..) |node, node_id| switch (node) {
-            .pane => |pane| try appendPrint(&bytes, "node\t{d}\t{d}\tp\t{d}\n", .{ id, node_id, pane }),
-            .split => |split| try appendPrint(&bytes, "node\t{d}\t{d}\ts\t{s}\t{d}\t{d}\t{d}\n", .{ id, node_id, @tagName(split.direction), split.first_per_mille, split.first, split.second }),
+            .pane => |pane| try appendPrintAlloc(allocator, &bytes, "node\t{d}\t{d}\tp\t{d}\n", .{ id, node_id, pane }),
+            .split => |split| try appendPrintAlloc(allocator, &bytes, "node\t{d}\t{d}\ts\t{s}\t{d}\t{d}\t{d}\n", .{ id, node_id, @tagName(split.direction), split.first_per_mille, split.first, split.second }),
         };
     }
-    try durability.writeCheckpoint(path, bytes.items);
+    return bytes.toOwnedSlice(allocator);
+}
+
+/// Persists only yam-owned mux metadata. Pane processes and terminal contents
+/// are deliberately absent: recovery creates fresh interactive shells.
+pub fn write(path: [*:0]const u8, session: *const session_mod.Session) !void {
+    const bytes = try encode(std.heap.c_allocator, session, c.time(null));
+    defer std.heap.c_allocator.free(bytes);
+    try durability.writeCheckpoint(path, bytes);
 }
 
 pub fn summary(path: [*:0]const u8) !Summary {
@@ -105,7 +110,7 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
     var result = Decoded{ .summary = try decodeHeader(&lines) };
     errdefer deinitDecoded(&result, allocator);
     result.active = try parseInt(session_mod.WindowId, try field(lines.next() orelse return error.InvalidCheckpoint, "active", 1));
-    var seen_window_ids = [_]bool{false} ** session_mod.MaxWindows;
+    var seen_window_ids: [session_mod.MaxWindows]bool = @splat(false);
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (!std.mem.startsWith(u8, line, "window\t")) return error.InvalidCheckpoint;
@@ -184,9 +189,9 @@ fn populatePanes(window: *window_mod.Window, focus: layout.PaneId) !void {
     window.open = true;
 }
 
-fn appendPrint(bytes: *std.ArrayListUnmanaged(u8), comptime format: []const u8, arguments: anytype) !void {
+fn appendPrintAlloc(allocator: std.mem.Allocator, bytes: *std.ArrayListUnmanaged(u8), comptime format: []const u8, arguments: anytype) !void {
     var buffer: [512]u8 = undefined;
-    try bytes.appendSlice(std.heap.c_allocator, try std.fmt.bufPrint(&buffer, format, arguments));
+    try bytes.appendSlice(allocator, try std.fmt.bufPrint(&buffer, format, arguments));
 }
 
 fn field(line: []const u8, expected: []const u8, index: usize) ![]const u8 {

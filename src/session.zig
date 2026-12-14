@@ -15,7 +15,7 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     journal: journal.Log,
     name: ?journal.Event.Detail.Name = null,
-    windows: [MaxWindows]?window_mod.Window = [_]?window_mod.Window{null} ** MaxWindows,
+    windows: [MaxWindows]?window_mod.Window = @splat(null),
     order: [MaxWindows]WindowId = undefined,
     order_len: usize = 0,
     active_window: WindowId = 0,

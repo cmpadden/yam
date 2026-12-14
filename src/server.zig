@@ -14,13 +14,7 @@ const transport = @import("transport.zig");
 const journal = @import("journal.zig");
 const window_mod = @import("window.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("poll.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("unistd.h");
-    @cInclude("time.h");
-});
+const c = @import("c");
 
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
@@ -55,7 +49,7 @@ pub const Presentation = struct {
     output: output_queue.Queue = .{},
     damage: frame.Damage,
     overlay_damage: frame.Damage,
-    title: [window_mod.NameMax]u8 = [_]u8{0} ** window_mod.NameMax,
+    title: [window_mod.NameMax]u8 = @splat(0),
     title_len: usize = 0,
     title_valid: bool = false,
     frame_dirty: bool = false,
@@ -167,19 +161,49 @@ pub const UiState = struct {
     scroll_offset: u64 = 0,
     copy_cursor_x: u16 = 0,
     copy_cursor_y: u16 = 0,
-    copy_anchor: ?pane_mod.Point = null,
+    copy_anchor: ?pane_mod.TrackedRef = null,
     copy_selection: CopySelection = .character,
     copy_g_pending: bool = false,
+    copy_search: ?pane_mod.Search = null,
+    copy_search_editing: bool = false,
+    copy_search_query: [128]u8 = @splat(0),
+    copy_search_len: usize = 0,
     rename_buffer: [window_mod.NameMax]u8 = undefined,
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
     session_details: bool = false,
     snapshot_notice_saved: bool = false,
     snapshot_notice_until_ms: ?u64 = null,
+    notification_buffer: [228]u8 = @splat(0),
+    notification_len: usize = 0,
+    notification_until_ms: ?u64 = null,
+    pending_bell: bool = false,
 
     pub fn deinit(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
+        self.clearCopyMode();
         self.* = undefined;
+    }
+
+    pub fn clearCopyAnchor(self: *UiState) void {
+        if (self.copy_anchor) |*anchor| anchor.deinit();
+        self.copy_anchor = null;
+        self.copy_selection = .character;
+    }
+
+    pub fn clearCopySearch(self: *UiState) void {
+        if (self.copy_search) |*search| search.deinit();
+        self.copy_search = null;
+        self.copy_search_editing = false;
+        self.copy_search_len = 0;
+    }
+
+    pub fn clearCopyMode(self: *UiState) void {
+        self.clearCopyAnchor();
+        self.clearCopySearch();
+        self.copy_g_pending = false;
+        self.scrolling = false;
+        self.scroll_offset = 0;
     }
 
     pub fn repeatActive(self: *const UiState, now_ms: u64) bool {
@@ -217,17 +241,16 @@ pub const UiState = struct {
         self.picker = null;
         self.session_details = false;
         self.snapshot_notice_until_ms = null;
+        self.notification_len = 0;
+        self.notification_until_ms = null;
+        self.pending_bell = false;
         self.prefix_pending = false;
         self.clearRepeat();
         self.clearLabels();
         self.renaming = false;
-        self.scrolling = false;
-        self.scroll_offset = 0;
+        self.clearCopyMode();
         self.copy_cursor_x = 0;
         self.copy_cursor_y = 0;
-        self.copy_anchor = null;
-        self.copy_selection = .character;
-        self.copy_g_pending = false;
         self.rename_length = 0;
     }
 };
@@ -572,7 +595,7 @@ pub const Server = struct {
             errdefer control.deinit(self.allocator);
             self.handleControl(&control, request, message.payload[header_size..], retry) catch |err| {
                 const code = controlErrorCode(err) orelse return err;
-                const response = protocol.ControlError{ .code = @intFromEnum(code) };
+                const response = protocol.ControlError{ .code = @backingInt(code) };
                 try control.output.enqueue(self.allocator, .control_error, std.mem.asBytes(&response));
             };
             if (control.text_response) {
@@ -819,8 +842,8 @@ pub const Server = struct {
             if (!target_window.panes.contains(request.pane_id)) return error.PaneNotFound;
             target_window.focused_pane = request.pane_id;
         }
-        var split_command_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (config_mod.Config.MaxLaunchText + 1);
-        var split_cwd_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = [_]u8{0} ** (config_mod.Config.MaxLaunchText + 1);
+        var split_command_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = @splat(0);
+        var split_cwd_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = @splat(0);
         const intent: Intent = switch (operation) {
             .split => value: {
                 const direction: layout.SplitDirection = switch (request.directionValue() orelse return error.InvalidControl) {
@@ -921,8 +944,27 @@ pub const Server = struct {
         var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
         if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
+        if (self.ui.notification_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
+        if (self.session.windows[self.session.active_window]) |*window| {
+            var panes = window.panes.valueIterator();
+            while (panes.next()) |pane| {
+                if (pane.renderHoldDeadline()) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
+            }
+        }
         return @intCast(timeout_ms);
+    }
+
+    pub fn expireRenderHolds(self: *Server, now_ms: u64) bool {
+        if (self.session.openCount() == 0) return false;
+        var expired = false;
+        var panes = self.session.active().panes.valueIterator();
+        while (panes.next()) |pane| {
+            if (pane.renderHoldDeadline()) |deadline| {
+                if (now_ms >= deadline) expired = true;
+            }
+        }
+        return expired;
     }
 
     pub fn expireRepeat(self: *Server, now_ms: u64) void {
@@ -933,6 +975,14 @@ pub const Server = struct {
         const until_ms = self.ui.snapshot_notice_until_ms orelse return false;
         if (now_ms < until_ms) return false;
         self.ui.snapshot_notice_until_ms = null;
+        return true;
+    }
+
+    pub fn expireNotification(self: *Server, now_ms: u64) bool {
+        const until_ms = self.ui.notification_until_ms orelse return false;
+        if (now_ms < until_ms) return false;
+        self.ui.notification_until_ms = null;
+        self.ui.notification_len = 0;
         return true;
     }
 
@@ -1219,10 +1269,51 @@ pub const Server = struct {
             };
         }
         const active_window = self.session.active();
+        var terminal_memory_bytes: u64 = 0;
+        var compressed_pages: u64 = 0;
+        var pane_title_buf: [64]u8 = undefined;
+        var pane_title: []const u8 = "";
+        var status_buf: [192]u8 = undefined;
+        var program_status_text: ?[]const u8 = null;
+        if (options.session_details) {
+            for (&self.session.windows) |*maybe_window| {
+                if (maybe_window.*) |*window| {
+                    var panes = window.panes.valueIterator();
+                    while (panes.next()) |pane| {
+                        if (pane.handle) |handle| {
+                            if (handle.memoryUsage()) |mem| {
+                                terminal_memory_bytes += mem.resident_bytes;
+                                compressed_pages += mem.compressed_pages;
+                            }
+                        }
+                    }
+                }
+            }
+            if (active_window.focused_pane) |pane_id| {
+                if (active_window.panes.get(pane_id)) |pane| {
+                    if (pane.handle) |handle| {
+                        pane_title = handle.title(&pane_title_buf);
+                        const st = handle.programStatus();
+                        if (st.active) {
+                            program_status_text = formatProgramStatus(st, &status_buf);
+                        }
+                    }
+                }
+            }
+        }
+        const search_summary: pane_mod.SearchSummary = if (self.ui.copy_search) |*search| search.summary() else .{};
         var overlay: ?compositor.Overlay = if (rename) |name|
             .{ .rename = name }
         else if (scroll_status) |status|
-            .{ .scroll = .{ .offset = status.offset, .maximum = status.maximum, .cursor = options.copy_cursor } }
+            .{ .scroll = .{
+                .offset = status.offset,
+                .maximum = status.maximum,
+                .cursor = options.copy_cursor,
+                .search_query = if (self.ui.copy_search_editing or self.ui.copy_search_len != 0) self.ui.copy_search_query[0..self.ui.copy_search_len] else null,
+                .search_editing = self.ui.copy_search_editing,
+                .search_matches = search_summary.total_matches,
+                .search_selected = search_summary.selected_index,
+            } }
         else if (picker_view) |view|
             .{ .picker = view }
         else if (options.session_details)
@@ -1231,6 +1322,10 @@ pub const Server = struct {
                 .active_name = active_window.nameSlice(),
                 .window_count = self.session.openCount(),
                 .pane_count = active_window.panes.count(),
+                .terminal_memory_bytes = terminal_memory_bytes,
+                .compressed_pages = compressed_pages,
+                .pane_title = pane_title,
+                .program_status = program_status_text,
                 .bindings = &binding_hints,
                 .diagnostics = if (self.diagnostics.any()) .{
                     .handshake_failures = self.diagnostics.handshake.count,
@@ -1256,12 +1351,20 @@ pub const Server = struct {
         if (overlay == null and self.ui.snapshot_notice_until_ms != null) {
             overlay = .{ .notice = if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed" };
         }
+        if (overlay == null and self.ui.notification_until_ms != null and self.ui.notification_len != 0) {
+            overlay = .{ .notice = self.ui.notification_buffer[0..self.ui.notification_len] };
+        }
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, monotonicMilliseconds());
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
+        // Wrap outer presentation transactions in DEC synchronized output
+        // (mode 2026) so capable terminals commit cell diffs and cursor
+        // updates atomically without flicker. Terminals that do not support
+        // private mode 2026 safely ignore it.
+        try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026h");
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
         if (!self.presentation.title_valid or !std.mem.eql(u8, self.presentation.title[0..self.presentation.title_len], active_title)) {
@@ -1273,7 +1376,7 @@ pub const Server = struct {
         }
         if (rename) |name| {
             var sequence: [48]u8 = undefined;
-            const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{
+            const bytes = try std.fmt.bufPrint(&sequence, "\x1b[2 q\x1b[?25h\x1b[{d};{d}H", .{
                 self.presentation.desired.height,
                 compositor.renameCursorX(name.len, self.presentation.desired.width) + 1,
             });
@@ -1281,6 +1384,11 @@ pub const Server = struct {
         } else if (if (overlay) |value| value.hidesCursor() else false) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(self.allocator, &self.session, &self.presentation.render_bytes);
+        try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026l");
+        if (self.ui.pending_bell) {
+            try self.presentation.render_bytes.append(self.allocator, 0x07);
+            self.ui.pending_bell = false;
+        }
         // The in-process terminal attachment receives ANSI directly. Socket
         // clients receive the same transaction inside one protocol frame so
         // control messages and presentation bytes never share an ambiguous
@@ -1348,8 +1456,9 @@ pub const Server = struct {
             if (poll_result < 0) continue;
             if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx, self);
             const now_ms = monotonicMilliseconds();
+            if (poll_result == 0 and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
             self.expireRepeat(now_ms);
-            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) };
+            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) or self.expireRenderHolds(now_ms) };
 
             self.serviceListener(listener, poll_set);
 
@@ -1398,7 +1507,8 @@ pub const Server = struct {
                 }
             }
 
-            if (self.drainPanes()) effects.redraw = true;
+            if (self.drainPanes(now_ms)) effects.redraw = true;
+            if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
             if (try self.reapExitedPanes()) effects.layout_changed = true;
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
@@ -1554,7 +1664,7 @@ pub const Server = struct {
 
     /// Flushes pending pane input and drains ready PTY output under a shared
     /// byte budget. Returns true when the active window produced output.
-    fn drainPanes(self: *Server) bool {
+    fn drainPanes(self: *Server, now_ms: u64) bool {
         var redraw = false;
         // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
         // stay readable and are picked up by the next poll turn.
@@ -1571,12 +1681,62 @@ pub const Server = struct {
             switch (handle.drain()) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);
+                    pane.updateRenderHold(now_ms);
                     if (target.window == self.session.active_window) redraw = true;
                 },
                 .would_block, .eof, .failed => {},
             }
         }
         return redraw;
+    }
+
+    /// Consume edge-triggered pane effects captured by libghostty callbacks
+    /// (BEL, desktop notifications, and OSC 52/5522 clipboard writes).
+    fn drainPaneEffects(self: *Server, now_ms: u64) !bool {
+        var redraw = false;
+        var clip_buf: [64 * 1024]u8 = undefined;
+        for (&self.session.windows) |*maybe_window| {
+            if (maybe_window.*) |*window| {
+                var panes = window.panes.valueIterator();
+                while (panes.next()) |pane| {
+                    const handle = pane.handle orelse continue;
+                    if (handle.takeBell()) {
+                        self.ui.pending_bell = true;
+                        redraw = true;
+                    }
+                    if (handle.takeNotification()) |note| {
+                        const formatted = if (note.title_len != 0 and note.body_len != 0)
+                            std.fmt.bufPrint(&self.ui.notification_buffer, "{s}: {s}", .{ note.titleSlice(), note.bodySlice() }) catch note.bodySlice()
+                        else if (note.body_len != 0)
+                            std.fmt.bufPrint(&self.ui.notification_buffer, "{s}", .{note.bodySlice()}) catch ""
+                        else
+                            std.fmt.bufPrint(&self.ui.notification_buffer, "{s}", .{note.titleSlice()}) catch "";
+                        self.ui.notification_len = formatted.len;
+                        if (self.ui.notification_len != 0) {
+                            self.ui.notification_until_ms = now_ms + 3_000;
+                            redraw = true;
+                        }
+                    }
+                    if (handle.takeClipboard(&clip_buf)) |copied| {
+                        try self.session.replacePasteBuffer(copied);
+                    }
+                }
+            }
+        }
+        return redraw;
+    }
+
+    /// Run at most one bounded incremental scrollback compression step across
+    /// quiet panes on an idle poll turn.
+    fn stepIdleCompression(self: *Server, now_ms: u64) void {
+        for (&self.session.windows) |*maybe_window| {
+            if (maybe_window.*) |*window| {
+                var panes = window.panes.valueIterator();
+                while (panes.next()) |pane| {
+                    if (pane.stepIdleCompression(now_ms)) return;
+                }
+            }
+        }
     }
 
     /// Removes panes whose process exited and closes windows left empty.
@@ -1600,7 +1760,7 @@ pub const Server = struct {
             const window = &(session.windows[target.window] orelse continue);
             const clear_scroll = self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane;
             try session.closePane(target.window, target.pane, true);
-            if (clear_scroll) self.ui.scrolling = false;
+            if (clear_scroll) self.ui.clearCopyMode();
             layout_changed = true;
         }
         return layout_changed;
@@ -1812,8 +1972,9 @@ pub const Server = struct {
         effects.redraw = true;
     }
 
-    /// Copy mode owns a logical cursor inside the focused pane's viewport and
-    /// scrolls the pane's history when the cursor would leave it.
+    /// Copy mode owns a logical cursor inside the focused pane's viewport,
+    /// durable tracked selection anchors, OSC 133 prompt jumps, and
+    /// incremental scrollback search.
     fn handleCopyModeByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
         const session = &self.session;
         const ui = &self.ui;
@@ -1823,55 +1984,94 @@ pub const Server = struct {
         const previous_offset = ui.scroll_offset;
         const height = pane.rect.height;
         const width = pane.rect.width;
+
+        if (ui.copy_search_editing) {
+            if (byte == 0x1b or byte == '\r' or byte == '\n') {
+                ui.copy_search_editing = false;
+            } else if (byte == 0x7f or byte == 0x08) {
+                if (ui.copy_search_len != 0) ui.copy_search_len -= 1;
+                try updateCopySearch(ui, handle);
+            } else if (isPrintable(byte) and ui.copy_search_len < ui.copy_search_query.len) {
+                ui.copy_search_query[ui.copy_search_len] = byte;
+                ui.copy_search_len += 1;
+                try updateCopySearch(ui, handle);
+            }
+            if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
+            effects.redraw = true;
+            return;
+        }
+
         if (ui.copy_g_pending) {
             ui.copy_g_pending = false;
             if (config.matches(.scroll_word_end, byte)) {
                 copyWordBackward(handle, ui, width, height, true);
             } else {
-                ui.scroll_offset = handle.scroll(-std.math.maxInt(i64));
+                ui.scroll_offset = handle.scrollTop();
                 ui.copy_cursor_y = 0;
             }
+        } else if (byte == '/') {
+            ui.clearCopyAnchor();
+            if (ui.copy_search == null) ui.copy_search = try pane_mod.Search.init(handle);
+            ui.copy_search_len = 0;
+            ui.copy_search_editing = true;
+            try updateCopySearch(ui, handle);
+        } else if (byte == 'n' or byte == 'N') {
+            if (ui.copy_search) |*search| {
+                const moved = if (byte == 'n') try search.selectNext() else try search.selectPrev();
+                if (moved) {
+                    if (handle.scrollbar()) |sb| ui.scroll_offset = sb.offset;
+                    if (search.selectedMatch()) |match| try handle.installSelection(match);
+                }
+            }
+        } else if (byte == '[') {
+            ui.scroll_offset = handle.scrollPrompt(-1);
+        } else if (byte == ']') {
+            ui.scroll_offset = handle.scrollPrompt(1);
         } else if (config.matches(.scroll_select, byte)) {
             if (ui.copy_anchor != null) {
-                ui.copy_anchor = null;
+                ui.clearCopyAnchor();
                 handle.clearSelection();
             } else {
                 handle.clearSelection();
-                ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+                ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
                 ui.copy_selection = .character;
             }
         } else if (config.matches(.scroll_select_line, byte)) {
             if (ui.copy_anchor != null and ui.copy_selection == .line) {
-                ui.copy_anchor = null;
+                ui.clearCopyAnchor();
                 handle.clearSelection();
             } else {
                 handle.clearSelection();
-                ui.copy_anchor = .{ .x = 0, .y = ui.copy_cursor_y };
+                ui.clearCopyAnchor();
+                ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = 0, .y = ui.copy_cursor_y });
                 // Keep the logical cursor aligned with the linewise endpoint.
                 ui.copy_cursor_x = width -| 1;
                 ui.copy_selection = .line;
             }
         } else if (config.matches(.scroll_select_rectangle, byte)) {
-            if (ui.copy_anchor == null) ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
+            if (ui.copy_anchor == null) ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
             ui.copy_selection = .block;
         } else if (config.matches(.scroll_select_swap, byte)) {
             if (ui.copy_anchor) |anchor| {
-                ui.copy_anchor = .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y };
-                ui.copy_cursor_x = anchor.x;
-                ui.copy_cursor_y = anchor.y;
+                if (anchor.viewportPoint()) |old_anchor| {
+                    try anchor.setViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
+                    ui.copy_cursor_x = old_anchor.x;
+                    ui.copy_cursor_y = old_anchor.y;
+                }
             }
         } else if (config.matches(.scroll_yank, byte)) {
-            if (ui.copy_anchor != null) {
+            if (handle.hasSelection()) {
                 const copied = try handle.copySelection(self.allocator, ui.copy_selection == .line);
                 defer self.allocator.free(copied);
                 try session.replacePasteBuffer(copied);
                 try self.queueClipboard(session.paste_buffer.items);
-                ui.copy_anchor = null;
+                ui.clearCopyAnchor();
                 handle.clearSelection();
             }
         } else if (config.matches(.scroll_clear_selection, byte)) {
             ui.copy_g_pending = false;
-            ui.copy_anchor = null;
+            ui.clearCopyAnchor();
+            ui.clearCopySearch();
             handle.clearSelection();
         } else if (config.matches(.scroll_half_up, byte) or config.matches(.scroll_page_up, byte)) {
             const amount: u16 = if (config.matches(.scroll_page_up, byte)) height else @intCast(@max(1, height / 2));
@@ -1911,26 +2111,46 @@ pub const Server = struct {
             ui.copy_cursor_y = @intCast(height -| 1);
         } else if (config.matches(.scroll_cancel, byte)) {
             handle.clearSelection();
-            ui.copy_anchor = null;
             handle.scrollBottom();
-            ui.scroll_offset = 0;
-            ui.scrolling = false;
+            ui.clearCopyMode();
         }
         if (ui.copy_anchor) |anchor| {
-            const endpoint: pane_mod.Point = switch (ui.copy_selection) {
-                .line => .{ .x = @intCast(width -| 1), .y = ui.copy_cursor_y },
-                else => .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y },
-            };
-            try handle.setSelection(anchor, endpoint, ui.copy_selection == .block);
+            if (anchor.hasValue()) {
+                const endpoint: pane_mod.Point = switch (ui.copy_selection) {
+                    .line => .{ .x = @intCast(width -| 1), .y = ui.copy_cursor_y },
+                    else => .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y },
+                };
+                try handle.setSelectionTracked(anchor, endpoint, ui.copy_selection == .block);
+            } else {
+                ui.clearCopyAnchor();
+                handle.clearSelection();
+            }
         }
         if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
         effects.redraw = true;
     }
 
+    fn updateCopySearch(ui: *UiState, handle: pane_mod.Handle) !void {
+        const search = &(ui.copy_search orelse return);
+        const query = ui.copy_search_query[0..ui.copy_search_len];
+        try search.setNeedle(query);
+        if (query.len == 0) {
+            handle.clearSelection();
+            return;
+        }
+        try search.run();
+        if (try search.selectNext()) {
+            if (handle.scrollbar()) |sb| ui.scroll_offset = sb.offset;
+            if (search.selectedMatch()) |match| try handle.installSelection(match);
+        } else {
+            handle.clearSelection();
+        }
+    }
+
     /// Page bindings scroll the viewport even when the logical cursor is not
     /// at an edge. Cursor motions (`j`/`k`) use `copyMoveVertical` instead.
     fn copyScrollViewport(handle: pane_mod.Handle, ui: *UiState, rows: i64) void {
-        if (rows != 0) ui.scroll_offset = handle.scroll(rows);
+        if (rows != 0) ui.scroll_offset = handle.scroll(@intCast(rows));
     }
 
     fn copyMoveVertical(handle: pane_mod.Handle, ui: *UiState, height: u16, rows: i64) void {
@@ -1938,7 +2158,7 @@ pub const Server = struct {
         if (rows < 0) {
             const amount: u16 = @intCast(@min(-rows, @as(i64, std.math.maxInt(u16))));
             if (amount > ui.copy_cursor_y) {
-                ui.scroll_offset = handle.scroll(-@as(i64, amount - ui.copy_cursor_y));
+                ui.scroll_offset = handle.scroll(-@as(isize, amount - ui.copy_cursor_y));
                 ui.copy_cursor_y = 0;
             } else ui.copy_cursor_y -= amount;
         } else {
@@ -2105,18 +2325,29 @@ pub const Server = struct {
             const window = session.active();
             const pane = window.panes.get(window.focused_pane orelse return) orelse return;
             const handle = pane.handle orelse return;
+            ui.clearCopyMode();
             ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
-            const cursor = handle.cursor();
-            ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
-            ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
-            ui.copy_anchor = null;
-            ui.copy_selection = .character;
-            ui.copy_g_pending = false;
+            if (handle.cursor()) |cursor| {
+                ui.copy_cursor_x = @intCast(@min(cursor.x, pane.rect.width -| 1));
+                ui.copy_cursor_y = @intCast(@min(cursor.y, pane.rect.height -| 1));
+            } else {
+                ui.copy_cursor_x = 0;
+                ui.copy_cursor_y = @intCast(pane.rect.height -| 1);
+            }
             handle.clearSelection();
             ui.scrolling = true;
             effects.redraw = true;
         } else if (config.matches(.paste, byte)) {
-            try writeFocused(session, session.paste_buffer.items);
+            const window = session.active();
+            if (window.panes.get(window.focused_pane orelse return)) |pane| {
+                if (pane.handle) |handle| {
+                    const encoded = try handle.encodePaste(self.allocator, session.paste_buffer.items);
+                    defer self.allocator.free(encoded);
+                    try writeFocused(session, encoded);
+                } else {
+                    try writeFocused(session, session.paste_buffer.items);
+                }
+            }
         } else if (config.spawnBinding(byte)) |binding| {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
@@ -2189,7 +2420,14 @@ pub const Server = struct {
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
         try window.panes.ensureUnusedCapacity(session.allocator, 1);
-        var handle = pane_mod.Handle.spawnInSession(shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
+        var inherited_cwd_buf: [512]u8 = undefined;
+        const effective_cwd: ?[*:0]const u8 = cwd orelse inherited: {
+            const source_pane = window.panes.get(split_source) orelse break :inherited null;
+            const source_handle = source_pane.handle orelse break :inherited null;
+            const path = source_handle.pwd(&inherited_cwd_buf) orelse break :inherited null;
+            break :inherited if (c.access(path.ptr, c.X_OK) == 0) path.ptr else null;
+        };
+        var handle = pane_mod.Handle.spawnInSession(shell, command, effective_cwd, 1, 1, self.sessionId()) catch |err| {
             self.diagnostics.spawn.record(err);
             return false;
         };
@@ -2341,6 +2579,23 @@ fn queueTitle(allocator: std.mem.Allocator, window: *const window_mod.Window, ou
     try output.appendSlice(allocator, "\x1b\\");
 }
 
+fn formatProgramStatus(status: pane_mod.ProgramStatus, buf: []u8) ?[]const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    writer.writeAll(status.stateLabel()) catch return null;
+    if (status.app_len != 0) writer.print(" ({s})", .{status.appSlice()}) catch return null;
+    if (status.progress >= 0) writer.print(" {d}%", .{status.progress}) catch return null;
+    if (status.message_len != 0) writer.print(": {s}", .{status.messageSlice()}) catch return null;
+    return writer.buffered();
+}
+
+fn decscusrCode(cursor: pane_mod.Cursor) u8 {
+    return switch (cursor.shape) {
+        .block, .hollow_block => if (cursor.blinking) 1 else 2,
+        .underline => if (cursor.blinking) 3 else 4,
+        .bar => if (cursor.blinking) 5 else 6,
+    };
+}
+
 fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, output: *ansi.Buffer) !void {
     const window = session.active();
     const pane = window.panes.get(window.focused_pane orelse return) orelse return;
@@ -2352,8 +2607,8 @@ fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, outp
     }
     const x = pane.rect.x + @min(cursor.x, pane.rect.width - 1);
     const y = pane.rect.y + @min(cursor.y, pane.rect.height - 1);
-    var sequence: [48]u8 = undefined;
-    const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
+    var sequence: [64]u8 = undefined;
+    const bytes = try std.fmt.bufPrint(&sequence, "\x1b[{d} q\x1b[?25h\x1b[{d};{d}H", .{ decscusrCode(cursor), y + 1, x + 1 });
     try output.appendSlice(allocator, bytes);
 }
 
@@ -2910,7 +3165,7 @@ test "linewise visual selection moves its endpoint to the line end" {
 
     try std.testing.expectEqual(@as(u16, 79), server.ui.copy_cursor_x);
     try std.testing.expectEqual(CopySelection.line, server.ui.copy_selection);
-    try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.copy_anchor.?);
+    try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.copy_anchor.?.viewportPoint().?);
 }
 
 test "visual word motions advance through successive words" {
@@ -2924,24 +3179,25 @@ test "visual word motions advance through successive words" {
     }
 
     var ui = UiState{};
-    ui.copy_anchor = .{ .x = 0, .y = 0 };
+    defer ui.deinit();
+    ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = 0, .y = 0 });
     Server.copyWordEnd(handle, &ui, 80, 24);
-    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
     try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
     Server.copyWordEnd(handle, &ui, 80, 24);
-    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
     try std.testing.expectEqual(@as(u16, 6), ui.copy_cursor_x);
     Server.copyWordEnd(handle, &ui, 80, 24);
-    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
     try std.testing.expectEqual(@as(u16, 12), ui.copy_cursor_x);
 
     ui.copy_cursor_x = 0;
     handle.clearSelection();
     Server.copyWordForward(handle, &ui, 80, 24);
-    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
     try std.testing.expectEqual(@as(u16, 4), ui.copy_cursor_x);
     Server.copyWordForward(handle, &ui, 80, 24);
-    try handle.setSelection(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
+    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
     try std.testing.expectEqual(@as(u16, 8), ui.copy_cursor_x);
 }
 

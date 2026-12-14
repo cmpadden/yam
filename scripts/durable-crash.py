@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory(prefix="yam-live-", dir="/tmp") as directory:
         metadata.unlink()
         rejected = subprocess.run([yam, "session", "delete", session_id], env=env,
                                   capture_output=True, text=True, timeout=15)
-        assert rejected.returncode != 0 and "still live" in rejected.stderr
+        assert rejected.returncode != 0 and "already live" in rejected.stderr
         assert (Path(directory) / ".yam" / "sessions" / session_id / "events.log").exists()
         metadata.write_bytes(original_metadata)
         metadata.chmod(0o600)

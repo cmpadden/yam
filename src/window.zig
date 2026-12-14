@@ -2,9 +2,17 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const pane_bridge = @import("pane.zig");
 const frame = @import("frame.zig");
-const snapshot = @import("snapshot.zig");
 
 pub const PaneId = layout.PaneId;
+
+/// Maximum time a pane's synchronized-output hold (DEC mode 2026) may defer
+/// extraction before yam renders anyway, preventing a wedged TUI from stalling
+/// display updates indefinitely.
+pub const render_hold_timeout_ms: u64 = 150;
+
+/// Minimum idle duration before yam starts incremental scrollback compression
+/// for a quiet pane.
+pub const idle_compression_delay_ms: u64 = 2_000;
 
 /// Migrating ownership means a Pane in Zig holds the process/PTY/terminal
 /// handles that the C bridge (libghostty + forkpty) will attach. The model and
@@ -13,9 +21,13 @@ pub const Pane = struct {
     handle: ?pane_bridge.Handle = null,
     /// Cached pane-local semantic image. libghostty updates only dirty rows.
     render_frame: ?frame.Frame = null,
-    /// Reused C-bridge extraction buffers. Their capacity tracks the largest
-    /// geometry/grapheme snapshot seen by this pane.
-    snapshot_scratch: snapshot.Scratch = .{},
+    /// Monotonic timestamp when this pane entered a synchronized-output hold
+    /// (DEC mode 2026), or null when unheld.
+    render_hold_since_ms: ?u64 = null,
+    /// Compression activity token last observed for idle scrollback compression.
+    last_compression_activity: u64 = 0,
+    last_activity_ms: u64 = 0,
+    compression_complete: bool = false,
     /// Bytes accepted from outer-terminal input but not yet accepted by this
     /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
     pending_input: std.ArrayListUnmanaged(u8) = .empty,
@@ -28,9 +40,56 @@ pub const Pane = struct {
     pub fn deinit(self: *Pane) void {
         if (self.handle) |*handle| handle.deinit();
         if (self.render_frame) |*render_frame| render_frame.deinit();
-        self.snapshot_scratch.deinit(std.heap.c_allocator);
         self.pending_input.deinit(std.heap.c_allocator);
         self.* = .{};
+    }
+
+    /// Synchronize render-hold timing with the pane's current mode 2026 state.
+    pub fn updateRenderHold(self: *Pane, now_ms: u64) void {
+        const held = if (self.handle) |handle| handle.renderHeld() else false;
+        if (held) {
+            if (self.render_hold_since_ms == null) self.render_hold_since_ms = now_ms;
+        } else {
+            self.render_hold_since_ms = null;
+        }
+    }
+
+    /// True while a synchronized-output hold is active and within its timeout.
+    pub fn renderDeferred(self: *const Pane, now_ms: u64) bool {
+        const handle = self.handle orelse return false;
+        if (!handle.renderHeld()) return false;
+        const since = self.render_hold_since_ms orelse return false;
+        return now_ms -| since < render_hold_timeout_ms;
+    }
+
+    pub fn renderHoldDeadline(self: *const Pane) ?u64 {
+        const handle = self.handle orelse return null;
+        if (!handle.renderHeld()) return null;
+        const since = self.render_hold_since_ms orelse return null;
+        return since + render_hold_timeout_ms;
+    }
+
+    /// Perform at most one bounded incremental scrollback compression step
+    /// once the pane has remained quiet past `idle_compression_delay_ms`.
+    /// Returns true if compression work ran this turn.
+    pub fn stepIdleCompression(self: *Pane, now_ms: u64) bool {
+        const handle = self.handle orelse return false;
+        const activity = handle.compressionActivity();
+        if (activity != self.last_compression_activity or self.last_activity_ms == 0) {
+            self.last_compression_activity = activity;
+            self.last_activity_ms = now_ms;
+            self.compression_complete = false;
+            return false;
+        }
+        if (self.compression_complete) return false;
+        if (now_ms -| self.last_activity_ms < idle_compression_delay_ms) return false;
+        switch (handle.compressIncremental()) {
+            .pending => return true,
+            .complete, .unsupported => {
+                self.compression_complete = true;
+                return true;
+            },
+        }
     }
 
     pub fn resizeHandle(self: *Pane, columns: u16, rows: u16) !void {
@@ -104,7 +163,7 @@ pub const Pane = struct {
 test "pane input queues have a hard bound and preserve accepted byte order" {
     var pane: Pane = .{};
     defer pane.deinit();
-    try pane.queueInput(&([_]u8{'x'} ** Pane.max_input_bytes));
+    try pane.queueInput(&@as([Pane.max_input_bytes]u8, @splat('x')));
     try std.testing.expectError(error.PaneInputBackpressure, pane.queueInput("y"));
     try std.testing.expectEqual(@as(usize, Pane.max_input_bytes), pane.pending_input.items.len);
     pane.input_start = Pane.max_input_bytes - 1;
@@ -116,7 +175,7 @@ pub const NameMax = 64;
 
 pub const Window = struct {
     allocator: std.mem.Allocator,
-    name: [NameMax]u8 = [_]u8{0} ** NameMax,
+    name: [NameMax]u8 = @splat(0),
     tree: layout.Tree,
     panes: std.AutoHashMapUnmanaged(PaneId, Pane) = .empty,
     focused_pane: ?PaneId = null,

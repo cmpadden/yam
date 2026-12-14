@@ -1,5 +1,4 @@
 #include "pane_bridge.h"
-#include "vt_snapshot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,11 +18,29 @@
 #include <pty.h>
 #endif
 
+#ifndef YAM_VERSION
+#define YAM_VERSION "0.0.0"
+#endif
+
+// Match yam's bounded paste buffer so a malicious OSC 52 / 5522 payload cannot
+// grow daemon memory unboundedly.
+#define YAM_MAX_CLIPBOARD_BYTES (64 * 1024)
+
 struct YamPane {
   int pty_master;
   pid_t child;
   GhosttyTerminal terminal;
-  YamVtRenderCache *render_cache;
+  uint16_t columns;
+  uint16_t rows;
+  bool render_held;
+  bool bell_pending;
+  bool notification_pending;
+  YamNotification notification;
+  YamProgramStatus program_status;
+  YamProgressReport progress_report;
+  bool clipboard_pending;
+  uint8_t *clipboard_bytes;
+  size_t clipboard_len;
 };
 
 typedef struct {
@@ -32,6 +49,14 @@ typedef struct {
 } YamChildEnvironment;
 
 extern char **environ;
+
+static void copy_bounded(char *dst, size_t dst_cap, size_t *dst_len,
+                         GhosttyString src) {
+  const size_t n = src.len < dst_cap ? src.len : dst_cap;
+  if (n != 0 && src.ptr)
+    memcpy(dst, src.ptr, n);
+  *dst_len = n;
+}
 
 static void child_environment_free(YamChildEnvironment *environment) {
   if (!environment) return;
@@ -110,6 +135,180 @@ static void terminal_write_pty(GhosttyTerminal terminal, void *userdata,
     (void)write_all(pane->pty_master, bytes, length);
 }
 
+static void terminal_render_hold(GhosttyTerminal terminal, void *userdata,
+                                 bool held) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (pane)
+    pane->render_held = held;
+}
+
+static void terminal_bell(GhosttyTerminal terminal, void *userdata) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (pane)
+    pane->bell_pending = true;
+}
+
+static GhosttyString terminal_xtversion(GhosttyTerminal terminal,
+                                        void *userdata) {
+  (void)terminal;
+  (void)userdata;
+  static const char version[] = "yam " YAM_VERSION;
+  return (GhosttyString){.ptr = (const uint8_t *)version,
+                         .len = sizeof(version) - 1};
+}
+
+static bool terminal_size(GhosttyTerminal terminal, void *userdata,
+                          GhosttySizeReportSize *out_size) {
+  (void)terminal;
+  const YamPane *pane = userdata;
+  if (!pane || !out_size)
+    return false;
+  out_size->rows = pane->rows;
+  out_size->columns = pane->columns;
+  out_size->cell_width = 0;
+  out_size->cell_height = 0;
+  return true;
+}
+
+static bool terminal_device_attributes(GhosttyTerminal terminal, void *userdata,
+                                       GhosttyDeviceAttributes *out_attrs) {
+  (void)terminal;
+  (void)userdata;
+  if (!out_attrs)
+    return false;
+  out_attrs->primary.conformance_level = 62;
+  out_attrs->primary.features[0] = GHOSTTY_DA_FEATURE_ANSI_COLOR;
+  out_attrs->primary.features[1] = GHOSTTY_DA_FEATURE_CLIPBOARD;
+  out_attrs->primary.num_features = 2;
+  out_attrs->secondary.device_type = GHOSTTY_DA_DEVICE_TYPE_VT220;
+  out_attrs->secondary.firmware_version = 1;
+  out_attrs->secondary.rom_cartridge = 0;
+  out_attrs->tertiary.unit_id = 0;
+  return true;
+}
+
+static void terminal_desktop_notification(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalDesktopNotification *notification) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (!pane || !notification)
+    return;
+  copy_bounded(pane->notification.title, sizeof(pane->notification.title),
+               &pane->notification.title_len, notification->title);
+  copy_bounded(pane->notification.body, sizeof(pane->notification.body),
+               &pane->notification.body_len, notification->body);
+  pane->notification_pending = true;
+}
+
+static void terminal_progress_report(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalProgressReport *report) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (!pane || !report)
+    return;
+  if (report->state == GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE) {
+    pane->progress_report = (YamProgressReport){0};
+    return;
+  }
+  pane->progress_report.active = true;
+  pane->progress_report.state = (uint8_t)report->state;
+  pane->progress_report.progress = report->progress;
+}
+
+static void terminal_program_status(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalProgramStatus *status) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (!pane || !status)
+    return;
+  if (status->state == GHOSTTY_PROGRAM_STATUS_STATE_CLEAR) {
+    pane->program_status = (YamProgramStatus){0};
+    return;
+  }
+  pane->program_status.active = true;
+  pane->program_status.state = (uint8_t)status->state;
+  pane->program_status.kind = (uint8_t)status->kind;
+  pane->program_status.progress = status->progress;
+  copy_bounded(pane->program_status.app, sizeof(pane->program_status.app),
+               &pane->program_status.app_len, status->app);
+  copy_bounded(pane->program_status.message,
+               sizeof(pane->program_status.message),
+               &pane->program_status.message_len, status->message);
+}
+
+static bool mime_is_text(GhosttyString mime) {
+  if (mime.len == 0)
+    return true;
+  if (!mime.ptr)
+    return false;
+  return (mime.len >= 5 && memcmp(mime.ptr, "text/", 5) == 0);
+}
+
+static void terminal_clipboard_write(GhosttyTerminal terminal, void *userdata,
+                                     const GhosttyClipboardWrite *write) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  GhosttyClipboardWriteReply reply = GHOSTTY_INIT_SIZED(GhosttyClipboardWriteReply);
+  reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
+  if (!pane || !write) {
+    if (write && write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  if (write->contents_len == 0) {
+    free(pane->clipboard_bytes);
+    pane->clipboard_bytes = NULL;
+    pane->clipboard_len = 0;
+    pane->clipboard_pending = true;
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+    if (write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  const GhosttyClipboardContent *chosen = NULL;
+  for (size_t i = 0; i < write->contents_len; i++) {
+    if (mime_is_text(write->contents[i].mime)) {
+      chosen = &write->contents[i];
+      break;
+    }
+  }
+  if (!chosen) {
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;
+    if (write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  if (chosen->data.len > YAM_MAX_CLIPBOARD_BYTES) {
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
+    if (write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  uint8_t *copy = NULL;
+  if (chosen->data.len != 0) {
+    copy = malloc(chosen->data.len);
+    if (!copy) {
+      reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;
+      if (write->reply)
+        write->reply(write, &reply);
+      return;
+    }
+    memcpy(copy, chosen->data.ptr, chosen->data.len);
+  }
+  free(pane->clipboard_bytes);
+  pane->clipboard_bytes = copy;
+  pane->clipboard_len = chosen->data.len;
+  pane->clipboard_pending = true;
+  reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+  if (write->reply)
+    write->reply(write, &reply);
+}
+
 static void terminate_and_reap(YamPane *pane) {
   if (!pane || pane->child <= 0)
     return;
@@ -148,6 +347,8 @@ YamPane *yam_pane_create(const char *shell, const char *command,
     return NULL;
   }
   pane->pty_master = -1;
+  pane->columns = columns;
+  pane->rows = rows;
 
   struct winsize size = {.ws_col = columns, .ws_row = rows};
   pane->child = forkpty(&pane->pty_master, NULL, NULL, &size);
@@ -173,21 +374,65 @@ YamPane *yam_pane_create(const char *shell, const char *command,
       fcntl(pane->pty_master, F_SETFL, flags | O_NONBLOCK) == -1 ||
       fcntl(pane->pty_master, F_SETFD, descriptor_flags | FD_CLOEXEC) == -1 ||
       ghostty_terminal_new(NULL, &pane->terminal, columns, rows) !=
-          GHOSTTY_SUCCESS ||
-      !(pane->render_cache = yam_vt_render_cache_new())) {
+          GHOSTTY_SUCCESS) {
     yam_pane_destroy(pane);
     return NULL;
   }
-  // Keep a useful but bounded history by default. This can become a user
-  // setting without changing pane or viewport ownership.
+  // Keep a useful, memory- and line-bounded history by default, and retain
+  // replay-safe VT continuation bytes so terminal snapshots preserve unfinished
+  // escape sequences and UTF-8 clusters.
   const size_t scrollback_lines = 10000;
+  const size_t scrollback_bytes = 16 * 1024 * 1024;
+  const size_t continuation_bytes = 64 * 1024;
+  const size_t clipboard_max_bytes = YAM_MAX_CLIPBOARD_BYTES;
+  const char *term_env = getenv("TERM");
+  const char *terminfo = (term_env && term_env[0] != '\0' && strlen(term_env) <= 128)
+                             ? term_env
+                             : "xterm-256color";
+  const GhosttyString terminfo_name = {.ptr = (const uint8_t *)terminfo,
+                                       .len = strlen(terminfo)};
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
                             &scrollback_lines);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                            &scrollback_bytes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                            &continuation_bytes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+                            &clipboard_max_bytes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_TERMINFO_NAME,
+                            &terminfo_name);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_USERDATA,
                             pane);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                             (const void *)terminal_write_pty);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+                            (const void *)terminal_render_hold);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_BELL,
+                            (const void *)terminal_bell);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_XTVERSION,
+                            (const void *)terminal_xtversion);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SIZE,
+                            (const void *)terminal_size);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                            (const void *)terminal_device_attributes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                            (const void *)terminal_desktop_notification);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                            (const void *)terminal_progress_report);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                            (const void *)terminal_program_status);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                            (const void *)terminal_clipboard_write);
   return pane;
 }
 
@@ -197,7 +442,7 @@ void yam_pane_destroy(YamPane *pane) {
   terminate_and_reap(pane);
   if (pane->pty_master >= 0)
     (void)close(pane->pty_master);
-  yam_vt_render_cache_free(pane->render_cache);
+  free(pane->clipboard_bytes);
   ghostty_terminal_free(pane->terminal);
   free(pane);
 }
@@ -212,8 +457,59 @@ void *yam_pane_terminal(const YamPane *pane) {
   return pane ? pane->terminal : NULL;
 }
 
-void *yam_pane_render_cache(const YamPane *pane) {
-  return pane ? pane->render_cache : NULL;
+bool yam_pane_render_held(const YamPane *pane) {
+  return pane ? pane->render_held : false;
+}
+
+bool yam_pane_take_bell(YamPane *pane) {
+  if (!pane || !pane->bell_pending)
+    return false;
+  pane->bell_pending = false;
+  return true;
+}
+
+bool yam_pane_take_notification(YamPane *pane, YamNotification *out) {
+  if (!pane || !out || !pane->notification_pending)
+    return false;
+  *out = pane->notification;
+  pane->notification_pending = false;
+  return true;
+}
+
+bool yam_pane_take_clipboard(YamPane *pane, uint8_t *out, size_t cap,
+                             size_t *out_len) {
+  if (!pane || !out_len || !pane->clipboard_pending)
+    return false;
+  if (pane->clipboard_len > cap)
+    return false;
+  if (pane->clipboard_len != 0 && pane->clipboard_bytes && out)
+    memcpy(out, pane->clipboard_bytes, pane->clipboard_len);
+  *out_len = pane->clipboard_len;
+  free(pane->clipboard_bytes);
+  pane->clipboard_bytes = NULL;
+  pane->clipboard_len = 0;
+  pane->clipboard_pending = false;
+  return true;
+}
+
+void yam_pane_program_status(const YamPane *pane, YamProgramStatus *out) {
+  if (!out)
+    return;
+  if (!pane) {
+    *out = (YamProgramStatus){0};
+    return;
+  }
+  *out = pane->program_status;
+}
+
+void yam_pane_progress_report(const YamPane *pane, YamProgressReport *out) {
+  if (!out)
+    return;
+  if (!pane) {
+    *out = (YamProgressReport){0};
+    return;
+  }
+  *out = pane->progress_report;
 }
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
@@ -251,197 +547,14 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
   }
   if (resize_result != GHOSTTY_SUCCESS)
     return false;
+  pane->columns = columns;
+  pane->rows = rows;
   const struct winsize size = {.ws_col = columns, .ws_row = rows};
   if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
-    return false;
-  // Pane frames are recreated at their new dimensions. A terminal reflow does
-  // not promise that libghostty will report every visible row as dirty, so a
-  // retained render cache could repopulate that new frame only partially.
-  // Recreate it to force a complete snapshot on the next composition.
-  yam_vt_render_cache_free(pane->render_cache);
-  pane->render_cache = yam_vt_render_cache_new();
-  if (!pane->render_cache)
     return false;
   // TIOCSWINSZ notifies the slave's foreground process group. Do not signal
   // the original forkpty child ourselves: it may no longer be foreground.
   return true;
-}
-
-bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
-                     bool *visible) {
-  if (!pane || !pane->terminal || !x || !y || !visible)
-    return false;
-  return ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_X,
-                              x) == GHOSTTY_SUCCESS &&
-         ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y,
-                              y) == GHOSTTY_SUCCESS &&
-         ghostty_terminal_get(pane->terminal,
-                              GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
-                              visible) == GHOSTTY_SUCCESS;
-}
-
-uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {
-  if (!pane || !pane->terminal)
-    return 0;
-  GhosttyTerminalScrollbar scrollbar = {0};
-  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
-                           &scrollbar) != GHOSTTY_SUCCESS)
-    return 0;
-  const uint64_t maximum =
-      scrollbar.total > scrollbar.len ? scrollbar.total - scrollbar.len : 0;
-  uint64_t target = scrollbar.offset;
-  if (rows < 0) {
-    const uint64_t amount = (uint64_t)(-(rows + 1)) + 1;
-    target = amount > target ? 0 : target - amount;
-  } else {
-    const uint64_t amount = (uint64_t)rows;
-    target = amount > maximum - target ? maximum : target + amount;
-  }
-  ghostty_terminal_scroll_viewport(
-      pane->terminal,
-      (GhosttyTerminalScrollViewport){
-          .tag = GHOSTTY_SCROLL_VIEWPORT_ROW,
-          .value.row = (size_t)target,
-      });
-  return target;
-}
-
-bool yam_pane_codepoint(const YamPane *pane, uint16_t x, uint16_t y,
-                        uint32_t *codepoint) {
-  if (!pane || !pane->terminal || !codepoint) return false;
-  GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  const GhosttyPoint point = {
-      .tag = GHOSTTY_POINT_TAG_VIEWPORT,
-      .value.coordinate = {.x = x, .y = y},
-  };
-  GhosttyCell cell = 0;
-  if (ghostty_terminal_grid_ref(pane->terminal, point, &ref) != GHOSTTY_SUCCESS ||
-      ghostty_grid_ref_cell(&ref, &cell) != GHOSTTY_SUCCESS)
-    return false;
-  return ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CODEPOINT, codepoint) ==
-         GHOSTTY_SUCCESS;
-}
-
-
-bool yam_pane_selection(YamPane *pane, uint16_t anchor_x, uint16_t anchor_y,
-                        uint16_t cursor_x, uint16_t cursor_y, bool rectangle) {
-  if (!pane || !pane->terminal) return false;
-  GhosttyGridRef anchor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  GhosttyGridRef cursor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  // Once installed, Ghostty owns tracked selection endpoints. Read a fresh
-  // anchor snapshot before replacing the selection so scrolling or incoming
-  // PTY output cannot turn yam's old viewport coordinates into a new anchor.
-  GhosttySelection existing = GHOSTTY_INIT_SIZED(GhosttySelection);
-  const bool has_existing = ghostty_terminal_get(
-      pane->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &existing) == GHOSTTY_SUCCESS;
-  const GhosttyPoint anchor_point = {
-      .tag = GHOSTTY_POINT_TAG_VIEWPORT,
-      .value.coordinate = {.x = anchor_x, .y = anchor_y},
-  };
-  const GhosttyPoint cursor_point = {
-      .tag = GHOSTTY_POINT_TAG_VIEWPORT,
-      .value.coordinate = {.x = cursor_x, .y = cursor_y},
-  };
-  if ((!has_existing &&
-       ghostty_terminal_grid_ref(pane->terminal, anchor_point, &anchor) != GHOSTTY_SUCCESS) ||
-      ghostty_terminal_grid_ref(pane->terminal, cursor_point, &cursor) != GHOSTTY_SUCCESS)
-    return false;
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
-  selection.start = has_existing ? existing.start : anchor;
-  selection.end = cursor;
-  selection.rectangle = rectangle;
-  return ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION,
-                              &selection) == GHOSTTY_SUCCESS;
-}
-
-void yam_pane_clear_selection(YamPane *pane) {
-  if (pane && pane->terminal)
-    (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
-}
-
-bool yam_pane_selection_copy_alloc(YamPane *pane, bool linewise,
-                                   uint8_t **bytes, size_t *length) {
-  if (!pane || !pane->terminal || !bytes || !length) return false;
-  *bytes = NULL;
-  *length = 0;
-  const GhosttyTerminalSelectionFormatOptions options = {
-      .size = sizeof(options),
-      .emit = GHOSTTY_FORMATTER_FORMAT_PLAIN,
-      .unwrap = true,
-      .trim = true,
-      .selection = NULL,
-  };
-  if (ghostty_terminal_selection_format_alloc(pane->terminal, NULL, options,
-                                              bytes, length) != GHOSTTY_SUCCESS)
-    return false;
-
-  // Ghostty intentionally omits pending blank rows at the end of formatted
-  // output. A linewise yank must retain that final selected row, including
-  // when it is blank. Copy into bridge-owned storage so its lifetime remains
-  // uniform after adding that newline.
-  const bool append_newline = linewise &&
-      (*length == 0 || (*bytes)[*length - 1] != '\n');
-  const size_t copied_length = *length + (append_newline ? 1 : 0);
-  if (copied_length == 0) {
-    if (*bytes) ghostty_free(NULL, *bytes, *length);
-    *bytes = NULL;
-    return true;
-  }
-  uint8_t *copied_bytes = malloc(copied_length);
-  if (!copied_bytes) {
-    if (*bytes) ghostty_free(NULL, *bytes, *length);
-    *bytes = NULL;
-    *length = 0;
-    return false;
-  }
-  if (*length != 0) memcpy(copied_bytes, *bytes, *length);
-  if (*bytes) ghostty_free(NULL, *bytes, *length);
-  if (append_newline) copied_bytes[*length] = '\n';
-  *bytes = copied_bytes;
-  *length = copied_length;
-  return true;
-}
-
-void yam_pane_bytes_free(uint8_t *bytes, size_t length) {
-  (void)length;
-  free(bytes);
-}
-
-void yam_pane_scroll_bottom(YamPane *pane) {
-  if (!pane || !pane->terminal)
-    return;
-  ghostty_terminal_scroll_viewport(
-      pane->terminal,
-      (GhosttyTerminalScrollViewport){.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM});
-}
-
-bool yam_pane_scrollbar(const YamPane *pane, uint64_t *total, uint64_t *offset,
-                        uint64_t *visible_rows) {
-  if (!pane || !pane->terminal || !total || !offset || !visible_rows)
-    return false;
-  GhosttyTerminalScrollbar scrollbar = {0};
-  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
-                           &scrollbar) != GHOSTTY_SUCCESS)
-    return false;
-  *total = scrollbar.total;
-  *offset = scrollbar.offset;
-  *visible_rows = scrollbar.len;
-  return true;
-}
-
-bool yam_pane_snapshot_alloc(const YamPane *pane, uint8_t **bytes,
-                             size_t *length) {
-  if (!pane || !pane->terminal || !bytes || !length)
-    return false;
-  *bytes = NULL;
-  *length = 0;
-  return ghostty_snapshot_encode_alloc(pane->terminal, NULL, bytes, length) ==
-         GHOSTTY_SUCCESS;
-}
-
-void yam_pane_snapshot_free(uint8_t *bytes, size_t length) {
-  if (bytes)
-    ghostty_free(NULL, bytes, length);
 }
 
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
