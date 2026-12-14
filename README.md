@@ -9,18 +9,18 @@
 
 ## Build
 
-Requires Zig **0.16.0**. The bundled Ghostty build dependencies currently
-use Zig 0.16 build APIs and do not build with Zig 0.17.
+Requires Zig **0.17.0+** (pinned to **0.17.1** in the project Nix flake).
 
 The project [Nix flake](flake.nix) provides that compiler and `just`; CI runs
 inside the same development shell:
 
 ```sh
 nix develop
-zig version # 0.16.0
+zig version # 0.17.1
 just run
 just build
 just test
+just verify
 just install
 
 # SIGKILL recovery test (requires Python 3; isolated temporary state)
@@ -152,6 +152,8 @@ printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 | `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
 | `Ctrl-b` / `Ctrl-f` | Move up / down one pane. |
 | `g` / `G` | Move to the top / bottom of history. |
+| `[` / `]` | Jump to the previous / next shell prompt (OSC 133). |
+| `/` then `n` / `N` | Search scrollback and step to the next / previous match. |
 | `v` or Space | Enter or leave characterwise visual selection. |
 | `V` | Enter or leave linewise visual selection. |
 | `Ctrl-v` | Enter rectangular visual selection. |

@@ -1,6 +1,6 @@
 .{
     .name = .yam,
-    .version = "0.0.6",
+    .version = "0.1.0",
     .minimum_zig_version = "0.17.0",
     .paths = .{""},
     .dependencies = .{
