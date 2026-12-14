@@ -153,4 +153,28 @@ pub fn build(b: *std.Build) !void {
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_frame_tests.step);
+
+    const verify_exe = b.addExecutable(.{
+        .name = "yam-verify",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/verify_cli.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    verify_exe.root_module.addImport("c", c_mod_release_fast);
+    verify_exe.root_module.addCSourceFiles(.{
+        .root = b.path("src"),
+        .files = &.{ "pane_bridge.c", "transport_bridge.c" },
+    });
+    verify_exe.root_module.addIncludePath(b.path("src"));
+    verify_exe.root_module.addIncludePath(ghostty.path("include"));
+    verify_exe.root_module.addCMacro("GHOSTTY_STATIC", "");
+    verify_exe.root_module.addCMacro("YAM_VERSION", yam_version_macro);
+    verify_exe.root_module.linkLibrary(ghostty_vt);
+    const run_verify = b.addRunArtifact(verify_exe);
+    run_verify.addPassthruArgs();
+    const verify_step = b.step("verify", "Run seeded deterministic simulation verification");
+    verify_step.dependOn(&run_verify.step);
 }
