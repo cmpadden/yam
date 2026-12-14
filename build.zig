@@ -56,6 +56,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }),
     });
+    const yam_version_macro = b.fmt("\"{s}\"", .{version});
     yam.root_module.addOptions("build_options", build_options);
     yam.root_module.addImport("c", c_mod);
     yam.root_module.addCSourceFiles(.{
@@ -65,6 +66,7 @@ pub fn build(b: *std.Build) !void {
     yam.root_module.addIncludePath(b.path("src"));
     yam.root_module.addIncludePath(ghostty.path("include"));
     yam.root_module.addCMacro("GHOSTTY_STATIC", "");
+    yam.root_module.addCMacro("YAM_VERSION", yam_version_macro);
     yam.root_module.linkLibrary(ghostty_vt);
     b.installArtifact(yam);
 
@@ -93,6 +95,7 @@ pub fn build(b: *std.Build) !void {
     benchmark.root_module.addIncludePath(b.path("src"));
     benchmark.root_module.addIncludePath(ghostty.path("include"));
     benchmark.root_module.addCMacro("GHOSTTY_STATIC", "");
+    benchmark.root_module.addCMacro("YAM_VERSION", yam_version_macro);
     benchmark.root_module.linkLibrary(ghostty_vt);
     const run_benchmark = b.addRunArtifact(benchmark);
     const benchmark_step = b.step("benchmark", "Run common-path performance benchmarks");
@@ -115,6 +118,7 @@ pub fn build(b: *std.Build) !void {
     frame_tests.root_module.addIncludePath(b.path("src"));
     frame_tests.root_module.addIncludePath(ghostty.path("include"));
     frame_tests.root_module.addCMacro("GHOSTTY_STATIC", "");
+    frame_tests.root_module.addCMacro("YAM_VERSION", yam_version_macro);
     frame_tests.root_module.addCMacro("YAM_TESTING", "1");
     frame_tests.root_module.linkLibrary(ghostty_vt);
     // Separate process fixture uses production storage paths and never forks
@@ -136,6 +140,7 @@ pub fn build(b: *std.Build) !void {
     crash_fixture.root_module.addIncludePath(b.path("src"));
     crash_fixture.root_module.addIncludePath(ghostty.path("include"));
     crash_fixture.root_module.addCMacro("GHOSTTY_STATIC", "");
+    crash_fixture.root_module.addCMacro("YAM_VERSION", yam_version_macro);
     crash_fixture.root_module.addCMacro("YAM_CRASH_TEST", "1");
     crash_fixture.root_module.linkLibrary(ghostty_vt);
     const crash_run = b.addSystemCommand(&.{"python3"});

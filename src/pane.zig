@@ -22,6 +22,65 @@ pub const SearchSummary = struct {
     selected_index: ?usize = null,
 };
 
+pub const ProgramStatus = struct {
+    pub const State = enum(u8) { idle = 0, working = 1, done = 2, blocked = 3, err = 4 };
+    pub const Kind = enum(u8) { none = 0, permission = 1, question = 2, auth = 3 };
+
+    active: bool = false,
+    state: State = .idle,
+    kind: Kind = .none,
+    progress: i8 = -1,
+    app: [64]u8 = @splat(0),
+    app_len: usize = 0,
+    message: [128]u8 = @splat(0),
+    message_len: usize = 0,
+
+    pub fn appSlice(self: *const ProgramStatus) []const u8 {
+        return self.app[0..self.app_len];
+    }
+
+    pub fn messageSlice(self: *const ProgramStatus) []const u8 {
+        return self.message[0..self.message_len];
+    }
+
+    pub fn stateLabel(self: ProgramStatus) []const u8 {
+        return switch (self.state) {
+            .idle => "idle",
+            .working => "working",
+            .done => "done",
+            .blocked => switch (self.kind) {
+                .permission => "blocked:permission",
+                .question => "blocked:question",
+                .auth => "blocked:auth",
+                .none => "blocked",
+            },
+            .err => "error",
+        };
+    }
+};
+
+pub const ProgressReport = struct {
+    pub const State = enum(u8) { set = 1, err = 2, indeterminate = 3, pause = 4 };
+    active: bool = false,
+    state: State = .indeterminate,
+    progress: i8 = -1,
+};
+
+pub const Notification = struct {
+    title: [64]u8 = @splat(0),
+    title_len: usize = 0,
+    body: [160]u8 = @splat(0),
+    body_len: usize = 0,
+
+    pub fn titleSlice(self: *const Notification) []const u8 {
+        return self.title[0..self.title_len];
+    }
+
+    pub fn bodySlice(self: *const Notification) []const u8 {
+        return self.body[0..self.body_len];
+    }
+};
+
 /// Durable grid reference owned by copy mode. Tracks its cell through live PTY
 /// output, scrolling, scrollback pruning, and resize without coordinate drift.
 pub const TrackedRef = struct {
@@ -172,6 +231,76 @@ pub const Handle = struct {
     /// enabled via `GHOSTTY_TERMINAL_OPT_RENDER_HOLD`.
     pub fn renderHeld(self: Handle) bool {
         return c.yam_pane_render_held(self.raw);
+    }
+
+    pub fn takeBell(self: Handle) bool {
+        return c.yam_pane_take_bell(self.raw);
+    }
+
+    pub fn takeNotification(self: Handle) ?Notification {
+        var raw = std.mem.zeroes(c.YamNotification);
+        if (!c.yam_pane_take_notification(self.raw, &raw)) return null;
+        var out: Notification = .{};
+        out.title_len = @min(raw.title_len, out.title.len);
+        @memcpy(out.title[0..out.title_len], @as([*]const u8, @ptrCast(&raw.title))[0..out.title_len]);
+        out.body_len = @min(raw.body_len, out.body.len);
+        @memcpy(out.body[0..out.body_len], @as([*]const u8, @ptrCast(&raw.body))[0..out.body_len]);
+        return out;
+    }
+
+    pub fn takeClipboard(self: Handle, buf: []u8) ?[]const u8 {
+        var len: usize = 0;
+        if (!c.yam_pane_take_clipboard(self.raw, buf.ptr, buf.len, &len)) return null;
+        return buf[0..len];
+    }
+
+    pub fn programStatus(self: Handle) ProgramStatus {
+        var raw = std.mem.zeroes(c.YamProgramStatus);
+        c.yam_pane_program_status(self.raw, &raw);
+        if (!raw.active) return .{};
+        var out: ProgramStatus = .{
+            .active = true,
+            .state = std.enums.fromInt(ProgramStatus.State, raw.state) orelse .idle,
+            .kind = std.enums.fromInt(ProgramStatus.Kind, raw.kind) orelse .none,
+            .progress = raw.progress,
+            .app_len = @min(raw.app_len, 64),
+            .message_len = @min(raw.message_len, 128),
+        };
+        @memcpy(out.app[0..out.app_len], @as([*]const u8, @ptrCast(&raw.app))[0..out.app_len]);
+        @memcpy(out.message[0..out.message_len], @as([*]const u8, @ptrCast(&raw.message))[0..out.message_len]);
+        return out;
+    }
+
+    pub fn progressReport(self: Handle) ProgressReport {
+        var raw = std.mem.zeroes(c.YamProgressReport);
+        c.yam_pane_progress_report(self.raw, &raw);
+        if (!raw.active) return .{};
+        return .{
+            .active = true,
+            .state = std.enums.fromInt(ProgressReport.State, raw.state) orelse .indeterminate,
+            .progress = raw.progress,
+        };
+    }
+
+    /// Copy the pane's current OSC 0/2 title into `buf`.
+    pub fn title(self: Handle, buf: []u8) []const u8 {
+        var raw = std.mem.zeroes(c.GhosttyString);
+        if (c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_TITLE, &raw) != c.GHOSTTY_SUCCESS or raw.len == 0 or raw.ptr == null) {
+            return "";
+        }
+        const n = @min(raw.len, buf.len);
+        @memcpy(buf[0..n], raw.ptr[0..n]);
+        return buf[0..n];
+    }
+
+    /// Decode the pane's current OSC 7/9/1337 working directory into a
+    /// null-terminated filesystem path suitable for spawning new panes.
+    pub fn pwd(self: Handle, buf: []u8) ?[:0]const u8 {
+        var raw = std.mem.zeroes(c.GhosttyString);
+        if (c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_PWD, &raw) != c.GHOSTTY_SUCCESS or raw.len == 0 or raw.ptr == null) {
+            return null;
+        }
+        return decodePwdPath(raw.ptr[0..raw.len], buf);
     }
 
     pub fn resize(self: Handle, columns: u16, rows: u16) !void {
@@ -478,6 +607,40 @@ pub fn encodePasteBytes(allocator: std.mem.Allocator, bytes: []const u8, bracket
     return allocator.realloc(out, written);
 }
 
+pub fn decodePwdPath(raw: []const u8, buf: []u8) ?[:0]const u8 {
+    if (raw.len == 0 or buf.len < 2) return null;
+    var path = raw;
+    if (std.mem.startsWith(u8, raw, "file://")) {
+        const after_scheme = raw["file://".len..];
+        const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return null;
+        path = after_scheme[slash..];
+    }
+    if (path.len == 0 or path[0] != '/') return null;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) {
+        if (out_len + 1 >= buf.len) return null;
+        if (path[i] == '%' and i + 2 < path.len) {
+            const hi = std.fmt.charToDigit(path[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(path[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                const decoded = (hi.? << 4) | lo.?;
+                if (decoded == 0) return null;
+                buf[out_len] = decoded;
+                out_len += 1;
+                i += 3;
+                continue;
+            }
+        }
+        if (path[i] == 0) return null;
+        buf[out_len] = path[i];
+        out_len += 1;
+        i += 1;
+    }
+    buf[out_len] = 0;
+    return buf[0..out_len :0];
+}
+
 test "updating a linewise selection retains its bottom row" {
     const shell = "/bin/sh";
     const command: [:0]const u8 = "printf 'top\\nmiddle\\nbottom\\n'";
@@ -677,4 +840,57 @@ test "incremental search finds scrollback matches and prompt navigation jumps OS
     try std.testing.expect(mem.resident_bytes > 0);
     _ = handle.compressionActivity();
     _ = handle.compressIncremental();
+}
+
+test "decodePwdPath handles file URIs with percent encoding and bare paths" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/Users/colton/my project", decodePwdPath("file://localhost/Users/colton/my%20project", &buf).?);
+    try std.testing.expectEqualStrings("/tmp/work", decodePwdPath("/tmp/work", &buf).?);
+    try std.testing.expect(decodePwdPath("relative/path", &buf) == null);
+    try std.testing.expect(decodePwdPath("", &buf) == null);
+}
+
+test "pane captures title, pwd, bell, notification, program status, progress, and OSC 52 clipboard" {
+    var handle = try Handle.spawn("/bin/sh", 80, 24);
+    defer handle.deinit();
+
+    const seqs =
+        "\x1b]2;editor-pane\x1b\\" ++
+        "\x1b]7;file://host/tmp/yam%20cwd\x1b\\" ++
+        "\x07" ++
+        "\x1b]777;notify;Build;Finished cleanly\x1b\\" ++
+        "\x1b]9;4;1;75\x1b\\" ++
+        "\x1b]7501;state=blocked:kind=permission:app=pi:msg=QXBwbHk/\x1b\\" ++
+        "\x1b]52;c;aGVsbG8=\x1b\\";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), seqs.ptr, seqs.len);
+
+    var title_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("editor-pane", handle.title(&title_buf));
+
+    var pwd_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("/tmp/yam cwd", handle.pwd(&pwd_buf).?);
+
+    try std.testing.expect(handle.takeBell());
+    try std.testing.expect(!handle.takeBell());
+
+    const note = handle.takeNotification().?;
+    try std.testing.expectEqualStrings("Build", note.titleSlice());
+    try std.testing.expectEqualStrings("Finished cleanly", note.bodySlice());
+    try std.testing.expect(handle.takeNotification() == null);
+
+    const progress = handle.progressReport();
+    try std.testing.expect(progress.active);
+    try std.testing.expectEqual(ProgressReport.State.set, progress.state);
+    try std.testing.expectEqual(@as(i8, 75), progress.progress);
+
+    const status = handle.programStatus();
+    try std.testing.expect(status.active);
+    try std.testing.expectEqual(ProgramStatus.State.blocked, status.state);
+    try std.testing.expectEqual(ProgramStatus.Kind.permission, status.kind);
+    try std.testing.expectEqualStrings("pi", status.appSlice());
+    try std.testing.expectEqualStrings("Apply?", status.messageSlice());
+
+    var clip_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("hello", handle.takeClipboard(&clip_buf).?);
+    try std.testing.expect(handle.takeClipboard(&clip_buf) == null);
 }

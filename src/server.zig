@@ -174,6 +174,10 @@ pub const UiState = struct {
     session_details: bool = false,
     snapshot_notice_saved: bool = false,
     snapshot_notice_until_ms: ?u64 = null,
+    notification_buffer: [228]u8 = @splat(0),
+    notification_len: usize = 0,
+    notification_until_ms: ?u64 = null,
+    pending_bell: bool = false,
 
     pub fn deinit(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
@@ -237,6 +241,9 @@ pub const UiState = struct {
         self.picker = null;
         self.session_details = false;
         self.snapshot_notice_until_ms = null;
+        self.notification_len = 0;
+        self.notification_until_ms = null;
+        self.pending_bell = false;
         self.prefix_pending = false;
         self.clearRepeat();
         self.clearLabels();
@@ -937,6 +944,7 @@ pub const Server = struct {
         var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
         if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
+        if (self.ui.notification_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
         if (self.session.windows[self.session.active_window]) |*window| {
             var panes = window.panes.valueIterator();
@@ -967,6 +975,14 @@ pub const Server = struct {
         const until_ms = self.ui.snapshot_notice_until_ms orelse return false;
         if (now_ms < until_ms) return false;
         self.ui.snapshot_notice_until_ms = null;
+        return true;
+    }
+
+    pub fn expireNotification(self: *Server, now_ms: u64) bool {
+        const until_ms = self.ui.notification_until_ms orelse return false;
+        if (now_ms < until_ms) return false;
+        self.ui.notification_until_ms = null;
+        self.ui.notification_len = 0;
         return true;
     }
 
@@ -1255,6 +1271,10 @@ pub const Server = struct {
         const active_window = self.session.active();
         var terminal_memory_bytes: u64 = 0;
         var compressed_pages: u64 = 0;
+        var pane_title_buf: [64]u8 = undefined;
+        var pane_title: []const u8 = "";
+        var status_buf: [192]u8 = undefined;
+        var program_status_text: ?[]const u8 = null;
         if (options.session_details) {
             for (&self.session.windows) |*maybe_window| {
                 if (maybe_window.*) |*window| {
@@ -1265,6 +1285,17 @@ pub const Server = struct {
                                 terminal_memory_bytes += mem.resident_bytes;
                                 compressed_pages += mem.compressed_pages;
                             }
+                        }
+                    }
+                }
+            }
+            if (active_window.focused_pane) |pane_id| {
+                if (active_window.panes.get(pane_id)) |pane| {
+                    if (pane.handle) |handle| {
+                        pane_title = handle.title(&pane_title_buf);
+                        const st = handle.programStatus();
+                        if (st.active) {
+                            program_status_text = formatProgramStatus(st, &status_buf);
                         }
                     }
                 }
@@ -1293,6 +1324,8 @@ pub const Server = struct {
                 .pane_count = active_window.panes.count(),
                 .terminal_memory_bytes = terminal_memory_bytes,
                 .compressed_pages = compressed_pages,
+                .pane_title = pane_title,
+                .program_status = program_status_text,
                 .bindings = &binding_hints,
                 .diagnostics = if (self.diagnostics.any()) .{
                     .handshake_failures = self.diagnostics.handshake.count,
@@ -1317,6 +1350,9 @@ pub const Server = struct {
         }
         if (overlay == null and self.ui.snapshot_notice_until_ms != null) {
             overlay = .{ .notice = if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed" };
+        }
+        if (overlay == null and self.ui.notification_until_ms != null and self.ui.notification_len != 0) {
+            overlay = .{ .notice = self.ui.notification_buffer[0..self.ui.notification_len] };
         }
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
@@ -1349,6 +1385,10 @@ pub const Server = struct {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(self.allocator, &self.session, &self.presentation.render_bytes);
         try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026l");
+        if (self.ui.pending_bell) {
+            try self.presentation.render_bytes.append(self.allocator, 0x07);
+            self.ui.pending_bell = false;
+        }
         // The in-process terminal attachment receives ANSI directly. Socket
         // clients receive the same transaction inside one protocol frame so
         // control messages and presentation bytes never share an ambiguous
@@ -1418,7 +1458,7 @@ pub const Server = struct {
             const now_ms = monotonicMilliseconds();
             if (poll_result == 0 and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
             self.expireRepeat(now_ms);
-            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireRenderHolds(now_ms) };
+            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) or self.expireRenderHolds(now_ms) };
 
             self.serviceListener(listener, poll_set);
 
@@ -1468,6 +1508,7 @@ pub const Server = struct {
             }
 
             if (self.drainPanes(now_ms)) effects.redraw = true;
+            if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
             if (try self.reapExitedPanes()) effects.layout_changed = true;
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
@@ -1644,6 +1685,42 @@ pub const Server = struct {
                     if (target.window == self.session.active_window) redraw = true;
                 },
                 .would_block, .eof, .failed => {},
+            }
+        }
+        return redraw;
+    }
+
+    /// Consume edge-triggered pane effects captured by libghostty callbacks
+    /// (BEL, desktop notifications, and OSC 52/5522 clipboard writes).
+    fn drainPaneEffects(self: *Server, now_ms: u64) !bool {
+        var redraw = false;
+        var clip_buf: [64 * 1024]u8 = undefined;
+        for (&self.session.windows) |*maybe_window| {
+            if (maybe_window.*) |*window| {
+                var panes = window.panes.valueIterator();
+                while (panes.next()) |pane| {
+                    const handle = pane.handle orelse continue;
+                    if (handle.takeBell()) {
+                        self.ui.pending_bell = true;
+                        redraw = true;
+                    }
+                    if (handle.takeNotification()) |note| {
+                        const formatted = if (note.title_len != 0 and note.body_len != 0)
+                            std.fmt.bufPrint(&self.ui.notification_buffer, "{s}: {s}", .{ note.titleSlice(), note.bodySlice() }) catch note.bodySlice()
+                        else if (note.body_len != 0)
+                            std.fmt.bufPrint(&self.ui.notification_buffer, "{s}", .{note.bodySlice()}) catch ""
+                        else
+                            std.fmt.bufPrint(&self.ui.notification_buffer, "{s}", .{note.titleSlice()}) catch "";
+                        self.ui.notification_len = formatted.len;
+                        if (self.ui.notification_len != 0) {
+                            self.ui.notification_until_ms = now_ms + 3_000;
+                            redraw = true;
+                        }
+                    }
+                    if (handle.takeClipboard(&clip_buf)) |copied| {
+                        try self.session.replacePasteBuffer(copied);
+                    }
+                }
             }
         }
         return redraw;
@@ -2343,7 +2420,14 @@ pub const Server = struct {
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
         try window.panes.ensureUnusedCapacity(session.allocator, 1);
-        var handle = pane_mod.Handle.spawnInSession(shell, command, cwd, 1, 1, self.sessionId()) catch |err| {
+        var inherited_cwd_buf: [512]u8 = undefined;
+        const effective_cwd: ?[*:0]const u8 = cwd orelse inherited: {
+            const source_pane = window.panes.get(split_source) orelse break :inherited null;
+            const source_handle = source_pane.handle orelse break :inherited null;
+            const path = source_handle.pwd(&inherited_cwd_buf) orelse break :inherited null;
+            break :inherited if (c.access(path.ptr, c.X_OK) == 0) path.ptr else null;
+        };
+        var handle = pane_mod.Handle.spawnInSession(shell, command, effective_cwd, 1, 1, self.sessionId()) catch |err| {
             self.diagnostics.spawn.record(err);
             return false;
         };
@@ -2493,6 +2577,15 @@ fn queueTitle(allocator: std.mem.Allocator, window: *const window_mod.Window, ou
     try output.appendSlice(allocator, "\x1b]2;yam: ");
     try output.appendSlice(allocator, window.nameSlice());
     try output.appendSlice(allocator, "\x1b\\");
+}
+
+fn formatProgramStatus(status: pane_mod.ProgramStatus, buf: []u8) ?[]const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    writer.writeAll(status.stateLabel()) catch return null;
+    if (status.app_len != 0) writer.print(" ({s})", .{status.appSlice()}) catch return null;
+    if (status.progress >= 0) writer.print(" {d}%", .{status.progress}) catch return null;
+    if (status.message_len != 0) writer.print(": {s}", .{status.messageSlice()}) catch return null;
+    return writer.buffered();
 }
 
 fn decscusrCode(cursor: pane_mod.Cursor) u8 {

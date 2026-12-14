@@ -110,6 +110,8 @@ pub const SessionDetailsView = struct {
     pane_count: usize,
     terminal_memory_bytes: u64 = 0,
     compressed_pages: u64 = 0,
+    pane_title: []const u8 = "",
+    program_status: ?[]const u8 = null,
     bindings: []const BindingHint = &.{},
     diagnostics: ?DiagnosticsView = null,
 };
@@ -269,9 +271,13 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
     var active: [128]u8 = undefined;
     var counts: [128]u8 = undefined;
     var memory_buf: [128]u8 = undefined;
+    var pane_title_buf: [128]u8 = undefined;
+    var status_buf: [192]u8 = undefined;
     var diagnostics: [160]u8 = undefined;
     const active_line = try std.fmt.bufPrint(&active, "Active window: {d}  {s}", .{ view.active_window, view.active_name });
     const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}  Panes in active window: {d}", .{ view.window_count, view.pane_count });
+    const pane_title_line: ?[]const u8 = if (view.pane_title.len != 0) try std.fmt.bufPrint(&pane_title_buf, "Pane: {s}", .{view.pane_title}) else null;
+    const status_line: ?[]const u8 = if (view.program_status) |status| try std.fmt.bufPrint(&status_buf, "Status: {s}", .{status}) else null;
     const memory_line: ?[]const u8 = if (view.terminal_memory_bytes != 0)
         if (view.compressed_pages != 0)
             try std.fmt.bufPrint(&memory_buf, "Terminal memory: {d} KiB ({d} compressed pages)", .{ (view.terminal_memory_bytes + 1023) / 1024, view.compressed_pages })
@@ -282,7 +288,7 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
     const diagnostics_line: ?[]const u8 = if (view.diagnostics) |value| try formatDiagnostics(value, &diagnostics) else null;
     const heading_style = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
     const Line = struct { text: []const u8, heading: bool = false };
-    var lines: [14]Line = undefined;
+    var lines: [16]Line = undefined;
     var line_count: usize = 0;
     for ([_]Line{
         .{ .text = "Session details", .heading = true },
@@ -290,6 +296,14 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         .{ .text = count_line },
     }) |line| {
         lines[line_count] = line;
+        line_count += 1;
+    }
+    if (pane_title_line) |line| {
+        lines[line_count] = .{ .text = line };
+        line_count += 1;
+    }
+    if (status_line) |line| {
+        lines[line_count] = .{ .text = line };
         line_count += 1;
     }
     if (memory_line) |line| {

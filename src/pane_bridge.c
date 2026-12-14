@@ -18,11 +18,29 @@
 #include <pty.h>
 #endif
 
+#ifndef YAM_VERSION
+#define YAM_VERSION "0.0.0"
+#endif
+
+// Match yam's bounded paste buffer so a malicious OSC 52 / 5522 payload cannot
+// grow daemon memory unboundedly.
+#define YAM_MAX_CLIPBOARD_BYTES (64 * 1024)
+
 struct YamPane {
   int pty_master;
   pid_t child;
   GhosttyTerminal terminal;
+  uint16_t columns;
+  uint16_t rows;
   bool render_held;
+  bool bell_pending;
+  bool notification_pending;
+  YamNotification notification;
+  YamProgramStatus program_status;
+  YamProgressReport progress_report;
+  bool clipboard_pending;
+  uint8_t *clipboard_bytes;
+  size_t clipboard_len;
 };
 
 typedef struct {
@@ -31,6 +49,14 @@ typedef struct {
 } YamChildEnvironment;
 
 extern char **environ;
+
+static void copy_bounded(char *dst, size_t dst_cap, size_t *dst_len,
+                         GhosttyString src) {
+  const size_t n = src.len < dst_cap ? src.len : dst_cap;
+  if (n != 0 && src.ptr)
+    memcpy(dst, src.ptr, n);
+  *dst_len = n;
+}
 
 static void child_environment_free(YamChildEnvironment *environment) {
   if (!environment) return;
@@ -117,6 +143,172 @@ static void terminal_render_hold(GhosttyTerminal terminal, void *userdata,
     pane->render_held = held;
 }
 
+static void terminal_bell(GhosttyTerminal terminal, void *userdata) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (pane)
+    pane->bell_pending = true;
+}
+
+static GhosttyString terminal_xtversion(GhosttyTerminal terminal,
+                                        void *userdata) {
+  (void)terminal;
+  (void)userdata;
+  static const char version[] = "yam " YAM_VERSION;
+  return (GhosttyString){.ptr = (const uint8_t *)version,
+                         .len = sizeof(version) - 1};
+}
+
+static bool terminal_size(GhosttyTerminal terminal, void *userdata,
+                          GhosttySizeReportSize *out_size) {
+  (void)terminal;
+  const YamPane *pane = userdata;
+  if (!pane || !out_size)
+    return false;
+  out_size->rows = pane->rows;
+  out_size->columns = pane->columns;
+  out_size->cell_width = 0;
+  out_size->cell_height = 0;
+  return true;
+}
+
+static bool terminal_device_attributes(GhosttyTerminal terminal, void *userdata,
+                                       GhosttyDeviceAttributes *out_attrs) {
+  (void)terminal;
+  (void)userdata;
+  if (!out_attrs)
+    return false;
+  out_attrs->primary.conformance_level = 62;
+  out_attrs->primary.features[0] = GHOSTTY_DA_FEATURE_ANSI_COLOR;
+  out_attrs->primary.features[1] = GHOSTTY_DA_FEATURE_CLIPBOARD;
+  out_attrs->primary.num_features = 2;
+  out_attrs->secondary.device_type = GHOSTTY_DA_DEVICE_TYPE_VT220;
+  out_attrs->secondary.firmware_version = 1;
+  out_attrs->secondary.rom_cartridge = 0;
+  out_attrs->tertiary.unit_id = 0;
+  return true;
+}
+
+static void terminal_desktop_notification(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalDesktopNotification *notification) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (!pane || !notification)
+    return;
+  copy_bounded(pane->notification.title, sizeof(pane->notification.title),
+               &pane->notification.title_len, notification->title);
+  copy_bounded(pane->notification.body, sizeof(pane->notification.body),
+               &pane->notification.body_len, notification->body);
+  pane->notification_pending = true;
+}
+
+static void terminal_progress_report(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalProgressReport *report) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (!pane || !report)
+    return;
+  if (report->state == GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE) {
+    pane->progress_report = (YamProgressReport){0};
+    return;
+  }
+  pane->progress_report.active = true;
+  pane->progress_report.state = (uint8_t)report->state;
+  pane->progress_report.progress = report->progress;
+}
+
+static void terminal_program_status(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalProgramStatus *status) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (!pane || !status)
+    return;
+  if (status->state == GHOSTTY_PROGRAM_STATUS_STATE_CLEAR) {
+    pane->program_status = (YamProgramStatus){0};
+    return;
+  }
+  pane->program_status.active = true;
+  pane->program_status.state = (uint8_t)status->state;
+  pane->program_status.kind = (uint8_t)status->kind;
+  pane->program_status.progress = status->progress;
+  copy_bounded(pane->program_status.app, sizeof(pane->program_status.app),
+               &pane->program_status.app_len, status->app);
+  copy_bounded(pane->program_status.message,
+               sizeof(pane->program_status.message),
+               &pane->program_status.message_len, status->message);
+}
+
+static bool mime_is_text(GhosttyString mime) {
+  if (mime.len == 0)
+    return true;
+  if (!mime.ptr)
+    return false;
+  return (mime.len >= 5 && memcmp(mime.ptr, "text/", 5) == 0);
+}
+
+static void terminal_clipboard_write(GhosttyTerminal terminal, void *userdata,
+                                     const GhosttyClipboardWrite *write) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  GhosttyClipboardWriteReply reply = GHOSTTY_INIT_SIZED(GhosttyClipboardWriteReply);
+  reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
+  if (!pane || !write) {
+    if (write && write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  if (write->contents_len == 0) {
+    free(pane->clipboard_bytes);
+    pane->clipboard_bytes = NULL;
+    pane->clipboard_len = 0;
+    pane->clipboard_pending = true;
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+    if (write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  const GhosttyClipboardContent *chosen = NULL;
+  for (size_t i = 0; i < write->contents_len; i++) {
+    if (mime_is_text(write->contents[i].mime)) {
+      chosen = &write->contents[i];
+      break;
+    }
+  }
+  if (!chosen) {
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;
+    if (write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  if (chosen->data.len > YAM_MAX_CLIPBOARD_BYTES) {
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
+    if (write->reply)
+      write->reply(write, &reply);
+    return;
+  }
+  uint8_t *copy = NULL;
+  if (chosen->data.len != 0) {
+    copy = malloc(chosen->data.len);
+    if (!copy) {
+      reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;
+      if (write->reply)
+        write->reply(write, &reply);
+      return;
+    }
+    memcpy(copy, chosen->data.ptr, chosen->data.len);
+  }
+  free(pane->clipboard_bytes);
+  pane->clipboard_bytes = copy;
+  pane->clipboard_len = chosen->data.len;
+  pane->clipboard_pending = true;
+  reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+  if (write->reply)
+    write->reply(write, &reply);
+}
+
 static void terminate_and_reap(YamPane *pane) {
   if (!pane || pane->child <= 0)
     return;
@@ -155,6 +347,8 @@ YamPane *yam_pane_create(const char *shell, const char *command,
     return NULL;
   }
   pane->pty_master = -1;
+  pane->columns = columns;
+  pane->rows = rows;
 
   struct winsize size = {.ws_col = columns, .ws_row = rows};
   pane->child = forkpty(&pane->pty_master, NULL, NULL, &size);
@@ -190,6 +384,13 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   const size_t scrollback_lines = 10000;
   const size_t scrollback_bytes = 16 * 1024 * 1024;
   const size_t continuation_bytes = 64 * 1024;
+  const size_t clipboard_max_bytes = YAM_MAX_CLIPBOARD_BYTES;
+  const char *term_env = getenv("TERM");
+  const char *terminfo = (term_env && term_env[0] != '\0' && strlen(term_env) <= 128)
+                             ? term_env
+                             : "xterm-256color";
+  const GhosttyString terminfo_name = {.ptr = (const uint8_t *)terminfo,
+                                       .len = strlen(terminfo)};
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
                             &scrollback_lines);
@@ -199,12 +400,39 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
                             &continuation_bytes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+                            &clipboard_max_bytes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_TERMINFO_NAME,
+                            &terminfo_name);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_USERDATA,
                             pane);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                             (const void *)terminal_write_pty);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
                             (const void *)terminal_render_hold);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_BELL,
+                            (const void *)terminal_bell);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_XTVERSION,
+                            (const void *)terminal_xtversion);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SIZE,
+                            (const void *)terminal_size);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                            (const void *)terminal_device_attributes);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                            (const void *)terminal_desktop_notification);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                            (const void *)terminal_progress_report);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                            (const void *)terminal_program_status);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                            (const void *)terminal_clipboard_write);
   return pane;
 }
 
@@ -214,6 +442,7 @@ void yam_pane_destroy(YamPane *pane) {
   terminate_and_reap(pane);
   if (pane->pty_master >= 0)
     (void)close(pane->pty_master);
+  free(pane->clipboard_bytes);
   ghostty_terminal_free(pane->terminal);
   free(pane);
 }
@@ -230,6 +459,57 @@ void *yam_pane_terminal(const YamPane *pane) {
 
 bool yam_pane_render_held(const YamPane *pane) {
   return pane ? pane->render_held : false;
+}
+
+bool yam_pane_take_bell(YamPane *pane) {
+  if (!pane || !pane->bell_pending)
+    return false;
+  pane->bell_pending = false;
+  return true;
+}
+
+bool yam_pane_take_notification(YamPane *pane, YamNotification *out) {
+  if (!pane || !out || !pane->notification_pending)
+    return false;
+  *out = pane->notification;
+  pane->notification_pending = false;
+  return true;
+}
+
+bool yam_pane_take_clipboard(YamPane *pane, uint8_t *out, size_t cap,
+                             size_t *out_len) {
+  if (!pane || !out_len || !pane->clipboard_pending)
+    return false;
+  if (pane->clipboard_len > cap)
+    return false;
+  if (pane->clipboard_len != 0 && pane->clipboard_bytes && out)
+    memcpy(out, pane->clipboard_bytes, pane->clipboard_len);
+  *out_len = pane->clipboard_len;
+  free(pane->clipboard_bytes);
+  pane->clipboard_bytes = NULL;
+  pane->clipboard_len = 0;
+  pane->clipboard_pending = false;
+  return true;
+}
+
+void yam_pane_program_status(const YamPane *pane, YamProgramStatus *out) {
+  if (!out)
+    return;
+  if (!pane) {
+    *out = (YamProgramStatus){0};
+    return;
+  }
+  *out = pane->program_status;
+}
+
+void yam_pane_progress_report(const YamPane *pane, YamProgressReport *out) {
+  if (!out)
+    return;
+  if (!pane) {
+    *out = (YamProgressReport){0};
+    return;
+  }
+  *out = pane->progress_report;
 }
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
@@ -267,6 +547,8 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
   }
   if (resize_result != GHOSTTY_SUCCESS)
     return false;
+  pane->columns = columns;
+  pane->rows = rows;
   const struct winsize size = {.ws_col = columns, .ws_row = rows};
   if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
     return false;
