@@ -1,21 +1,29 @@
 const std = @import("std");
 const frame = @import("frame.zig");
-const snapshot = @import("snapshot.zig");
+const snapshot_mod = @import("snapshot.zig");
 
 const c = @import("c");
 
+pub const CursorShape = snapshot_mod.CursorShape;
+pub const Cursor = snapshot_mod.Cursor;
+
 pub const Handle = struct {
     raw: *c.YamPane,
+    render_cache: snapshot_mod.RenderCache,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
         return spawnInSession(shell, null, null, columns, rows, null);
     }
 
     pub fn spawnInSession(shell: [*:0]const u8, command: ?[*:0]const u8, cwd: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
-        return .{ .raw = c.yam_pane_create(shell, command, cwd, columns, rows, session_id) orelse return error.SpawnFailed };
+        const raw = c.yam_pane_create(shell, command, cwd, columns, rows, session_id) orelse return error.SpawnFailed;
+        errdefer c.yam_pane_destroy(raw);
+        const cache = try snapshot_mod.RenderCache.init();
+        return .{ .raw = raw, .render_cache = cache };
     }
 
     pub fn deinit(self: *Handle) void {
+        self.render_cache.deinit();
         c.yam_pane_destroy(self.raw);
         self.* = undefined;
     }
@@ -32,20 +40,23 @@ pub const Handle = struct {
         return c.yam_pane_terminal(self.raw).?;
     }
 
-    pub fn renderCache(self: Handle) *anyopaque {
-        return c.yam_pane_render_cache(self.raw).?;
+    pub fn renderCache(self: *const Handle) *const snapshot_mod.RenderCache {
+        return &self.render_cache;
+    }
+
+    /// True while the running program has DEC synchronized output (mode 2026)
+    /// enabled via `GHOSTTY_TERMINAL_OPT_RENDER_HOLD`.
+    pub fn renderHeld(self: Handle) bool {
+        return c.yam_pane_render_held(self.raw);
     }
 
     pub fn resize(self: Handle, columns: u16, rows: u16) !void {
         if (!c.yam_pane_resize(self.raw, columns, rows)) return error.ResizeFailed;
+        try self.render_cache.markFullDirty();
     }
 
     pub fn cursor(self: Handle) ?Cursor {
-        var x: u16 = 0;
-        var y: u16 = 0;
-        var visible = false;
-        if (!c.yam_pane_cursor(self.raw, &x, &y, &visible)) return null;
-        return .{ .x = x, .y = y, .visible = visible };
+        return self.render_cache.cursor(self.terminal());
     }
 
     pub fn scroll(self: Handle, rows: i64) u64 {
@@ -87,6 +98,21 @@ pub const Handle = struct {
         return .{ .total = total, .offset = offset, .visible_rows = visible_rows };
     }
 
+    /// Encode paste text according to this pane's active bracketed paste mode
+    /// (DEC mode 2004), sanitizing unsafe control bytes and translating
+    /// newlines when unbracketed. The caller queues the returned bytes through
+    /// yam's nonblocking PTY writer.
+    pub fn encodePaste(self: Handle, allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_BRACKETED_PASTE, .value = false };
+        _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
+        return encodePasteBytes(allocator, bytes, mode.value);
+    }
+
+    pub fn pasteIsSafe(bytes: []const u8) bool {
+        if (bytes.len == 0) return true;
+        return c.ghostty_paste_is_safe(@ptrCast(bytes.ptr), bytes.len);
+    }
+
     /// Copies a complete CRC-protected libghostty terminal snapshot. It is a
     /// checkpoint primitive, not a PTY-output log: it captures terminal state
     /// including scrollback and unfinished VT parsing.
@@ -120,7 +146,24 @@ pub const Handle = struct {
     }
 };
 
-pub const Cursor = struct { x: u16, y: u16, visible: bool };
+pub fn encodePasteBytes(allocator: std.mem.Allocator, bytes: []const u8, bracketed: bool) ![]u8 {
+    if (bytes.len == 0) return allocator.alloc(u8, 0);
+    // `ghostty_paste_encode` sanitizes unsafe control bytes in place on `data`.
+    const scratch = try allocator.dupe(u8, bytes);
+    defer allocator.free(scratch);
+    var needed: usize = 0;
+    const probe = c.ghostty_paste_encode(@ptrCast(scratch.ptr), scratch.len, bracketed, null, 0, &needed);
+    if (probe != c.GHOSTTY_OUT_OF_SPACE and probe != c.GHOSTTY_SUCCESS) return error.PasteEncodeFailed;
+    const out = try allocator.alloc(u8, needed);
+    errdefer allocator.free(out);
+    var written: usize = 0;
+    if (c.ghostty_paste_encode(@ptrCast(scratch.ptr), scratch.len, bracketed, out.ptr, out.len, &written) != c.GHOSTTY_SUCCESS) {
+        return error.PasteEncodeFailed;
+    }
+    if (written == out.len) return out;
+    return allocator.realloc(out, written);
+}
+
 pub const Point = struct { x: u16, y: u16 };
 pub const Scrollbar = struct { total: u64, offset: u64, visible_rows: u64 };
 
@@ -165,9 +208,7 @@ test "pane child receives its yam session ID" {
 
     var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
     defer pane_frame.deinit();
-    var scratch: snapshot.Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
-    _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, &scratch, null, 0);
+    _ = try snapshot_mod.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, null, 0);
 
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
@@ -182,13 +223,11 @@ test "pane runs a configured shell command" {
     defer handle.deinit();
     var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
     defer pane_frame.deinit();
-    var scratch: snapshot.Scratch = .{};
-    defer scratch.deinit(std.testing.allocator);
     for (0..100) |_| {
         _ = handle.drain();
         _ = c.usleep(1_000);
     }
-    _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, &scratch, null, 0);
+    _ = try snapshot_mod.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, null, 0);
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
@@ -234,7 +273,34 @@ test "pane configures bounded scrollback, continuation tracking, and retains ren
     try std.testing.expect(max_bytes > 0 and max_bytes <= 16 * 1024 * 1024);
     try std.testing.expect(continuation_bytes > 0);
 
-    const cache_before = handle.renderCache();
+    const state_before = handle.render_cache.state;
     try handle.resize(60, 16);
-    try std.testing.expectEqual(cache_before, handle.renderCache());
+    try std.testing.expectEqual(state_before, handle.render_cache.state);
+}
+
+test "paste encoder honors bracketed mode and strips unsafe control bytes" {
+    const bracketed = try encodePasteBytes(std.testing.allocator, "hello\x1b[201~world", true);
+    defer std.testing.allocator.free(bracketed);
+    try std.testing.expect(std.mem.startsWith(u8, bracketed, "\x1b[200~"));
+    try std.testing.expect(std.mem.endsWith(u8, bracketed, "\x1b[201~"));
+    try std.testing.expect(std.mem.indexOf(u8, bracketed[6 .. bracketed.len - 6], "\x1b[201~") == null);
+
+    const unbracketed = try encodePasteBytes(std.testing.allocator, "a\nb", false);
+    defer std.testing.allocator.free(unbracketed);
+    try std.testing.expectEqualStrings("a\rb", unbracketed);
+
+    try std.testing.expect(Handle.pasteIsSafe("hello world"));
+    try std.testing.expect(!Handle.pasteIsSafe("rm -rf /\n"));
+}
+
+test "pane tracks synchronized output render hold state" {
+    var handle = try Handle.spawn("/bin/sh", 40, 12);
+    defer handle.deinit();
+    try std.testing.expect(!handle.renderHeld());
+    const start = "\x1b[?2026h";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), start.ptr, start.len);
+    try std.testing.expect(handle.renderHeld());
+    const stop = "\x1b[?2026l";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), stop.ptr, stop.len);
+    try std.testing.expect(!handle.renderHeld());
 }

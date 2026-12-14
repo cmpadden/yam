@@ -916,7 +916,25 @@ pub const Server = struct {
         if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
+        if (self.session.windows[self.session.active_window]) |*window| {
+            var panes = window.panes.valueIterator();
+            while (panes.next()) |pane| {
+                if (pane.renderHoldDeadline()) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
+            }
+        }
         return @intCast(timeout_ms);
+    }
+
+    pub fn expireRenderHolds(self: *Server, now_ms: u64) bool {
+        if (self.session.openCount() == 0) return false;
+        var expired = false;
+        var panes = self.session.active().panes.valueIterator();
+        while (panes.next()) |pane| {
+            if (pane.renderHoldDeadline()) |deadline| {
+                if (now_ms >= deadline) expired = true;
+            }
+        }
+        return expired;
     }
 
     pub fn expireRepeat(self: *Server, now_ms: u64) void {
@@ -1253,9 +1271,14 @@ pub const Server = struct {
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full);
+        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, monotonicMilliseconds());
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
+        // Wrap outer presentation transactions in DEC synchronized output
+        // (mode 2026) so capable terminals commit cell diffs and cursor
+        // updates atomically without flicker. Terminals that do not support
+        // private mode 2026 safely ignore it.
+        try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026h");
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
         const active_title = self.session.active().nameSlice();
         if (!self.presentation.title_valid or !std.mem.eql(u8, self.presentation.title[0..self.presentation.title_len], active_title)) {
@@ -1267,7 +1290,7 @@ pub const Server = struct {
         }
         if (rename) |name| {
             var sequence: [48]u8 = undefined;
-            const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{
+            const bytes = try std.fmt.bufPrint(&sequence, "\x1b[2 q\x1b[?25h\x1b[{d};{d}H", .{
                 self.presentation.desired.height,
                 compositor.renameCursorX(name.len, self.presentation.desired.width) + 1,
             });
@@ -1275,6 +1298,7 @@ pub const Server = struct {
         } else if (if (overlay) |value| value.hidesCursor() else false) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(self.allocator, &self.session, &self.presentation.render_bytes);
+        try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026l");
         // The in-process terminal attachment receives ANSI directly. Socket
         // clients receive the same transaction inside one protocol frame so
         // control messages and presentation bytes never share an ambiguous
@@ -1343,7 +1367,7 @@ pub const Server = struct {
             if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx, self);
             const now_ms = monotonicMilliseconds();
             self.expireRepeat(now_ms);
-            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) };
+            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireRenderHolds(now_ms) };
 
             self.serviceListener(listener, poll_set);
 
@@ -1392,7 +1416,7 @@ pub const Server = struct {
                 }
             }
 
-            if (self.drainPanes()) effects.redraw = true;
+            if (self.drainPanes(now_ms)) effects.redraw = true;
             if (try self.reapExitedPanes()) effects.layout_changed = true;
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
@@ -1548,7 +1572,7 @@ pub const Server = struct {
 
     /// Flushes pending pane input and drains ready PTY output under a shared
     /// byte budget. Returns true when the active window produced output.
-    fn drainPanes(self: *Server) bool {
+    fn drainPanes(self: *Server, now_ms: u64) bool {
         var redraw = false;
         // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
         // stay readable and are picked up by the next poll turn.
@@ -1565,6 +1589,7 @@ pub const Server = struct {
             switch (handle.drain()) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);
+                    pane.updateRenderHold(now_ms);
                     if (target.window == self.session.active_window) redraw = true;
                 },
                 .would_block, .eof, .failed => {},
@@ -2100,9 +2125,13 @@ pub const Server = struct {
             const pane = window.panes.get(window.focused_pane orelse return) orelse return;
             const handle = pane.handle orelse return;
             ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
-            const cursor = handle.cursor();
-            ui.copy_cursor_x = @intCast(@min(cursor.?.x, pane.rect.width -| 1));
-            ui.copy_cursor_y = @intCast(@min(cursor.?.y, pane.rect.height -| 1));
+            if (handle.cursor()) |cursor| {
+                ui.copy_cursor_x = @intCast(@min(cursor.x, pane.rect.width -| 1));
+                ui.copy_cursor_y = @intCast(@min(cursor.y, pane.rect.height -| 1));
+            } else {
+                ui.copy_cursor_x = 0;
+                ui.copy_cursor_y = @intCast(pane.rect.height -| 1);
+            }
             ui.copy_anchor = null;
             ui.copy_selection = .character;
             ui.copy_g_pending = false;
@@ -2110,7 +2139,16 @@ pub const Server = struct {
             ui.scrolling = true;
             effects.redraw = true;
         } else if (config.matches(.paste, byte)) {
-            try writeFocused(session, session.paste_buffer.items);
+            const window = session.active();
+            if (window.panes.get(window.focused_pane orelse return)) |pane| {
+                if (pane.handle) |handle| {
+                    const encoded = try handle.encodePaste(self.allocator, session.paste_buffer.items);
+                    defer self.allocator.free(encoded);
+                    try writeFocused(session, encoded);
+                } else {
+                    try writeFocused(session, session.paste_buffer.items);
+                }
+            }
         } else if (config.spawnBinding(byte)) |binding| {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
@@ -2335,6 +2373,14 @@ fn queueTitle(allocator: std.mem.Allocator, window: *const window_mod.Window, ou
     try output.appendSlice(allocator, "\x1b\\");
 }
 
+fn decscusrCode(cursor: pane_mod.Cursor) u8 {
+    return switch (cursor.shape) {
+        .block, .hollow_block => if (cursor.blinking) 1 else 2,
+        .underline => if (cursor.blinking) 3 else 4,
+        .bar => if (cursor.blinking) 5 else 6,
+    };
+}
+
 fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, output: *ansi.Buffer) !void {
     const window = session.active();
     const pane = window.panes.get(window.focused_pane orelse return) orelse return;
@@ -2346,8 +2392,8 @@ fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, outp
     }
     const x = pane.rect.x + @min(cursor.x, pane.rect.width - 1);
     const y = pane.rect.y + @min(cursor.y, pane.rect.height - 1);
-    var sequence: [48]u8 = undefined;
-    const bytes = try std.fmt.bufPrint(&sequence, "\x1b[?25h\x1b[{d};{d}H", .{ y + 1, x + 1 });
+    var sequence: [64]u8 = undefined;
+    const bytes = try std.fmt.bufPrint(&sequence, "\x1b[{d} q\x1b[?25h\x1b[{d};{d}H", .{ decscusrCode(cursor), y + 1, x + 1 });
     try output.appendSlice(allocator, bytes);
 }
 

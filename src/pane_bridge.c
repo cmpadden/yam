@@ -1,5 +1,4 @@
 #include "pane_bridge.h"
-#include "vt_snapshot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +22,7 @@ struct YamPane {
   int pty_master;
   pid_t child;
   GhosttyTerminal terminal;
-  YamVtRenderCache *render_cache;
+  bool render_held;
 };
 
 typedef struct {
@@ -110,6 +109,14 @@ static void terminal_write_pty(GhosttyTerminal terminal, void *userdata,
     (void)write_all(pane->pty_master, bytes, length);
 }
 
+static void terminal_render_hold(GhosttyTerminal terminal, void *userdata,
+                                 bool held) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (pane)
+    pane->render_held = held;
+}
+
 static void terminate_and_reap(YamPane *pane) {
   if (!pane || pane->child <= 0)
     return;
@@ -173,8 +180,7 @@ YamPane *yam_pane_create(const char *shell, const char *command,
       fcntl(pane->pty_master, F_SETFL, flags | O_NONBLOCK) == -1 ||
       fcntl(pane->pty_master, F_SETFD, descriptor_flags | FD_CLOEXEC) == -1 ||
       ghostty_terminal_new(NULL, &pane->terminal, columns, rows) !=
-          GHOSTTY_SUCCESS ||
-      !(pane->render_cache = yam_vt_render_cache_new())) {
+          GHOSTTY_SUCCESS) {
     yam_pane_destroy(pane);
     return NULL;
   }
@@ -197,6 +203,8 @@ YamPane *yam_pane_create(const char *shell, const char *command,
                             pane);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                             (const void *)terminal_write_pty);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+                            (const void *)terminal_render_hold);
   return pane;
 }
 
@@ -206,7 +214,6 @@ void yam_pane_destroy(YamPane *pane) {
   terminate_and_reap(pane);
   if (pane->pty_master >= 0)
     (void)close(pane->pty_master);
-  yam_vt_render_cache_free(pane->render_cache);
   ghostty_terminal_free(pane->terminal);
   free(pane);
 }
@@ -221,8 +228,8 @@ void *yam_pane_terminal(const YamPane *pane) {
   return pane ? pane->terminal : NULL;
 }
 
-void *yam_pane_render_cache(const YamPane *pane) {
-  return pane ? pane->render_cache : NULL;
+bool yam_pane_render_held(const YamPane *pane) {
+  return pane ? pane->render_held : false;
 }
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
@@ -263,27 +270,9 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
   const struct winsize size = {.ws_col = columns, .ws_row = rows};
   if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
     return false;
-  // Pane frames are recreated at their new dimensions. Mark the retained
-  // render state fully dirty so the next composition repopulates every row
-  // without reallocating the render cache.
-  if (!yam_vt_render_cache_mark_full_dirty(pane->render_cache))
-    return false;
   // TIOCSWINSZ notifies the slave's foreground process group. Do not signal
   // the original forkpty child ourselves: it may no longer be foreground.
   return true;
-}
-
-bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
-                     bool *visible) {
-  if (!pane || !pane->terminal || !x || !y || !visible)
-    return false;
-  return ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_X,
-                              x) == GHOSTTY_SUCCESS &&
-         ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y,
-                              y) == GHOSTTY_SUCCESS &&
-         ghostty_terminal_get(pane->terminal,
-                              GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
-                              visible) == GHOSTTY_SUCCESS;
 }
 
 uint64_t yam_pane_scroll(YamPane *pane, int64_t rows) {

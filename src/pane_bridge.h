@@ -27,11 +27,9 @@ void yam_pane_destroy(YamPane *pane);
 int yam_pane_fd(const YamPane *pane);
 pid_t yam_pane_pid(const YamPane *pane);
 void *yam_pane_terminal(const YamPane *pane);
-void *yam_pane_render_cache(const YamPane *pane);
+bool yam_pane_render_held(const YamPane *pane);
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
-bool yam_pane_cursor(const YamPane *pane, uint16_t *x, uint16_t *y,
-                     bool *visible);
 uint64_t yam_pane_scroll(YamPane *pane, int64_t rows);
 /// Read the primary codepoint from a viewport-local cell. Empty cells report
 /// zero; false means the point could not be resolved.

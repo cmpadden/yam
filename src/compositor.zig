@@ -8,16 +8,20 @@ const window_mod = @import("window.zig");
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
     if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
     while (iterator.next()) |pane| {
         if (!pane.open) continue;
-        const handle = pane.handle orelse continue;
+        const handle = &(pane.handle orelse continue);
         const rect = pane.rect;
         const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
-        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, &pane.snapshot_scratch, damage, rect.y);
+        // Respect synchronized output (DEC mode 2026) within its bounded
+        // deadline so TUIs do not tear mid-frame; keep the last coherent
+        // `pane_frame` visible until the hold clears or expires.
+        if (pane.renderDeferred(now_ms)) continue;
+        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, damage, rect.y);
     }
 
     // Restore damaged rows from pane-local caches. This also removes any old
@@ -381,7 +385,7 @@ test "incremental composition restores rows occupied by a removed overlay" {
     var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
     defer overlay_damage.deinit();
 
-    try compose(&window, separators.items, 238, .{}, null, &desired, &damage, &overlay_damage, false);
+    try compose(&window, separators.items, 238, .{}, null, &desired, &damage, &overlay_damage, false, 0);
     try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
     try std.testing.expect(!desired.cell(0, 4).style.inverse);
 }
@@ -423,7 +427,7 @@ test "pane labels are centered and mark their overlay row" {
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
     var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
 
-    try compose(&window, &.{}, 238, .{}, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true);
+    try compose(&window, &.{}, 238, .{}, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true, 0);
     try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
     try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
     try std.testing.expect(desired.cell(4, 2).style.inverse);

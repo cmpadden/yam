@@ -29,7 +29,6 @@ pub fn build(b: *std.Build) !void {
         .{ .path = "ghostty/vt.h", .type = .system },
         .{ .path = "pane_bridge.h", .type = .user },
         .{ .path = "transport_bridge.h", .type = .user },
-        .{ .path = "vt_snapshot.h", .type = .user },
     };
     const c_mod = (try translate_c.init(b, .{
         .source = .{ .includes = .{ .generated_name = "yam_c.h", .files = &c_headers } },
@@ -61,7 +60,7 @@ pub fn build(b: *std.Build) !void {
     yam.root_module.addImport("c", c_mod);
     yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "transport_bridge.c" },
     });
     yam.root_module.addIncludePath(b.path("src"));
     yam.root_module.addIncludePath(ghostty.path("include"));
@@ -89,7 +88,7 @@ pub fn build(b: *std.Build) !void {
     benchmark.root_module.addImport("c", c_mod_release_fast);
     benchmark.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "transport_bridge.c" },
     });
     benchmark.root_module.addIncludePath(b.path("src"));
     benchmark.root_module.addIncludePath(ghostty.path("include"));
@@ -111,7 +110,7 @@ pub fn build(b: *std.Build) !void {
     frame_tests.root_module.addImport("c", c_mod);
     frame_tests.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "transport_bridge.c" },
     });
     frame_tests.root_module.addIncludePath(b.path("src"));
     frame_tests.root_module.addIncludePath(ghostty.path("include"));
@@ -132,7 +131,7 @@ pub fn build(b: *std.Build) !void {
     crash_fixture.root_module.addImport("c", c_mod);
     crash_fixture.root_module.addCSourceFiles(.{
         .root = b.path("src"),
-        .files = &.{ "pane_bridge.c", "transport_bridge.c", "vt_snapshot.c" },
+        .files = &.{ "pane_bridge.c", "transport_bridge.c" },
     });
     crash_fixture.root_module.addIncludePath(b.path("src"));
     crash_fixture.root_module.addIncludePath(ghostty.path("include"));

@@ -31,7 +31,7 @@ pub fn run(shell: [*:0]const u8) !void {
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
     if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
     defer _ = c.fcntl(stdout_fd, c.F_SETFL, stdout_flags);
-    defer writeAll(stdout_fd, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+    defer writeAll(stdout_fd, "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
 
     try runSession(shell, .{
         .attachment = .{
