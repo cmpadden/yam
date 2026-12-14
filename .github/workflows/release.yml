@@ -19,7 +19,7 @@ concurrency:
 
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
-  ZIG_VERSION: 0.16.0
+  ZIG_VERSION: 0.17.1
 
 jobs:
   verify:
@@ -80,7 +80,7 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-latest
           - platform: macos-arm64
-            runner: macos-14
+            runner: macos-15
     steps:
       - name: Check out release tag
         uses: actions/checkout@v4
