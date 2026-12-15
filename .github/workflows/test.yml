@@ -58,9 +58,9 @@ jobs:
       # Benchmarks are opt-in via `just benchmark`; see scripts/benchmark.sh.
 
   macos:
-    name: Zig macos-15
+    name: Zig macos-latest
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
