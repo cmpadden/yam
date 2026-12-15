@@ -15,36 +15,39 @@ pub fn build(b: *std.Build) !void {
     });
     const ghostty_vt = ghostty.artifact("ghostty-vt-static");
 
-    const c_headers = [_]translate_c.Options.IncludeFile{
-        .{ .path = "errno.h", .type = .system },
-        .{ .path = "fcntl.h", .type = .system },
-        .{ .path = "poll.h", .type = .system },
-        .{ .path = "stdio.h", .type = .system },
-        .{ .path = "stdlib.h", .type = .system },
-        .{ .path = "sys/ioctl.h", .type = .system },
-        .{ .path = "sys/stat.h", .type = .system },
-        .{ .path = "termios.h", .type = .system },
-        .{ .path = "time.h", .type = .system },
-        .{ .path = "unistd.h", .type = .system },
-        .{ .path = "ghostty/vt.h", .type = .system },
-        .{ .path = "pane_bridge.h", .type = .user },
-        .{ .path = "transport_bridge.h", .type = .user },
-    };
+    const yam_c_source =
+        \\#undef _FORTIFY_SOURCE
+        \\#define _FORTIFY_SOURCE 0
+        \\#define GHOSTTY_STATIC
+        \\#include <errno.h>
+        \\#include <fcntl.h>
+        \\#include <poll.h>
+        \\#include <stdio.h>
+        \\#include <stdlib.h>
+        \\#include <sys/ioctl.h>
+        \\#include <sys/stat.h>
+        \\#include <termios.h>
+        \\#include <time.h>
+        \\#include <unistd.h>
+        \\#include <ghostty/vt.h>
+        \\#include "pane_bridge.h"
+        \\#include "transport_bridge.h"
+        \\
+    ;
+    const yam_c_h = b.addWriteFiles().add("yam_c.h", yam_c_source);
     const c_mod = (try translate_c.init(b, .{
-        .source = .{ .includes = .{ .generated_name = "yam_c.h", .files = &c_headers } },
+        .source = .{ .file = yam_c_h },
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .include_paths = &.{ b.path("src"), ghostty.path("include") },
-        .extra_args = &.{ "-D_FORTIFY_SOURCE=0", "-DGHOSTTY_STATIC" },
     })).mod;
     const c_mod_release_fast = (try translate_c.init(b, .{
-        .source = .{ .includes = .{ .generated_name = "yam_c_bench.h", .files = &c_headers } },
+        .source = .{ .file = yam_c_h },
         .target = target,
         .optimize = .ReleaseFast,
         .link_libc = true,
         .include_paths = &.{ b.path("src"), ghostty.path("include") },
-        .extra_args = &.{ "-D_FORTIFY_SOURCE=0", "-DGHOSTTY_STATIC" },
     })).mod;
 
     const yam = b.addExecutable(.{
