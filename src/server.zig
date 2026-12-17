@@ -332,10 +332,15 @@ pub const Server = struct {
     pending_control: ?PendingControl = null,
     /// Incremental bytes received from the active framed socket client.
     active_received: std.ArrayListUnmanaged(u8) = .empty,
-    /// Set only by an authenticated active-client delete request. The daemon
-    /// loop observes this after acknowledging the request, then removes its
-    /// registry/socket and exits.
+    /// Set by an authenticated delete request (from either the active client
+    /// or a control connection). The daemon exits once the requester's reply
+    /// has flushed and then removes its registry/socket.
     delete_requested: bool = false,
+    /// True only when `.delete` arrived over the active attachment and its
+    /// `.accepted` reply is queued in `presentation.output`. Control-initiated
+    /// `.session_delete` replies via `pending_control` and must never block
+    /// shutdown waiting for an unread terminal attachment buffer to drain.
+    delete_ack_on_attachment: bool = false,
     /// Daemon-only observer for registry metadata. The callback receives an
     /// opaque owner pointer because Server itself must remain transport- and
     /// registry-independent.
@@ -728,6 +733,7 @@ pub const Server = struct {
                     return null;
                 }
                 try self.requestDelete();
+                self.delete_ack_on_attachment = true;
                 try self.queueAccepted();
             },
             else => {
@@ -1446,9 +1452,9 @@ pub const Server = struct {
         }
 
         // A delete response is the sole terminal acknowledgement that must
-        // outlive deletion itself; keep polling until that bounded frame has
-        // been accepted by the socket kernel buffer.
-        while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_requested and self.presentation.output.pending() != 0) or self.pending_control != null)) {
+        // outlive deletion itself; keep polling until the requester's bounded
+        // reply has been accepted by its socket kernel buffer.
+        while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_ack_on_attachment and self.presentation.output.pending() != 0) or self.pending_control != null)) {
             const poll_set = try self.buildPollSet(listener);
             const poll_fds = &self.poll_fds;
 
@@ -3386,4 +3392,29 @@ test "ordinary input reaches the focused pane as one batch and records one event
     try std.testing.expectEqual(@as(usize, 7), events[0].detail.bytes);
     try std.testing.expect(!effects.redraw);
     try std.testing.expect(!effects.layout_changed);
+}
+
+test "control session_delete does not wait for unread attachment presentation bytes" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    server.launch_shell = shell.ptr;
+    try server.presentation.output.append(std.testing.allocator, "unread-ansi-frame");
+    try std.testing.expect(server.presentation.output.pending() != 0);
+
+    var control = PendingControl{ .connection = undefined };
+    defer {
+        control.output.deinit(std.testing.allocator);
+        control.response.deinit(std.testing.allocator);
+    }
+    const request = protocol.Control{
+        .version_ = protocol.Control.version,
+        .operation = @backingInt(protocol.Control.Operation.session_delete),
+        .direction = 0,
+    };
+    try server.handleControl(&control, request, "", null);
+    try std.testing.expect(server.delete_requested);
+    try std.testing.expect(!server.delete_ack_on_attachment);
+    try std.testing.expect(server.shouldStop());
+    try std.testing.expect(control.output.pending() != 0);
 }
