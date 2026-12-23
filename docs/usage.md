@@ -79,6 +79,9 @@ Use `yam config list` to print your config. Start a new session to use changes.
   `#{window_name}`. Both format settings take up to 128 bytes of plain text with
   substitutions. Invalid formats leave the last valid setting in effect.
 - `pane-resize-step` sets the keyboard resize increment (default 5, range 1–256).
+- `pane-label-position` places the `prefix` + `q` keycaps at `center` (default),
+  `top-left`, `top-right`, `bottom-left`, or `bottom-right` in each pane.
+  If the frame doesn't fit, the label is shown as a single highlighted key.
 
 The default file also shows theme colors, `bind-*` overrides, and sample
 `bind-spawn-pane` entries for launching a command in a split.

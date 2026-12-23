@@ -334,7 +334,7 @@ test "closed-loop multi-pane compositor oracle verifies inner VT panes, separato
     const overlays = [_]?compositor.Overlay{
         null,
         .{ .notice = "Build finished" },
-        .{ .pane_labels = .{ .items = &labels } },
+        .{ .pane_labels = .{ .items = &labels, .position = .@"top-left" } },
         .{ .scroll = .{ .offset = 2, .maximum = 10, .cursor = .{ .x = 3, .y = 1 }, .search_query = "ok", .search_matches = 1, .search_selected = 0 } },
         null,
     };
