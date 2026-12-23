@@ -584,6 +584,47 @@ static int set_nonblocking(int fd) {
          fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) == 0;
 }
 
+static int resize_read_fd = -1;
+static volatile sig_atomic_t resize_write_fd = -1;
+static struct sigaction previous_winch;
+
+static void resize_wakeup(int signal_number) {
+  (void)signal_number;
+  const int saved_errno = errno;
+  const char byte = 0;
+  // A full pipe already guarantees a wakeup. Do not do terminal I/O here.
+  while (write(resize_write_fd, &byte, 1) < 0 && errno == EINTR) {}
+  errno = saved_errno;
+}
+
+int yam_resize_watch_start(void) {
+  if (resize_read_fd != -1)
+    return -1;
+  int fds[2];
+  if (pipe(fds) < 0)
+    return -1;
+  struct sigaction action = {.sa_handler = resize_wakeup, .sa_flags = SA_RESTART};
+  sigemptyset(&action.sa_mask);
+  resize_write_fd = fds[1];
+  if (!set_nonblocking(fds[0]) || !set_nonblocking(fds[1]) ||
+      sigaction(SIGWINCH, &action, &previous_winch) < 0) {
+    resize_write_fd = -1;
+    close(fds[1]);
+    close(fds[0]);
+    return -1;
+  }
+  resize_read_fd = fds[0];
+  return resize_read_fd;
+}
+
+void yam_resize_watch_stop(void) {
+  sigaction(SIGWINCH, &previous_winch, NULL);
+  close(resize_write_fd);
+  resize_write_fd = -1;
+  close(resize_read_fd);
+  resize_read_fd = -1;
+}
+
 static int set_no_sigpipe(int fd) {
 #ifdef SO_NOSIGPIPE
   const int enabled = 1;

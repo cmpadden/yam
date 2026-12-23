@@ -706,11 +706,18 @@ pub const Server = struct {
                     try self.detach();
                     return null;
                 }
-                _ = self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le }) catch {
+                const geometry_changed = self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le }) catch {
                     try self.detach();
                     return null;
                 };
-                try self.queueAccepted();
+                if (!geometry_changed) {
+                    // A coalesced resize can return to the same dimensions
+                    // without preserving the contents of the outer terminal.
+                    self.presentation.frame_dirty = true;
+                    self.presentation.full_redraw_pending = true;
+                }
+                // The client does not wait for an acknowledgement. A resize
+                // must not compete with a redraw for bounded output space.
             },
             .detach => {
                 if (message.payload.len != 0) {
@@ -3286,6 +3293,8 @@ test "server dispatches framed socket resize and detach" {
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
+    // A resize must still work when slow output has filled the queue.
+    try server.presentation.output.bytes.resize(std.testing.allocator, output_queue.max_pending_bytes);
     try protocol.encodeFixed(protocol.Resize, .resize, .{ .columns_le = 100, .rows_le = 30 }, &bytes, std.testing.allocator);
     _ = try client.write(bytes.items);
     for (0..100) |_| {
@@ -3293,6 +3302,7 @@ test "server dispatches framed socket resize and detach" {
         if (server.size.columns == 100) break;
     }
     try std.testing.expectEqual(@as(u16, 100), server.size.columns);
+    try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     bytes.clearRetainingCapacity();
     try protocol.encodeBytes(.detach, "", &bytes, std.testing.allocator);
     _ = try client.write(bytes.items);
