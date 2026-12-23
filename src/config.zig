@@ -32,6 +32,7 @@ pub const Action = enum(u8) {
     previous_window,
     rename_window,
     picker,
+    toggle_sidebar,
     session_details,
     session_snapshot,
     pane_labels,
@@ -88,7 +89,7 @@ pub const Action = enum(u8) {
     pub const count: usize = @backingInt(Action._count);
     /// Actions displayed by the session-details modal. Their names and current
     /// bindings come from this registry, never a separately maintained help string.
-    pub const help_actions = [_]Action{ .session_details, .picker, .pane_labels, .detach, .scroll_mode, .new_window, .session_snapshot };
+    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .detach, .scroll_mode, .new_window, .session_snapshot };
 
     const config_names = [_][]const u8{
         "detach",
@@ -97,6 +98,7 @@ pub const Action = enum(u8) {
         "previous-window",
         "rename-window",
         "picker",
+        "toggle-sidebar",
         "session-details",
         "session-snapshot",
         "pane-labels",
@@ -166,6 +168,7 @@ pub const Action = enum(u8) {
             .scroll_cancel => "exit",
             .session_snapshot => "save session snapshot",
             .picker => "window picker",
+            .toggle_sidebar => "toggle window sidebar",
             .pane_labels => "pane labels",
             .detach => "detach",
             .scroll_mode => "copy mode",
@@ -182,6 +185,7 @@ pub const Action = enum(u8) {
             .previous_window => Binding.init(&.{'p'}),
             .rename_window => Binding.init(&.{','}),
             .picker => Binding.init(&.{'w'}),
+            .toggle_sidebar => Binding.init(&.{'t'}),
             .session_details => Binding.init(&.{'?'}),
             .session_snapshot => Binding.init(&.{'S'}),
             .pane_labels => Binding.init(&.{'q'}),
@@ -277,9 +281,12 @@ pub const SpawnBinding = struct {
     }
 };
 
+const sidebar_fmt = @import("sidebar_format.zig");
+
 pub const Config = struct {
     pub const MaxLaunchText = 255;
     pub const MaxSpawnBindings = 16;
+    pub const default_sidebar_width: u16 = 28;
 
     prefix: u8 = 0x01,
     default_shell: [MaxLaunchText + 1]u8 = @splat(0),
@@ -294,6 +301,8 @@ pub const Config = struct {
     modal_background: frame.Color = .default,
     modal_border: frame.Color = .default,
     modal_accent: frame.Color = .default,
+    sidebar_format: sidebar_fmt.Format = sidebar_fmt.default,
+    sidebar_width: u16 = default_sidebar_width,
 
     bindings: [Action.count]Binding = defaultBindings(),
 
@@ -439,6 +448,9 @@ pub const DefaultFile =
     \\# default-shell =
     \\# default-command =
     \\
+    \\# Window sidebar text fields: window_index, window_name, pane_count, active_pane_id.
+    \\sidebar-format =
+++ " " ++ sidebar_fmt.default_source ++ std.fmt.comptimePrint("\nsidebar-width = {d}\n\n", .{Config.default_sidebar_width}) ++
     \\# Prefix bindings may create a split pane with a command. These entries are
     \\# repeatable; `cwd=` is optional and must be an absolute path.
     \\# bind-spawn-pane = d : vertical : ssh devbox
@@ -458,6 +470,7 @@ pub const DefaultFile =
     \\bind-previous-window = p
     \\bind-rename-window = ,
     \\bind-picker = w
+    \\bind-toggle-sidebar = t
     \\bind-session-details = ?
     \\bind-session-snapshot = S
     \\bind-pane-labels = q
@@ -526,6 +539,11 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
         setLaunchText(&config.default_shell, &config.default_shell_len, value);
     } else if (std.mem.eql(u8, key, "default-command")) {
         setLaunchText(&config.default_command, &config.default_command_len, value);
+    } else if (std.mem.eql(u8, key, "sidebar-format")) {
+        config.sidebar_format = sidebar_fmt.Format.parse(value) orelse return;
+    } else if (std.mem.eql(u8, key, "sidebar-width")) {
+        const width = std.fmt.parseInt(u16, value, 10) catch return;
+        if (width >= 4 and width <= 256) config.sidebar_width = width;
     } else if (std.mem.eql(u8, key, "bind-spawn-pane")) {
         addSpawnBinding(config, value);
     } else if (std.mem.eql(u8, key, "theme-pane-border")) {
@@ -723,7 +741,7 @@ test "action registry owns config names, defaults, and help bindings" {
     var buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings("ctrl-n, N", try configured.formatBinding(.new_window, &buffer));
     try std.testing.expectEqualStrings("P", try configured.formatBinding(.picker, &buffer));
-    try std.testing.expectEqual(@as(usize, 7), Action.help_actions.len);
+    try std.testing.expect(std.mem.indexOfScalar(Action, &Action.help_actions, .toggle_sidebar) != null);
 
     // There is no hand-maintained string-to-field table: every enum member is
     // accepted by the parser through its registry-owned config name.
@@ -734,6 +752,32 @@ test "action registry owns config names, defaults, and help bindings" {
         try std.testing.expect(configured.matches(action, 'Z'));
         try std.testing.expect(std.mem.indexOf(u8, DefaultFile, try std.fmt.bufPrint(&buffer, "bind-{s}", .{action.configName()})) != null);
     }
+}
+
+test "sidebar width accepts a bounded column count and preserves valid settings" {
+    var config: Config = .{};
+    try std.testing.expectEqual(Config.default_sidebar_width, config.sidebar_width);
+    parseLine(&config, "sidebar-width = 34");
+    for ([_][]const u8{ "sidebar-width = 0", "sidebar-width = 3", "sidebar-width = 257", "sidebar-width = 65536", "sidebar-width = wide" }) |line| {
+        parseLine(&config, line);
+        try std.testing.expectEqual(@as(u16, 34), config.sidebar_width);
+    }
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&config, line);
+    try std.testing.expectEqual(Config.default_sidebar_width, config.sidebar_width);
+}
+
+test "sidebar format config preserves the last valid setting" {
+    var config: Config = .{};
+    const values: sidebar_fmt.Values = .{ .window_index = 3, .window_name = "logs", .pane_count = 2, .active_pane_id = 5 };
+    var buf: [64]u8 = undefined;
+    parseLine(&config, "sidebar-format = #{window_name} [#{pane_count}]  # pane count");
+    parseLine(&config, "sidebar-format = #{typo}");
+    try std.testing.expectEqualStrings("logs [2]", try config.sidebar_format.expand(values, &buf));
+
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&config, line);
+    try std.testing.expectEqualStrings("3 logs", try config.sidebar_format.expand(values, &buf));
 }
 
 test "default config file agrees with the action registry" {

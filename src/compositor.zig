@@ -2,6 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const snapshot = @import("snapshot.zig");
+const sidebar_fmt = @import("sidebar_format.zig");
 const window_mod = @import("window.zig");
 const labelAt = @import("modal_text.zig").draw;
 
@@ -9,7 +10,7 @@ const labelAt = @import("modal_text.zig").draw;
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
-pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
+pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, sidebar: ?SidebarView, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
     if (full) damage.markAll();
 
     var iterator = window.panes.valueIterator();
@@ -48,6 +49,8 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         }
     }
 
+    if (sidebar) |view| try drawWindowList(desired, view, modal_theme, damage);
+
     if (overlay) |value| {
         value.markDamage(desired, overlay_damage);
         damage.merge(overlay_damage);
@@ -82,8 +85,45 @@ pub const ModalTheme = struct {
     accent: frame.Color = .default,
 };
 
-pub const PickerItem = struct { id: u16, name: []const u8, selected: bool };
-pub const PickerView = struct { query: []const u8, items: []const PickerItem, bindings: []const BindingHint = &.{} };
+pub const SidebarItem = struct { values: sidebar_fmt.Values, selected: bool };
+pub const SidebarView = struct {
+    rect: layout.Rect,
+    items: []const SidebarItem,
+    format: *const sidebar_fmt.Format = &sidebar_fmt.default,
+};
+
+fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, damage: *const frame.Damage) !void {
+    const rect = view.rect;
+    const capacity = rect.height;
+    var start: usize = 0;
+    for (view.items, 0..) |item, index| {
+        if (item.selected) {
+            start = index + 1 -| capacity;
+            break;
+        }
+    }
+    const divider = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
+    const edge = rect.right() - 1;
+    for (rect.y..rect.bottom(), 0..) |y, row| {
+        if (damage.rows[y] == 0) continue;
+        const index = start + row;
+        const item = if (index < view.items.len) view.items[index] else null;
+        const selected = if (item) |entry| entry.selected else false;
+        const style = frame.Style{ .foreground = theme.foreground, .background = theme.background, .inverse = selected };
+        try target.set(edge, y, "│", .text, divider);
+        for (rect.x..edge) |x| try target.set(x, y, "", .text, style);
+        if (item) |entry| {
+            // A window name is longer than any numeric field can be.
+            // Expand before clipping so even Unicode spanning substitutions
+            // is measured in grapheme clusters by the normal label renderer.
+            var text: [sidebar_fmt.Format.max_source_bytes + sidebar_fmt.Format.max_fields * window_mod.NameMax]u8 = undefined;
+            try labelAt(target, rect.x + 1, y, edge, try view.format.expand(entry.values, &text), style);
+        }
+    }
+}
+
+pub const WindowListItem = struct { id: u16, name: []const u8, selected: bool };
+pub const PickerView = struct { query: []const u8, items: []const WindowListItem, bindings: []const BindingHint = &.{} };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct { items: []const PaneLabel };
 /// Tolerated event-loop failures worth showing the user. Null when none have
@@ -437,7 +477,7 @@ test "incremental composition restores rows occupied by a removed overlay" {
     var overlay_damage = try frame.Damage.init(std.testing.allocator, 5);
     defer overlay_damage.deinit();
 
-    try compose(&window, separators.items, 238, .{}, null, &desired, &damage, &overlay_damage, false, 0);
+    try compose(&window, separators.items, 238, .{}, null, null, &desired, &damage, &overlay_damage, false, 0);
     try std.testing.expectEqualStrings("base", desired.grapheme(desired.cell(0, 4).*, 4));
     try std.testing.expect(!desired.cell(0, 4).style.inverse);
 }
@@ -479,7 +519,7 @@ test "pane labels are centered and mark their overlay row" {
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
     var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
 
-    try compose(&window, &.{}, 238, .{}, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true, 0);
+    try compose(&window, &.{}, 238, .{}, null, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true, 0);
     try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
     try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
     try std.testing.expect(desired.cell(4, 2).style.inverse);
@@ -504,10 +544,33 @@ test "scroll overlay replaces only the bottom row" {
     try std.testing.expectEqualStrings("c", desired.grapheme(desired.cell(0, 2).*, 2));
 }
 
+test "window sidebar keeps the active row visible and clips to its own rectangle" {
+    var target = try frame.Frame.init(std.testing.allocator, 12, 2);
+    defer target.deinit();
+    var damage = try frame.Damage.init(std.testing.allocator, target.height);
+    defer damage.deinit();
+    damage.markAll();
+    try target.set(8, 1, "x", .text, .{});
+    try drawWindowList(&target, .{
+        .rect = .{ .x = 0, .y = 0, .width = 8, .height = 2 },
+        .items = &.{
+            .{ .values = .{ .window_index = 0, .window_name = "main", .pane_count = 1, .active_pane_id = 0 }, .selected = false },
+            .{ .values = .{ .window_index = 5, .window_name = "logs", .pane_count = 1, .active_pane_id = 0 }, .selected = false },
+            .{ .values = .{ .window_index = 9, .window_name = "foo界", .pane_count = 1, .active_pane_id = 0 }, .selected = true },
+        },
+    }, .{}, &damage);
+    try std.testing.expectEqualStrings("5", target.grapheme(target.cell(1, 0).*, 0));
+    try std.testing.expectEqualStrings("9", target.grapheme(target.cell(1, 1).*, 1));
+    try std.testing.expect(target.cell(6, 1).style.inverse);
+    try std.testing.expectEqualStrings("", target.grapheme(target.cell(6, 1).*, 1));
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(7, 1).*, 1));
+    try std.testing.expectEqualStrings("x", target.grapheme(target.cell(8, 1).*, 1));
+}
+
 test "picker follows selection, clips long queries and shows configured hints" {
     var target = try frame.Frame.init(std.testing.allocator, 40, 6);
     defer target.deinit();
-    var items: [10]PickerItem = @splat(.{ .id = 2, .name = "build", .selected = false });
+    var items: [10]WindowListItem = @splat(.{ .id = 2, .name = "build", .selected = false });
     const query: [512]u8 = @splat('x');
     items[9].selected = true;
     const view = PickerView{ .items = &items, .query = &query, .bindings = &.{.{ .keys = "z", .label = "select" }} };

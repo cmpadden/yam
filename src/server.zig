@@ -132,6 +132,7 @@ pub const Presentation = struct {
         prepared.* = undefined;
         self.title_valid = false;
         self.frame_dirty = true;
+        self.full_redraw_pending = true;
     }
 };
 
@@ -173,6 +174,8 @@ pub const UiState = struct {
     rename_length: usize = 0,
     picker: ?modal.Picker = null,
     session_details: bool = false,
+    /// Retain the requested width even when the current layout hides the rail.
+    sidebar_width: ?u16 = null,
     snapshot_notice_saved: bool = false,
     snapshot_notice_until_ms: ?u64 = null,
     notification_buffer: [228]u8 = @splat(0),
@@ -458,6 +461,7 @@ pub const Server = struct {
 
     pub fn detach(self: *Server) !void {
         if (!self.attachment.attached()) return;
+        try self.setSidebar(null);
         if (self.socket_client) |*client| client.deinit();
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
@@ -1158,18 +1162,54 @@ pub const Server = struct {
         if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
         var prepared = try Presentation.prepareResize(self.allocator, size);
         errdefer prepared.deinit(self.allocator);
-        self.relayoutAt(size, &prepared.separators) catch |err| {
-            self.rollbackRelayout() catch {
-                self.stop();
-                return error.RelayoutRollbackFailed;
-            };
-            return err;
-        };
+        try self.prepareRelayout(self.paneBoundsAt(size, self.ui.sidebar_width), &prepared.separators);
         return prepared;
     }
 
+    fn setSidebar(self: *Server, width: ?u16) !void {
+        if (self.ui.sidebar_width == width) return;
+        const next = self.paneBoundsAt(self.size, width);
+        if (next.width != self.paneBounds().width) {
+            var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
+            defer separators.deinit(self.allocator);
+            try self.prepareRelayout(next, &separators);
+            std.mem.swap(@TypeOf(separators), &self.presentation.separators, &separators);
+            self.ui.clearLabels();
+            self.presentation.frame_dirty = true;
+            self.presentation.full_redraw_pending = true;
+        }
+        self.ui.sidebar_width = width;
+    }
+
+    /// Outer frame dimensions are retained separately. A rail is optional
+    /// chrome, so it must never make any of the session's windows unlayoutable.
+    fn paneBoundsAt(self: *const Server, size: attachment.Size, sidebar_width: ?u16) layout.Rect {
+        const min_pane_width = 40;
+        const full = layout.Rect{ .x = 0, .y = 0, .width = size.columns, .height = size.rows };
+        const rail_width = sidebar_width orelse return full;
+        if (rail_width > size.columns -| min_pane_width) return full;
+        var reduced = full;
+        reduced.x = rail_width;
+        reduced.width -= rail_width;
+        for (&self.session.windows) |*entry| {
+            if (entry.*) |*window| if (!window.tree.fits(reduced)) return full;
+        }
+        return reduced;
+    }
+
+    fn paneBounds(self: *const Server) layout.Rect {
+        return self.paneBoundsAt(self.size, self.ui.sidebar_width);
+    }
+
+    fn prepareRelayout(self: *Server, bounds: layout.Rect, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+        self.relayoutAt(bounds, separators) catch |err| {
+            try self.rollbackRelayout();
+            return err;
+        };
+    }
+
     fn rollbackRelayout(self: *Server) !void {
-        self.relayoutAt(self.size, &self.presentation.separators) catch {
+        self.relayoutAt(self.paneBounds(), &self.presentation.separators) catch {
             self.stop();
             return error.RelayoutRollbackFailed;
         };
@@ -1178,16 +1218,16 @@ pub const Server = struct {
     /// Applies retained server geometry to all panes. This is server work even
     /// while detached; only ANSI presentation belongs to an attachment.
     pub fn relayout(self: *Server) !void {
-        try self.relayoutAt(self.size, &self.presentation.separators);
+        try self.relayoutAt(self.paneBounds(), &self.presentation.separators);
     }
 
-    fn relayoutAt(self: *Server, size: attachment.Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+    fn relayoutAt(self: *Server, bounds: layout.Rect, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         for (&self.session.windows, 0..) |*maybe_window, index| {
             if (maybe_window.*) |*window| {
                 var scratch: std.ArrayListUnmanaged(layout.Separator) = .empty;
                 defer scratch.deinit(self.allocator);
                 const separators = if (index == self.session.active_window) active_separators else &scratch;
-                try window.computeRects(.{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, separators);
+                try window.computeRects(bounds, separators);
                 var iterator = window.panes.valueIterator();
                 while (iterator.next()) |pane| try pane.resizeHandle(pane.rect.width, pane.rect.height);
             }
@@ -1265,7 +1305,7 @@ pub const Server = struct {
         const full = options.full;
         var hints = HintBuffer{};
         var prefix: [10]u8 = undefined;
-        var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
+        var picker_items: [session_mod.MaxWindows]compositor.WindowListItem = undefined;
         var scroll_status: ?compositor.ScrollStatus = null;
         if (options.scrolling) {
             const window = self.session.active();
@@ -1377,7 +1417,31 @@ pub const Server = struct {
         self.presentation.damage.clear();
         self.presentation.damage.merge(&self.presentation.overlay_damage);
         self.presentation.overlay_damage.clear();
-        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, monotonicMilliseconds());
+        const bounds = self.paneBounds();
+        var sidebar_items: [session_mod.MaxWindows]compositor.SidebarItem = undefined;
+        const sidebar: ?compositor.SidebarView = if (bounds.x == 0) null else view: {
+            var count: usize = 0;
+            while (self.session.orderedId(count)) |id| : (count += 1) {
+                const window = &self.session.windows[id].?;
+                sidebar_items[count] = .{
+                    .values = .{
+                        .window_index = id,
+                        .window_name = window.nameSlice(),
+                        .pane_count = @intCast(window.paneCount()),
+                        .active_pane_id = window.focused_pane,
+                    },
+                    .selected = id == self.session.active_window,
+                };
+            }
+            break :view .{
+                .rect = .{ .x = 0, .y = 0, .width = bounds.x, .height = bounds.height },
+                .items = sidebar_items[0..count],
+                .format = &options.config.sidebar_format,
+            };
+        };
+        // Window and pane metadata mutations already request a full redraw;
+        // on PTY output the rail only needs to be restored on damaged rows.
+        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, monotonicMilliseconds());
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
         // Wrap outer presentation transactions in DEC synchronized output
@@ -1863,7 +1927,8 @@ pub const Server = struct {
         switch (intent) {
             .split => |split| if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed,
             .window_create => |name| {
-                _ = try createWindow(&self.session, shell, command, self.size, name, self.sessionId());
+                const bounds = self.paneBounds();
+                _ = try createWindow(&self.session, shell, command, .{ .columns = bounds.width, .rows = bounds.height }, name, self.sessionId());
             },
             .window_select => |id| try self.session.selectWindow(id),
             .window_rename => |name| try setWindowName(&self.session, name),
@@ -1880,7 +1945,7 @@ pub const Server = struct {
             .pane_resize => |change| {
                 const window = self.session.active();
                 const pane = change.pane orelse window.focused_pane orelse return error.PaneNotFound;
-                if (!try self.session.resizePane(pane, change.direction, .{ .x = 0, .y = 0, .width = self.size.columns, .height = self.size.rows }, change.amount)) return error.InvalidResize;
+                if (!try self.session.resizePane(pane, change.direction, self.paneBounds(), change.amount)) return error.InvalidResize;
             },
             .pane_close => |pane_id| {
                 try self.session.closePane(self.session.active_window, pane_id, false);
@@ -2301,7 +2366,7 @@ pub const Server = struct {
     fn handleRepeatByte(self: *Server, config: *const config_mod.Config, byte: u8, now_ms: u64, effects: *InputEffects) !bool {
         if (!self.ui.repeatActive(now_ms)) return false;
         if (self.ui.repeat.?.table == .resize and resizeDirection(config.*, byte) != null) {
-            if (try resizeFocusedPane(&self.session, self.size, config.*, byte)) effects.layout_changed = true;
+            if (try resizeFocusedPane(&self.session, self.paneBounds(), config.*, byte)) effects.layout_changed = true;
             self.ui.refreshRepeat(now_ms);
             return true;
         }
@@ -2339,6 +2404,8 @@ pub const Server = struct {
         } else if (config.matches(.picker, byte)) {
             ui.picker = modal.Picker.init(self.allocator, session);
             effects.redraw = true;
+        } else if (config.matches(.toggle_sidebar, byte)) {
+            try self.setSidebar(if (ui.sidebar_width == null) config.sidebar_width else null);
         } else if (config.matches(.session_details, byte)) {
             ui.session_details = true;
             effects.redraw = true;
@@ -2400,7 +2467,7 @@ pub const Server = struct {
             try self.recordFocusChange(previous, effects);
             effects.redraw = true;
         } else if (resizeDirection(config.*, byte) != null) {
-            if (try resizeFocusedPane(session, self.size, config.*, byte)) effects.layout_changed = true;
+            if (try resizeFocusedPane(session, self.paneBounds(), config.*, byte)) effects.layout_changed = true;
             ui.startRepeat(.resize, now_ms);
         } else if (config.matches(.close_pane, byte)) {
             const window = session.active();
@@ -2549,11 +2616,11 @@ fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
     return null;
 }
 
-fn resizeFocusedPane(session: *session_mod.Session, size: attachment.Size, config: config_mod.Config, key: u8) !bool {
+fn resizeFocusedPane(session: *session_mod.Session, bounds: layout.Rect, config: config_mod.Config, key: u8) !bool {
     const direction = resizeDirection(config, key) orelse return false;
     const window = session.active();
     const pane = window.focused_pane orelse return false;
-    return session.resizePane(pane, direction, .{ .x = 0, .y = 0, .width = size.columns, .height = size.rows }, pane_resize_step);
+    return session.resizePane(pane, direction, bounds, pane_resize_step);
 }
 
 fn isPrintable(byte: u8) bool {
@@ -2775,6 +2842,110 @@ test "server relayout applies split geometry to both pane PTYs" {
     const added = window.panes.get(new_pane) orelse unreachable;
     try std.testing.expectEqual(@as(u16, 80), added.rect.width);
     try std.testing.expect(added.rect.height > 1);
+}
+
+test "sidebar toggle resizes PTYs without changing split ratios or journaling" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell);
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, shell, null, server.size, "logs", null);
+    try server.session.selectWindow(first);
+    const window = server.session.active();
+    try std.testing.expect(try server.splitFocusedPaneWithLaunch(shell, .horizontal, null, null));
+    try server.relayout();
+    var config: config_mod.Config = .{};
+    config_mod.parseLine(&config, "sidebar-width = 34");
+    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null, .disconnect_policy = .retain_session };
+    const journal_count = server.session.journal.events.items.len;
+    const focus = window.focused_pane.?;
+    const ratios = try @import("mux_geometry.zig").capture(&window.tree);
+    const original = window.panes.get(focus).?.rect;
+    const toggle = &.{ config.prefix, 't' };
+    var effects = Server.InputEffects{};
+
+    try server.handleInput(&context, toggle, &effects);
+    try std.testing.expectEqual(@as(?u16, 34), server.ui.sidebar_width);
+    try std.testing.expect(server.presentation.full_redraw_pending);
+    try std.testing.expect(!effects.layout_changed);
+    const reduced = server.paneBounds();
+    try std.testing.expectEqual(@as(u16, 34), reduced.x);
+    try std.testing.expectEqual(server.size.columns - 34, reduced.width);
+    var panes = window.panes.valueIterator();
+    while (panes.next()) |pane| {
+        try std.testing.expectEqual(pane.rect.width, (try terminalSize(pane.handle.?.fd())).columns);
+        try std.testing.expect(pane.rect.x >= reduced.x and pane.rect.right() <= reduced.right());
+    }
+    const inactive = server.session.windows[second].?.panes.get(0).?;
+    try std.testing.expectEqual(reduced.width, (try terminalSize(inactive.handle.?.fd())).columns);
+    try std.testing.expectEqual(focus, window.focused_pane.?);
+    try std.testing.expectEqual(first, server.session.active_window);
+
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+    const target = &server.presentation.desired;
+    try std.testing.expectEqual(@as(usize, server.size.columns), target.width);
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(reduced.x - 1, 0).*, 0));
+    try std.testing.expectEqualStrings("0", target.grapheme(target.cell(1, 0).*, 0));
+    try std.testing.expect(target.cell(1, 0).style.inverse);
+    try std.testing.expect(!target.cell(1, 1).style.inverse);
+
+    try server.handleInput(&context, toggle, &effects);
+    try std.testing.expect(server.ui.sidebar_width == null);
+    try std.testing.expectEqual(server.size.columns, server.paneBounds().width);
+    try std.testing.expectEqualDeep(original, window.panes.get(focus).?.rect);
+    try std.testing.expectEqualDeep(ratios, try @import("mux_geometry.zig").capture(&window.tree));
+    try std.testing.expectEqual(journal_count, server.session.journal.events.items.len);
+
+    try server.handleInput(&context, toggle, &effects);
+    try server.detach();
+    try std.testing.expect(server.ui.sidebar_width == null);
+    try std.testing.expectEqual(server.size.columns, (try terminalSize(inactive.handle.?.fd())).columns);
+}
+
+test "sidebar format uses the pane count and focus of each window" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const main = try server.session.createWindow("main");
+    const logs = try server.session.createWindow("logs");
+    _ = try server.session.windows[logs].?.splitFocused(.horizontal);
+    try server.session.selectWindow(main);
+    try server.setSidebar(config_mod.Config.default_sidebar_width);
+    var config: config_mod.Config = .{};
+    config_mod.parseLine(&config, "sidebar-format = #{window_name} [#{pane_count}] p#{active_pane_id}");
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+
+    const target = &server.presentation.desired;
+    for ([_][]const u8{ "main [1] p0", "logs [2] p1" }, 0..) |text, y| {
+        for (text, 1..) |byte, x| try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, y).*, y));
+    }
+    try std.testing.expect(target.cell(1, 0).style.inverse);
+    try std.testing.expect(!target.cell(1, 1).style.inverse);
+}
+
+test "sidebar auto-hides when an inactive window cannot fit and returns on resize" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 114, .rows = 24 });
+    defer server.deinit();
+    const first = try server.session.createWindow("main");
+    const nested = try server.session.createWindow("nested");
+    const window = &server.session.windows[nested].?;
+    for (0..5) |_| {
+        window.focused_pane = 0;
+        _ = try window.splitFocused(.horizontal);
+    }
+    try server.session.selectWindow(first);
+    try server.relayout();
+    try server.setSidebar(34);
+    try std.testing.expectEqual(@as(u16, 80), server.paneBounds().width);
+
+    try std.testing.expect(try server.resize(.{ .columns = 80, .rows = 24 }));
+    try std.testing.expectEqual(@as(?u16, 34), server.ui.sidebar_width);
+    try std.testing.expectEqual(@as(u16, 80), server.paneBounds().width);
+    try std.testing.expectEqual(@as(u16, 0), server.session.active().panes.get(0).?.rect.x);
+
+    try std.testing.expect(try server.resize(.{ .columns = 114, .rows = 24 }));
+    try std.testing.expectEqual(@as(u16, 80), server.paneBounds().width);
+    try std.testing.expectEqual(@as(u16, 34), server.session.active().panes.get(0).?.rect.x);
+    try std.testing.expectEqual(@as(usize, 114), server.presentation.desired.width);
 }
 
 test "failed attach preparation leaves the server detached at its retained size" {

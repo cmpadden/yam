@@ -145,6 +145,7 @@ printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 | `Ctrl-a n` / `Ctrl-a p` | Select the next / previous open window. |
 | `Ctrl-a ,`, then type a name and Return | Rename the active window. |
 | `Ctrl-a w` | Open the current-session window picker. |
+| `Ctrl-a t` | Toggle the left-hand window sidebar. |
 | `Ctrl-a ?` | Show session details and a bindings reference. |
 | `Ctrl-a q` | Show temporary pane labels; type a label key to focus that pane. |
 | `Ctrl-a v` | Split the focused pane top/bottom (`tmux split-window -v`). |
@@ -159,6 +160,17 @@ printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 | `Ctrl-a ]` | Paste yam's most recently yanked selection into the focused pane. |
 | `Ctrl-a d` | Exit yam and restore the outer terminal. |
 | `Ctrl-a Ctrl-a` | Send literal `Ctrl-a` to the focused pane. |
+
+The sidebar highlights the active window without taking keyboard focus. It
+reserves `sidebar-width` columns, including its divider (default 28, range 4–256).
+It temporarily hides if this would leave fewer than 40 columns for panes or if
+the split layout would no longer fit.
+Use the usual window bindings or picker to switch windows. Customize the row text
+with `sidebar-format`, for example `#{window_index} #{window_name} [#{pane_count}] p#{active_pane_id}`.
+`window_index` is yam's window number; `active_pane_id` is the focused pane in
+that row's window (`-` if none). Formats are plain text with substitutions, up
+to 128 bytes before expansion. An invalid format leaves the previous valid
+setting (or the default) in effect. Highlighting and clipping are unchanged.
 
 #### Copy Mode
 
@@ -196,6 +208,8 @@ printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 prefix = ctrl-a
 # default-shell =
 # default-command =
+sidebar-format = #{window_index} #{window_name}
+sidebar-width = 28
 
 # bind-spawn-pane = d : vertical : ssh devbox
 # bind-spawn-pane = p : horizontal : cwd=/Users/me/src/project : ssh production.example
@@ -215,6 +229,7 @@ bind-next-window = n
 bind-previous-window = p
 bind-rename-window = ,
 bind-picker = w
+bind-toggle-sidebar = t
 bind-session-details = ?
 bind-pane-labels = q
 bind-scroll-mode = [
