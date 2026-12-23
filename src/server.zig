@@ -22,7 +22,8 @@ const pane_label_timeout_ms: u64 = 2_000;
 const pane_resize_step: u16 = 5;
 const repeat_time_ms: u64 = 500;
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
-const max_pane_labels = 36;
+const pane_label_keys = "0123456789abcdefghijklmnopqrstuvwxyz";
+const max_pane_labels = pane_label_keys.len;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
@@ -912,6 +913,13 @@ pub const Server = struct {
         if (operation != .window_select and operation != .window_create and operation != .pane_focus and self.session.windows[original_active_window] != null) self.session.active_window = original_active_window;
         if ((operation == .pane_send_keys or operation == .pane_resize) and self.session.windows[targeted_window] != null) self.session.windows[targeted_window].?.focused_pane = original_target_focus;
         routing_uncommitted = false;
+        // Dismiss instead of rebinding keys while the client may still see
+        // the old overlay. The next activation uses the new layout.
+        if (self.session.active_window != original_active_window or
+            (targeted_window == original_active_window and (operation == .split or operation == .pane_close or operation == .window_close)))
+        {
+            self.ui.clearLabels();
+        }
         if (retry != null) try self.session.journal.finishRequest();
         if (self.session.openCount() != 0) try self.relayout();
         self.presentation.frame_dirty = self.attachment.attached() and self.session.openCount() != 0;
@@ -997,22 +1005,10 @@ pub const Server = struct {
     }
 
     fn activatePaneLabels(self: *Server, now_ms: u64) void {
-        const window = self.session.active();
         var ids: [max_pane_labels]layout.PaneId = undefined;
-        var count: usize = 0;
-        var iterator = window.panes.keyIterator();
-        while (iterator.next()) |id| {
-            if (count == ids.len) break;
-            // AutoHashMap order is unspecified: use ascending stable pane IDs
-            // so a visible key never changes while the tree is unchanged.
-            var position = count;
-            while (position > 0 and ids[position - 1] > id.*) : (position -= 1) ids[position] = ids[position - 1];
-            ids[position] = id.*;
-            count += 1;
-        }
-        const keys = "0123456789abcdefghijklmnopqrstuvwxyz";
-        for (ids[0..count], 0..) |id, index| self.ui.pane_labels[index] = .{ .key = keys[index], .pane = id };
-        self.ui.pane_label_count = count;
+        const panes = self.session.active().tree.panesInLayoutOrder(&ids);
+        for (panes, 0..) |id, index| self.ui.pane_labels[index] = .{ .key = pane_label_keys[index], .pane = id };
+        self.ui.pane_label_count = panes.len;
         self.ui.pane_labels_until_ms = now_ms + pane_label_timeout_ms;
     }
 
@@ -2627,7 +2623,7 @@ test "repeatable resize bindings refresh and expire after 500 ms" {
     try std.testing.expect(!ui.repeatActive(1_099));
 }
 
-test "pane labels use stable keys and expire" {
+test "pane labels run top to bottom and expire" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     const window_id = try server.session.createWindow("main");
@@ -2643,6 +2639,29 @@ test "pane labels use stable keys and expire" {
     try std.testing.expect(!server.expirePaneLabels(2_099));
     try std.testing.expect(server.expirePaneLabels(2_100));
     try std.testing.expectEqual(@as(usize, 0), server.ui.pane_label_count);
+}
+
+test "pane labels run left to right after a split collapses" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const window_id = try server.session.createWindow("main");
+    try server.session.selectWindow(window_id);
+    const window = server.session.active();
+    const left = window.focused_pane.?;
+    const right = try window.splitFocused(.horizontal);
+    window.focused_pane = left;
+    const middle = try window.splitFocused(.horizontal);
+
+    server.activatePaneLabels(100);
+    try std.testing.expectEqual(left, server.ui.labelPane('0').?);
+    try std.testing.expectEqual(middle, server.ui.labelPane('1').?);
+    try std.testing.expectEqual(right, server.ui.labelPane('2').?);
+
+    try server.session.closePane(window_id, left, false);
+    server.activatePaneLabels(200);
+    try std.testing.expectEqual(middle, server.ui.labelPane('0').?);
+    try std.testing.expectEqual(right, server.ui.labelPane('1').?);
+    try std.testing.expectEqual(@as(?layout.PaneId, null), server.ui.labelPane('2'));
 }
 
 test "ordinary pane input is batched up to the next prefix" {
