@@ -197,6 +197,7 @@ pub const Daemon = struct {
             .attached = self.server.attachment.attached(),
             .name = self.server.session.name.?.bytes,
             .name_len = self.server.session.name.?.length,
+            .backend_version = registry.BackendVersion.parse(@import("build_options").version),
         });
     }
 };

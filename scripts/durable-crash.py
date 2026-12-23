@@ -127,6 +127,8 @@ def detach_regression(env, arguments, session="crash-test", action=None, expecte
         assert client.returncode == 0, "prefix-d client failed instead of restoring the terminal"
         assert termios.tcgetattr(slave)[3] == original[3], "detach did not restore terminal modes"
         assert wait_live(env, session)["attached"] == "0"
+        drain_terminal(master, captured)
+        return bytes(captured)
     finally:
         if client.poll() is None:
             client.kill()
@@ -241,7 +243,18 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
             expect_terminal_error(pane_env, "already inside a yam session", *arguments)
         assert command(pane_env, "sessions", "list") == sessions
         assert "pane_id=" in command(pane_env, "pane", "list", "--session", session_id)
-        detach_regression(env, ["attach"])
+        assert b"yam: backend version" not in detach_regression(env, ["attach"])
+        metadata = runtime / "yam" / f"{session_id}.meta"
+        original = metadata.read_bytes()
+        legacy = b"".join(line for line in original.splitlines(keepends=True)
+                          if not line.startswith(b"backend_version="))
+        assert original != legacy, "daemon didn't publish its build version"
+        # A v1 record without the optional field models a pre-upgrade daemon;
+        # the socket handshake is the same for all three cases.
+        metadata.write_bytes(legacy)
+        assert b"yam: backend version unknown" in detach_regression(env, ["attach"])
+        metadata.write_bytes(legacy + b"backend_version=older-test-build\n")
+        assert b"yam: backend version differs (older-test-build)" in detach_regression(env, ["attach"])
         try:
             detach_regression(env, [], session="session")
             assert wait_live(env)["attached"] == "0"
@@ -254,6 +267,6 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
         command(env, "session", "delete", "crash-test")
         daemon.wait(timeout=5)
         assert daemon.returncode == 0
-        print("session CLI: bare creation, explicit and implicit attach, and prefix-d detach passed")
+        print("session CLI: creation, attach version notices, and prefix-d detach passed")
     finally:
         stop(daemon)
