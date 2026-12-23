@@ -52,15 +52,18 @@ session, window, and pane IDs. For pane commands, specify `--session` and
 ### Sessions
 
 ```sh
-# create default session
+# create a new session, even if one already exists
 yam
 
 # create named session
 yam session create <name>
 
-# attach a live or snapshotted session, or delete
+# attach the only live session
+yam attach
+
+# list sessions, then attach or delete a specific live or snapshotted session
 yam sessions list
-yam session attach <name-or-id>
+yam attach <name-or-id>  # yam session attach also works
 yam session delete <name-or-id>
 
 # view event log

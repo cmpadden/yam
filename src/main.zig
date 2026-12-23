@@ -24,7 +24,7 @@ fn run(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
     const command = args.next();
-    if (command == null) return bare(init);
+    if (command == null) return createSession(init, null);
     if (std.mem.eql(u8, command.?, "--help") or std.mem.eql(u8, command.?, "-h")) {
         if (args.next() != null) return error.InvalidCommand;
         return printHelp();
@@ -35,6 +35,7 @@ fn run(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, command.?, "sessions") and equal(args.next(), "list") and args.next() == null) return listSessions();
     if (std.mem.eql(u8, command.?, "session")) return sessionCommand(init, &args);
+    if (std.mem.eql(u8, command.?, "attach")) return attachCommand(init, &args);
     if (std.mem.eql(u8, command.?, "config")) return configCommand(&args);
     if (std.mem.eql(u8, command.?, "events")) return eventsCommand(&args);
     if (std.mem.eql(u8, command.?, "pane")) return paneCommand(&args, null);
@@ -58,10 +59,11 @@ fn printHelp() void {
         \\yam — yet another multiplexer
         \\
         \\Usage:
-        \\  yam                                           Create or attach a session
+        \\  yam                                           Create and attach a new session
+        \\  yam attach [name-or-id]                       Attach the only live session or the specified live or saved session
         \\  yam sessions list                             List sessions
         \\  yam session create [name]                     Create and attach a named session
-        \\  yam session attach <name-or-id>               Attach a session, recovering a snapshot if needed
+        \\  yam session attach [name-or-id]               Alias for `yam attach`
         \\  yam session delete <name-or-id>               Delete a session
         \\  yam config init                               Create the default config file
         \\  yam config list                               Print the current config file
@@ -160,24 +162,33 @@ fn errorMessage(err: anyerror) []const u8 {
     };
 }
 
-fn bare(init: std.process.Init) !void {
+fn createSession(init: std.process.Init, name: ?[:0]const u8) !void {
     try requireTerminal(init);
-    const records = try liveRecords();
-    defer std.heap.c_allocator.free(records);
-    if (records.len == 1) return attachRecord(records[0]);
-    if (records.len > 1) return error.MultipleSessions;
     const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
-    try createAndAttach(shell.ptr, null);
+    return createAndAttach(shell.ptr, name);
+}
+
+fn attachCommand(init: std.process.Init, args: anytype) !void {
+    const target = args.next();
+    if (args.next() != null) return error.InvalidCommand;
+    try requireTerminal(init);
+    const query = target orelse return attachRecord(try resolveDefaultSession());
+    const record = resolveSession(query) catch |err| {
+        if (err != error.SessionNotFound) return err;
+        const id = try resolveCheckpoint(query);
+        const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
+        return recoverAndAttach(shell.ptr, id);
+    };
+    return attachRecord(record);
 }
 
 fn sessionCommand(init: std.process.Init, args: anytype) !void {
     const action = args.next() orelse return error.InvalidCommand;
+    if (std.mem.eql(u8, action, "attach")) return attachCommand(init, args);
     if (std.mem.eql(u8, action, "create")) {
-        try requireTerminal(init);
         const requested = args.next();
         if (args.next() != null) return error.InvalidCommand;
-        const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
-        return createAndAttach(shell.ptr, requested);
+        return createSession(init, requested);
     }
     if (std.mem.eql(u8, action, "inspect") or std.mem.eql(u8, action, "detach")) {
         var session_name: ?[]const u8 = null;
@@ -199,16 +210,6 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
     }
     const text_id = args.next() orelse return error.InvalidCommand;
     if (args.next() != null) return error.InvalidCommand;
-    if (std.mem.eql(u8, action, "attach")) {
-        try requireTerminal(init);
-        const record = resolveSession(text_id) catch |err| {
-            if (err != error.SessionNotFound) return err;
-            const id = try resolveCheckpoint(text_id);
-            const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
-            return recoverAndAttach(shell.ptr, id);
-        };
-        return attachRecord(record);
-    }
     const record = resolveSession(text_id) catch |err| {
         if (err != error.SessionNotFound or !std.mem.eql(u8, action, "delete")) return err;
         // Offline deletion needs no recovery/replay (including full or corrupt
