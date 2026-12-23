@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+`v0.1.0` was tagged but not published. If you're upgrading from `v0.0.6`, see the [0.1.0 notes](https://github.com/cmpadden/yam/blob/v0.2.0/CHANGELOG.md#010---2026-12-14) as well.
+
+### Added
+
+- Toggle a window sidebar with `Ctrl-a t` and customize its width and row format. The sidebar hides when the pane layout needs the space.
+- Customize keyboard pane resizing with `pane-resize-step` and the terminal title with `terminal-title-format`.
+- Preserve OSC 8 hyperlinks on terminals that support them.
+- Show a notice when attaching to a daemon running a different or unknown build. Installing a new binary does not upgrade running daemons.
+
+### Changed
+
+- **Session command migration:** Bare `yam` always creates a new session. Use `yam attach` to reconnect to the only live session, or `yam attach <name-or-id>` to select a live or saved session. `yam session attach` remains an alias.
+- Interactive session creation and attachment are blocked from inside a yam pane. Use another terminal or detach first; control commands still work inside panes.
+- Add per-command CLI help and style interactive reports without changing redirected output. Keep the selected window visible in the picker and show configured shortcuts in the picker, session details, and copy mode.
+
+### Fixed
+
+- Delete sessions without waiting for an attached terminal to consume pending output.
+- Inherit the focused shell's working directory on macOS and Linux when splitting without an explicit `cwd`, even without shell integration.
+- Number temporary pane labels in layout order without changing stable pane IDs.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
