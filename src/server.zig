@@ -1238,17 +1238,34 @@ pub const Server = struct {
         }
     };
 
+    const HintBuffer = struct {
+        const picker = [_]config_mod.Action{ .picker_select, .picker_cancel, .picker_next, .picker_previous };
+        const copy = [_]config_mod.Action{ .scroll_cancel, .scroll_select, .scroll_yank };
+        const details = config_mod.Action.help_actions;
+        const capacity = @max(picker.len, copy.len, details.len);
+        names: [capacity][48]u8 = undefined, // Four aliases plus separators.
+        hints: [capacity]compositor.BindingHint = undefined,
+
+        fn format(self: *HintBuffer, config: *const config_mod.Config, mode: enum { picker, copy, details }) ![]const compositor.BindingHint {
+            const actions: []const config_mod.Action = switch (mode) {
+                .picker => &picker,
+                .copy => &copy,
+                .details => &details,
+            };
+            for (actions, 0..) |action, i| {
+                const keys = if (mode == .details) try config.formatBinding(action, &self.names[i]) else try config.hintKey(action, &self.names[i]);
+                self.hints[i] = .{ .keys = keys, .label = action.label() };
+            }
+            return self.hints[0..actions.len];
+        }
+    };
+
     pub fn render(self: *Server, options: RenderOptions) !void {
         const rename = options.rename;
         const full = options.full;
+        var hints = HintBuffer{};
+        var prefix: [10]u8 = undefined;
         var picker_items: [session_mod.MaxWindows]compositor.PickerItem = undefined;
-        var picker_view: ?compositor.PickerView = null;
-        if (options.picker) |value| {
-            for (value.matches[0..value.match_count], 0..) |id, index| {
-                picker_items[index] = .{ .id = id, .name = self.session.windows[id].?.nameSlice(), .selected = index == value.selected };
-            }
-            picker_view = .{ .query = value.query.items, .items = picker_items[0..value.match_count] };
-        }
         var scroll_status: ?compositor.ScrollStatus = null;
         if (options.scrolling) {
             const window = self.session.active();
@@ -1262,14 +1279,6 @@ pub const Server = struct {
             }
         }
         var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
-        var binding_names: [config_mod.Action.help_actions.len][32]u8 = undefined;
-        var binding_hints: [config_mod.Action.help_actions.len]compositor.BindingHint = undefined;
-        for (config_mod.Action.help_actions, 0..) |action, index| {
-            binding_hints[index] = .{
-                .keys = options.config.formatBinding(action, &binding_names[index]) catch "?",
-                .label = action.label(),
-            };
-        }
         const active_window = self.session.active();
         var terminal_memory_bytes: u64 = 0;
         var compressed_pages: u64 = 0;
@@ -1315,10 +1324,18 @@ pub const Server = struct {
                 .search_editing = self.ui.copy_search_editing,
                 .search_matches = search_summary.total_matches,
                 .search_selected = search_summary.selected_index,
+                .bindings = try hints.format(options.config, .copy),
             } }
-        else if (picker_view) |view|
-            .{ .picker = view }
-        else if (options.session_details)
+        else if (options.picker) |value| picker: {
+            for (value.matches[0..value.match_count], 0..) |id, index| {
+                picker_items[index] = .{ .id = id, .name = self.session.windows[id].?.nameSlice(), .selected = index == value.selected };
+            }
+            break :picker .{ .picker = .{
+                .query = value.query.items,
+                .items = picker_items[0..value.match_count],
+                .bindings = try hints.format(options.config, .picker),
+            } };
+        } else if (options.session_details)
             .{ .session_details = .{
                 .active_window = self.session.active_window,
                 .active_name = active_window.nameSlice(),
@@ -1328,7 +1345,8 @@ pub const Server = struct {
                 .compressed_pages = compressed_pages,
                 .pane_title = pane_title,
                 .program_status = program_status_text,
-                .bindings = &binding_hints,
+                .bindings = try hints.format(options.config, .details),
+                .prefix = try config_mod.formatKey(options.config.prefix, &prefix),
                 .diagnostics = if (self.diagnostics.any()) .{
                     .handshake_failures = self.diagnostics.handshake.count,
                     .handshake_error = self.diagnostics.handshake.last_error,

@@ -156,7 +156,14 @@ pub const Action = enum(u8) {
 
     pub fn label(self: Action) []const u8 {
         return switch (self) {
-            .session_details => "close this modal",
+            .session_details => "close help",
+            .picker_select => "select",
+            .picker_cancel => "close",
+            .picker_next => "next",
+            .picker_previous => "previous",
+            .scroll_select => "select",
+            .scroll_yank => "copy",
+            .scroll_cancel => "exit",
             .session_snapshot => "save session snapshot",
             .picker => "window picker",
             .pane_labels => "pane labels",
@@ -307,17 +314,22 @@ pub const Config = struct {
         return self.binding(action).matches(byte);
     }
 
+    /// Compact hints show one configured key; prefer Escape for closing the picker.
+    pub fn hintKey(self: *const Config, action: Action, buffer: []u8) ![]const u8 {
+        const selected = self.binding(action);
+        if (selected.len == 0) return "-";
+        const key = if (action == .picker_cancel and selected.matches(0x1b)) @as(u8, 0x1b) else selected.keys[0];
+        return formatKey(key, buffer);
+    }
+
     /// Formats all aliases as user-facing names, e.g. `enter, ctrl-j`.
     pub fn formatBinding(self: *const Config, action: Action, buffer: []u8) ![]const u8 {
         var writer = std.Io.Writer.fixed(buffer);
         const selected = self.binding(action);
         for (selected.keys[0..selected.len], 0..) |key, index| {
             if (index != 0) try writer.writeAll(", ");
-            if (key >= 0x01 and key <= 0x1a) {
-                try writer.print("ctrl-{c}", .{key + 'a' - 1});
-            } else {
-                if (keyName(key)) |name| try writer.writeAll(name) else try writer.writeByte(key);
-            }
+            var name: [10]u8 = undefined;
+            try writer.writeAll(try formatKey(key, &name));
         }
         return writer.buffered();
     }
@@ -579,15 +591,16 @@ fn setBinding(config: *Config, name: []const u8, value: []const u8) void {
 
 /// Named keys return static strings; ordinary bytes are written by value,
 /// never through a slice pointing at this function's stack parameter.
-fn keyName(key: u8) ?[]const u8 {
+pub fn formatKey(key: u8, buffer: []u8) ![]const u8 {
     return switch (key) {
-        0x08 => "delete",
+        0x08 => "backspace",
+        '\t' => "tab",
         0x1b => "escape",
-        0x7f => "backspace",
+        0x7f => "delete",
         ' ' => "space",
         '\r' => "enter",
-        '\n' => "ctrl-j",
-        else => null,
+        1...7, 10...12, 14...26 => try std.fmt.bufPrint(buffer, "ctrl-{c}", .{key + 'a' - 1}),
+        else => try std.fmt.bufPrint(buffer, "{c}", .{key}),
     };
 }
 
@@ -685,6 +698,15 @@ test "invalid bindings retain their defaults" {
     parseLine(&config, "bind-detach = ctrl-1");
     parseLine(&config, "bind-detach = a,b,c,d,e");
     try std.testing.expect(config.matches(.detach, 'd'));
+}
+
+test "compact hints use configured keys and named aliases" {
+    var config = Config{};
+    var buffer: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("enter", try config.hintKey(.picker_select, &buffer));
+    try std.testing.expectEqualStrings("escape", try config.hintKey(.picker_cancel, &buffer));
+    parseLine(&config, "bind-picker-cancel = ctrl-x, q");
+    try std.testing.expectEqualStrings("ctrl-x", try config.hintKey(.picker_cancel, &buffer));
 }
 
 test "action registry owns config names, defaults, and help bindings" {

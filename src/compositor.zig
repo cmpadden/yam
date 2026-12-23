@@ -3,6 +3,7 @@ const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const snapshot = @import("snapshot.zig");
 const window_mod = @import("window.zig");
+const labelAt = @import("modal_text.zig").draw;
 
 /// Incrementally compose the active window. `damage` initially contains rows
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
@@ -82,7 +83,7 @@ pub const ModalTheme = struct {
 };
 
 pub const PickerItem = struct { id: u16, name: []const u8, selected: bool };
-pub const PickerView = struct { query: []const u8, items: []const PickerItem };
+pub const PickerView = struct { query: []const u8, items: []const PickerItem, bindings: []const BindingHint = &.{} };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct { items: []const PaneLabel };
 /// Tolerated event-loop failures worth showing the user. Null when none have
@@ -104,6 +105,7 @@ pub const BindingHint = struct {
 };
 
 pub const SessionDetailsView = struct {
+    prefix: []const u8 = "",
     active_window: u16,
     active_name: []const u8,
     window_count: usize,
@@ -128,6 +130,7 @@ pub const ScrollStatus = struct {
     search_editing: bool = false,
     search_matches: usize = 0,
     search_selected: ?usize = null,
+    bindings: []const BindingHint = &.{},
 };
 
 /// Every mux overlay supplies the same small contract: identify the rows it
@@ -170,8 +173,8 @@ pub const Overlay = union(enum) {
     pub fn hidesCursor(self: Overlay) bool {
         return switch (self) {
             .scroll, .pane_labels, .notice => true,
-            .rename, .picker => false,
-            .session_details => true,
+            .rename => false,
+            .picker, .session_details => true,
         };
     }
 };
@@ -201,25 +204,36 @@ pub fn composeScroll(status: ScrollStatus, desired: *frame.Frame) !void {
             }
         }
     }
-    var buffer: [192]u8 = undefined;
+    var buffer: [256]u8 = undefined;
+    const query = status.search_query orelse "";
     const text = if (status.search_editing)
-        try std.fmt.bufPrint(&buffer, "/{s}  [{d} matches, Enter confirm, Esc cancel]", .{ status.search_query orelse "", status.search_matches })
-    else if (status.search_query) |query|
-        if (query.len != 0)
-            if (status.search_selected) |idx|
-                try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  /{s} ({d}/{d})  [n/N w o [] y q]", .{ status.offset, status.maximum, query, idx + 1, status.search_matches })
-            else
-                try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  /{s} ({d})  [n/N w o [] y q]", .{ status.offset, status.maximum, query, status.search_matches })
-        else
-            try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G / w o [] y q]", .{ status.offset, status.maximum })
+        try std.fmt.bufPrint(&buffer, "/{s}  {d} matches  Enter finish  Esc close", .{ query, status.search_matches })
+    else if (query.len == 0)
+        try std.fmt.bufPrint(&buffer, "copy  {d}/{d}  / search", .{ status.offset, status.maximum })
+    else if (status.search_selected) |idx|
+        try std.fmt.bufPrint(&buffer, "copy  {d}/{d}  /{s} ({d}/{d})  n/N match", .{ status.offset, status.maximum, query, idx + 1, status.search_matches })
     else
-        try std.fmt.bufPrint(&buffer, "copy-mode  {d}/{d}  [hjkl 0$ C-u/C-d g/G / w o [] y q]", .{ status.offset, status.maximum });
+        try std.fmt.bufPrint(&buffer, "copy  {d}/{d}  /{s} ({d})  n/N match", .{ status.offset, status.maximum, query, status.search_matches });
     const y = desired.height - 1;
     const prompt_style = frame.Style{ .inverse = true };
     for (0..desired.width) |x| desired.setBlank(x, y, prompt_style);
     for (text, 0..) |byte, x| {
         if (x >= desired.width) break;
         try desired.set(x, y, &.{byte}, .text, prompt_style);
+    }
+    if (!status.search_editing) try hintRow(desired, text.len + 2, y, desired.width, status.bindings, prompt_style);
+}
+
+fn hintRow(desired: *frame.Frame, start: usize, y: usize, end: usize, bindings: []const BindingHint, style: frame.Style) !void {
+    var key_style = style;
+    key_style.bold = true;
+    var x = start;
+    for (bindings) |hint| {
+        if (x + hint.keys.len + 1 + hint.label.len > end) break;
+        try labelAt(desired, x, y, end, hint.keys, key_style);
+        x += hint.keys.len + 1;
+        try labelAt(desired, x, y, end, hint.label, style);
+        x += hint.label.len + 2;
     }
 }
 
@@ -238,22 +252,25 @@ fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame) !void {
 
 fn pickerRect(view: PickerView, desired: *const frame.Frame) ?frame.Rect {
     if (desired.width < 12 or desired.height < 5) return null;
-    const width = @min(desired.width - 4, @max(@as(usize, 30), desired.width * 7 / 10));
-    const height = @min(desired.height - 2, @max(@as(usize, 4), view.items.len + 3));
+    const width = @min(desired.width - 2, @as(usize, 64));
+    const height = @min(desired.height, @max(@as(usize, 1), view.items.len) + 4);
     return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
 }
 
-fn sessionDetailsRect(_: SessionDetailsView, desired: *const frame.Frame) ?frame.Rect {
+fn sessionDetailsRect(view: SessionDetailsView, desired: *const frame.Frame) ?frame.Rect {
     if (desired.width < 20 or desired.height < 8) return null;
-    const width = @min(desired.width - 4, @max(@as(usize, 44), desired.width * 3 / 5));
-    const height = @min(desired.height - 2, @as(usize, 14));
+    const width = @min(desired.width - 2, @as(usize, 64));
+    var rows: usize = 6 + view.bindings.len; // Border, window, counts, spacer, bindings heading.
+    if (view.pane_title.len != 0) rows += 1;
+    if (view.program_status != null) rows += 1;
+    if (view.terminal_memory_bytes != 0) rows += 1;
+    if (view.diagnostics != null) rows += 1;
+    const height = @min(desired.height, rows);
     return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
 }
 
-fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme: ModalTheme) !void {
-    const rect = sessionDetailsRect(view, desired) orelse return;
+fn panel(rect: frame.Rect, title: []const u8, desired: *frame.Frame, theme: ModalTheme) !void {
     paintModalSurface(rect, desired, theme);
-    const text_style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
     const border_style = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
     try textAt(desired, rect.x, rect.y, "┌", border_style);
     try textAt(desired, rect.x + rect.width - 1, rect.y, "┐", border_style);
@@ -268,14 +285,21 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         try textAt(desired, rect.x + rect.width - 1, y, "│", border_style);
     }
 
+    if (title.len + 4 <= rect.width) try labelAt(desired, rect.x + 2, rect.y, rect.x + rect.width - 2, title, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
+}
+
+fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme: ModalTheme) !void {
+    const rect = sessionDetailsRect(view, desired) orelse return;
+    try panel(rect, " Session details ", desired, theme);
+    const text_style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
     var active: [128]u8 = undefined;
     var counts: [128]u8 = undefined;
     var memory_buf: [128]u8 = undefined;
     var pane_title_buf: [128]u8 = undefined;
-    var status_buf: [192]u8 = undefined;
-    var diagnostics: [160]u8 = undefined;
-    const active_line = try std.fmt.bufPrint(&active, "Active window: {d}  {s}", .{ view.active_window, view.active_name });
-    const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}  Panes in active window: {d}", .{ view.window_count, view.pane_count });
+    var status_buf: [208]u8 = undefined;
+    var diagnostics: [256]u8 = undefined;
+    const active_line = try std.fmt.bufPrint(&active, "Window {d}  {s}", .{ view.active_window, view.active_name });
+    const count_line = try std.fmt.bufPrint(&counts, "Windows: {d}    Panes in window: {d}", .{ view.window_count, view.pane_count });
     const pane_title_line: ?[]const u8 = if (view.pane_title.len != 0) try std.fmt.bufPrint(&pane_title_buf, "Pane: {s}", .{view.pane_title}) else null;
     const status_line: ?[]const u8 = if (view.program_status) |status| try std.fmt.bufPrint(&status_buf, "Status: {s}", .{status}) else null;
     const memory_line: ?[]const u8 = if (view.terminal_memory_bytes != 0)
@@ -287,46 +311,40 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         null;
     const diagnostics_line: ?[]const u8 = if (view.diagnostics) |value| try formatDiagnostics(value, &diagnostics) else null;
     const heading_style = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
-    const Line = struct { text: []const u8, heading: bool = false };
-    var lines: [16]Line = undefined;
-    var line_count: usize = 0;
-    for ([_]Line{
-        .{ .text = "Session details", .heading = true },
-        .{ .text = active_line },
-        .{ .text = count_line },
-    }) |line| {
-        lines[line_count] = line;
-        line_count += 1;
+    const x = rect.x + 2;
+    const end = rect.x + rect.width - 2;
+    const bottom = rect.y + rect.height - 1;
+    var y = rect.y + 1;
+    try labelAt(desired, x, y, end, active_line, text_style);
+    y += 1;
+    const paired = bottom - y < view.bindings.len + 1 and end - x >= 52;
+    const rows = if (paired) (view.bindings.len + 1) / 2 else view.bindings.len;
+    if (bottom - y > rows + 1) {
+        try labelAt(desired, x, y, end, count_line, text_style);
+        y += 1;
     }
-    if (pane_title_line) |line| {
-        lines[line_count] = .{ .text = line };
-        line_count += 1;
+    if (bottom - y > rows + 1) y += 1;
+    var header: [48]u8 = undefined;
+    const title = try std.fmt.bufPrint(&header, "Bindings   prefix: {s}", .{view.prefix});
+    try labelAt(desired, x, y, end, title, heading_style);
+    y += 1;
+    var key_width: usize = 0;
+    for (view.bindings) |binding| key_width = @max(key_width, binding.keys.len);
+    const column_width = if (paired) (end - x) / 2 else end - x;
+    key_width = @min(key_width, column_width / 2);
+    for (view.bindings, 0..) |binding, i| {
+        const row = y + i % rows;
+        if (row >= bottom) break;
+        const left = x + i / rows * column_width;
+        try labelAt(desired, left, row, left + key_width, binding.keys, heading_style);
+        try labelAt(desired, left + key_width + 2, row, left + column_width, binding.label, text_style);
     }
-    if (status_line) |line| {
-        lines[line_count] = .{ .text = line };
-        line_count += 1;
-    }
-    if (memory_line) |line| {
-        lines[line_count] = .{ .text = line };
-        line_count += 1;
-    }
-    if (diagnostics_line) |line| {
-        lines[line_count] = .{ .text = line };
-        line_count += 1;
-    }
-    for ([_]Line{ .{ .text = "" }, .{ .text = "Bindings", .heading = true } }) |line| {
-        lines[line_count] = line;
-        line_count += 1;
-    }
-    var binding_lines: [6][96]u8 = undefined;
-    for (view.bindings, 0..) |binding, index| {
-        if (index == binding_lines.len) break;
-        lines[line_count] = .{ .text = try std.fmt.bufPrint(&binding_lines[index], "{s}  {s}", .{ binding.keys, binding.label }) };
-        line_count += 1;
-    }
-    for (lines[0..line_count], 0..) |line, index| {
-        if (index + 1 >= rect.height - 1) break;
-        try asciiAt(desired, rect.x + 2, rect.y + 1 + index, rect.x + rect.width - 2, line.text, if (line.heading) heading_style else text_style);
+    y = @min(y + rows, bottom);
+    for ([_]?[]const u8{ diagnostics_line, pane_title_line, status_line, memory_line }) |maybe_line| {
+        if (y == bottom) break;
+        const line = maybe_line orelse continue;
+        try labelAt(desired, x, y, end, line, text_style);
+        y += 1;
     }
 }
 
@@ -353,38 +371,35 @@ fn formatDiagnostics(view: DiagnosticsView, buffer: []u8) ![]const u8 {
 
 fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !void {
     const rect = pickerRect(view, desired) orelse return;
-    paintModalSurface(rect, desired, theme);
-    const width = rect.width;
-    const height = rect.height;
-    const x0 = rect.x;
-    const y0 = rect.y;
-    const text_style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
-    const border_style = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
-    try textAt(desired, x0, y0, "┌", border_style);
-    try textAt(desired, x0 + width - 1, y0, "┐", border_style);
-    try textAt(desired, x0, y0 + height - 1, "└", border_style);
-    try textAt(desired, x0 + width - 1, y0 + height - 1, "┘", border_style);
-    for (x0 + 1..x0 + width - 1) |x| {
-        try textAt(desired, x, y0, "─", border_style);
-        try textAt(desired, x, y0 + height - 1, "─", border_style);
-    }
-    for (y0 + 1..y0 + height - 1) |y| {
-        try textAt(desired, x0, y, "│", border_style);
-        try textAt(desired, x0 + width - 1, y, "│", border_style);
-    }
-    var header: [128]u8 = undefined;
-    const prompt = try std.fmt.bufPrint(&header, "window> {s}", .{view.query});
-    try asciiAt(desired, x0 + 2, y0 + 1, x0 + width - 2, prompt, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
-    for (view.items, 0..) |item, index| {
-        if (index + 3 >= height) break;
-        const y = y0 + 2 + index;
-        const style = text_style;
-        // `›` is one terminal cell but three UTF-8 bytes. Place it as one
-        // grapheme instead of feeding its bytes through the ASCII writer.
-        try textAt(desired, x0 + 2, y, if (item.selected) "›" else " ", if (item.selected) frame.Style{ .foreground = theme.accent, .background = theme.background } else style);
-        var line: [128]u8 = undefined;
+    try panel(rect, " Switch window ", desired, theme);
+    const x = rect.x + 2;
+    const end = rect.x + rect.width - 2;
+    const normal = frame.Style{ .foreground = theme.foreground, .background = theme.background };
+    const accent = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
+    try textAt(desired, x, rect.y + 1, "/", accent);
+    const query = view.query[view.query.len -| (end - x - 3)..];
+    try labelAt(desired, x + 2, rect.y + 1, end, query, normal);
+    desired.setBlank(x + 2 + query.len, rect.y + 1, .{ .inverse = true, .foreground = theme.accent, .background = theme.background });
+    try hintRow(desired, x, rect.y + rect.height - 2, end, view.bindings, normal);
+    if (view.items.len == 0) return labelAt(desired, x, rect.y + 2, end, "No matching windows", normal);
+
+    const visible = rect.height - 4;
+    const selected = for (view.items, 0..) |item, i| {
+        if (item.selected) break i;
+    } else 0;
+    const first = @min(selected -| (visible / 2), view.items.len -| visible);
+    for (view.items[first..][0..@min(view.items.len, visible)], 0..) |item, index| {
+        const y = rect.y + 2 + index;
+        var style = normal;
+        if (item.selected) {
+            style.inverse = true;
+            style.bold = true;
+            for (x - 1..end + 1) |column| desired.setBlank(column, y, style);
+            try textAt(desired, x, y, "›", style);
+        }
+        var line: [window_mod.NameMax + 8]u8 = undefined;
         const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ item.id, item.name });
-        try asciiAt(desired, x0 + 4, y, x0 + width - 2, value, style);
+        try labelAt(desired, x + 2, y, end, value, style);
     }
 }
 
@@ -395,12 +410,6 @@ fn paintModalSurface(rect: frame.Rect, desired: *frame.Frame, theme: ModalTheme)
 
 fn textAt(desired: *frame.Frame, x: usize, y: usize, text: []const u8, style: frame.Style) !void {
     try desired.set(x, y, text, .text, style);
-}
-fn asciiAt(desired: *frame.Frame, x0: usize, y: usize, max_x: usize, text: []const u8, style: frame.Style) !void {
-    for (text, 0..) |byte, index| {
-        if (x0 + index >= max_x or x0 + index >= desired.width) break;
-        try desired.set(x0 + index, y, &.{byte}, .text, style);
-    }
 }
 
 pub fn renameCursorX(name_length: usize, width: usize) usize {
@@ -493,6 +502,40 @@ test "scroll overlay replaces only the bottom row" {
     try std.testing.expectEqualStrings("preserved", desired.grapheme(desired.cell(0, 0).*, 0));
     try std.testing.expect(desired.cell(0, 2).*.style.inverse);
     try std.testing.expectEqualStrings("c", desired.grapheme(desired.cell(0, 2).*, 2));
+}
+
+test "picker follows selection, clips long queries and shows configured hints" {
+    var target = try frame.Frame.init(std.testing.allocator, 40, 6);
+    defer target.deinit();
+    var items: [10]PickerItem = @splat(.{ .id = 2, .name = "build", .selected = false });
+    const query: [512]u8 = @splat('x');
+    items[9].selected = true;
+    const view = PickerView{ .items = &items, .query = &query, .bindings = &.{.{ .keys = "z", .label = "select" }} };
+    try composePicker(view, &target, .{});
+    try std.testing.expectEqualStrings("›", target.grapheme(target.cell(3, 3).*, 3));
+    try std.testing.expect(target.cell(37, 3).style.inverse);
+    try std.testing.expect(!target.cell(37, 2).style.inverse);
+    try std.testing.expectEqualStrings("z", target.grapheme(target.cell(3, 4).*, 4));
+    try std.testing.expect(target.cell(3, 4).style.bold);
+    try std.testing.expect((Overlay{ .picker = view }).hidesCursor());
+    try composePicker(.{ .query = "xyz", .items = &.{} }, &target, .{});
+    try std.testing.expectEqualStrings("N", target.grapheme(target.cell(3, 2).*, 2));
+}
+
+test "session details keep the last binding above diagnostics, even on short screens" {
+    var bindings: [7]BindingHint = @splat(.{ .keys = "a", .label = "action" });
+    bindings[6] = .{ .keys = "Z", .label = "snapshot" };
+    const view = SessionDetailsView{ .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1, .prefix = "ctrl-b", .bindings = &bindings, .terminal_memory_bytes = 1024, .pane_title = "editor", .program_status = "running" };
+    for ([_]usize{ 8, 11, 24 }) |height| {
+        var target = try frame.Frame.init(std.testing.allocator, 80, height);
+        defer target.deinit();
+        try composeSessionDetails(view, &target, .{});
+        var keys: usize = 0;
+        for (target.cells, 0..) |cell, i| {
+            if (cell.style.bold and std.mem.eql(u8, target.grapheme(cell, i / target.width), "Z")) keys += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), keys);
+    }
 }
 
 test "picker leaves frames smaller than its minimum untouched" {
