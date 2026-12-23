@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/yam-logo.png" width="160" height="160" alt="Pixel-art wicker basket of yams">
+  <img src="assets/yam-logo.png" width="160" height="160" alt="Pixel-art yam with green leaves">
 </p>
 
 # yam
