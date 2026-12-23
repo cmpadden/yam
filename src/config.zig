@@ -281,12 +281,13 @@ pub const SpawnBinding = struct {
     }
 };
 
-const sidebar_fmt = @import("sidebar_format.zig");
+const text_fmt = @import("text_format.zig");
 
 pub const Config = struct {
     pub const MaxLaunchText = 255;
     pub const MaxSpawnBindings = 16;
     pub const default_sidebar_width: u16 = 28;
+    pub const default_pane_resize_step: u16 = 5;
 
     prefix: u8 = 0x01,
     default_shell: [MaxLaunchText + 1]u8 = @splat(0),
@@ -301,8 +302,10 @@ pub const Config = struct {
     modal_background: frame.Color = .default,
     modal_border: frame.Color = .default,
     modal_accent: frame.Color = .default,
-    sidebar_format: sidebar_fmt.Format = sidebar_fmt.default,
+    sidebar_format: text_fmt.Format = text_fmt.default_sidebar,
     sidebar_width: u16 = default_sidebar_width,
+    terminal_title_format: text_fmt.Format = text_fmt.default_title,
+    pane_resize_step: u16 = default_pane_resize_step,
 
     bindings: [Action.count]Binding = defaultBindings(),
 
@@ -450,7 +453,10 @@ pub const DefaultFile =
     \\
     \\# Window sidebar text fields: window_index, window_name, pane_count, active_pane_id.
     \\sidebar-format =
-++ " " ++ sidebar_fmt.default_source ++ std.fmt.comptimePrint("\nsidebar-width = {d}\n\n", .{Config.default_sidebar_width}) ++
+++ " " ++ text_fmt.sidebar_source ++ std.fmt.comptimePrint(
+    "\nsidebar-width = {d}\npane-resize-step = {d}\nterminal-title-format = {s}\n\n",
+    .{ Config.default_sidebar_width, Config.default_pane_resize_step, text_fmt.title_source },
+) ++
     \\# Prefix bindings may create a split pane with a command. These entries are
     \\# repeatable; `cwd=` is optional and must be an absolute path.
     \\# bind-spawn-pane = d : vertical : ssh devbox
@@ -540,10 +546,15 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     } else if (std.mem.eql(u8, key, "default-command")) {
         setLaunchText(&config.default_command, &config.default_command_len, value);
     } else if (std.mem.eql(u8, key, "sidebar-format")) {
-        config.sidebar_format = sidebar_fmt.Format.parse(value) orelse return;
+        config.sidebar_format = text_fmt.Format.parse(value, .sidebar) orelse return;
     } else if (std.mem.eql(u8, key, "sidebar-width")) {
         const width = std.fmt.parseInt(u16, value, 10) catch return;
         if (width >= 4 and width <= 256) config.sidebar_width = width;
+    } else if (std.mem.eql(u8, key, "pane-resize-step")) {
+        const step = std.fmt.parseInt(u16, value, 10) catch return;
+        if (step >= 1 and step <= 256) config.pane_resize_step = step;
+    } else if (std.mem.eql(u8, key, "terminal-title-format")) {
+        config.terminal_title_format = text_fmt.Format.parse(value, .title) orelse return;
     } else if (std.mem.eql(u8, key, "bind-spawn-pane")) {
         addSpawnBinding(config, value);
     } else if (std.mem.eql(u8, key, "theme-pane-border")) {
@@ -754,6 +765,24 @@ test "action registry owns config names, defaults, and help bindings" {
     }
 }
 
+test "resize step and title format keep the last valid config values" {
+    var config: Config = .{};
+    parseLine(&config, "pane-resize-step = 9");
+    parseLine(&config, "pane-resize-step = 0");
+    parseLine(&config, "pane-resize-step = 257");
+    parseLine(&config, "terminal-title-format = #{session_name} / #{window_name}");
+    parseLine(&config, "terminal-title-format = #{active_pane_id}");
+    var buf: [64]u8 = undefined;
+    const values: text_fmt.Values = .{ .window_index = 1, .window_name = "logs", .session_name = "work" };
+    try std.testing.expectEqual(@as(u16, 9), config.pane_resize_step);
+    try std.testing.expectEqualStrings("work / logs", try config.terminal_title_format.expand(values, &buf));
+
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&config, line);
+    try std.testing.expectEqual(Config.default_pane_resize_step, config.pane_resize_step);
+    try std.testing.expectEqualStrings("yam: logs", try config.terminal_title_format.expand(values, &buf));
+}
+
 test "sidebar width accepts a bounded column count and preserves valid settings" {
     var config: Config = .{};
     try std.testing.expectEqual(Config.default_sidebar_width, config.sidebar_width);
@@ -769,7 +798,7 @@ test "sidebar width accepts a bounded column count and preserves valid settings"
 
 test "sidebar format config preserves the last valid setting" {
     var config: Config = .{};
-    const values: sidebar_fmt.Values = .{ .window_index = 3, .window_name = "logs", .pane_count = 2, .active_pane_id = 5 };
+    const values: text_fmt.Values = .{ .window_index = 3, .window_name = "logs", .pane_count = 2, .active_pane_id = 5 };
     var buf: [64]u8 = undefined;
     parseLine(&config, "sidebar-format = #{window_name} [#{pane_count}]  # pane count");
     parseLine(&config, "sidebar-format = #{typo}");

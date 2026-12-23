@@ -55,6 +55,50 @@ pub fn clipboard(allocator: std.mem.Allocator, text: []const u8, output: *Buffer
     try output.append(allocator, '\x07');
 }
 
+pub const Title = struct {
+    bytes: [256]u8 = undefined,
+    len: usize = 0,
+
+    /// OSC payloads may not contain terminal controls, even when they come
+    /// from a valid template. Copy whole printable UTF-8 codepoints only.
+    pub fn fromText(text: []const u8) Title {
+        var result: Title = .{};
+        const view = std.unicode.Utf8View.init(text) catch return result;
+        var iter = view.iterator();
+        while (iter.nextCodepointSlice()) |bytes| {
+            const cp = std.unicode.utf8Decode(bytes) catch unreachable;
+            if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) continue;
+            if (bytes.len > result.bytes.len - result.len) break;
+            @memcpy(result.bytes[result.len..][0..bytes.len], bytes);
+            result.len += bytes.len;
+        }
+        return result;
+    }
+
+    pub fn slice(self: *const Title) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    pub fn append(self: *const Title, allocator: std.mem.Allocator, output: *Buffer) !void {
+        try output.appendSlice(allocator, "\x1b]2;");
+        try output.appendSlice(allocator, self.slice());
+        try output.appendSlice(allocator, "\x1b\\");
+    }
+};
+
+test "OSC title strips controls and bounds output without splitting UTF-8" {
+    const title = Title.fromText("work\x07\x1b\\\u{009C}界");
+    var output: Buffer = .empty;
+    defer output.deinit(std.testing.allocator);
+    try title.append(std.testing.allocator, &output);
+    try std.testing.expectEqualStrings("\x1b]2;work\\界\x1b\\", output.items);
+    const prefix: [255]u8 = @splat('x');
+    const clipped = Title.fromText(prefix ++ "界");
+    try std.testing.expectEqualStrings(&prefix, clipped.slice());
+    const invalid = Title.fromText("\xff");
+    try std.testing.expectEqualStrings("", invalid.slice());
+}
+
 pub fn fullRedraw(allocator: std.mem.Allocator, next: *const frame.Frame, output: *Buffer) !void {
     try output.appendSlice(allocator, "\x1b[0m\x1b[2J");
     var pen: Pen = .{};

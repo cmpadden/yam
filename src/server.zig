@@ -12,6 +12,7 @@ const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 const transport = @import("transport.zig");
 const journal = @import("journal.zig");
+const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 
 const c = @import("c");
@@ -19,7 +20,6 @@ const c = @import("c");
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
 const pane_label_timeout_ms: u64 = 2_000;
-const pane_resize_step: u16 = 5;
 const repeat_time_ms: u64 = 500;
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
 const pane_label_keys = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -50,9 +50,7 @@ pub const Presentation = struct {
     output: output_queue.Queue = .{},
     damage: frame.Damage,
     overlay_damage: frame.Damage,
-    title: [window_mod.NameMax]u8 = @splat(0),
-    title_len: usize = 0,
-    title_valid: bool = false,
+    title: ?ansi.Title = null,
     frame_dirty: bool = false,
     /// A structural layout change must not fall back to a damaged update when
     /// an earlier output transaction delays its presentation.
@@ -130,7 +128,7 @@ pub const Presentation = struct {
         self.overlay_damage = prepared.overlay_damage;
         self.separators = prepared.separators;
         prepared.* = undefined;
-        self.title_valid = false;
+        self.title = null;
         self.frame_dirty = true;
         self.full_redraw_pending = true;
     }
@@ -453,7 +451,7 @@ pub const Server = struct {
             // The retained frames and pane geometry already have this size.
             // Attachment requests a full redraw independently, so rebuilding
             // all frame/row storage here only adds handshake latency.
-            self.presentation.title_valid = false;
+            self.presentation.title = null;
             self.presentation.frame_dirty = true;
         }
         _ = self.notifyLifecycle();
@@ -1450,13 +1448,17 @@ pub const Server = struct {
         // private mode 2026 safely ignore it.
         try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026h");
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
-        const active_title = self.session.active().nameSlice();
-        if (!self.presentation.title_valid or !std.mem.eql(u8, self.presentation.title[0..self.presentation.title_len], active_title)) {
-            try queueTitle(self.allocator, self.session.active(), &self.presentation.render_bytes);
-            @memset(&self.presentation.title, 0);
-            @memcpy(self.presentation.title[0..active_title.len], active_title);
-            self.presentation.title_len = active_title.len;
-            self.presentation.title_valid = true;
+        const name_bytes = @max(window_mod.NameMax, @sizeOf(@FieldType(journal.Event.Detail.Name, "bytes")));
+        var title_text: [text_fmt.Format.maxExpandedBytes(name_bytes)]u8 = undefined;
+        const title = ansi.Title.fromText(try options.config.terminal_title_format.expand(.{
+            .window_index = self.session.active_window,
+            .window_name = active_window.nameSlice(),
+            .session_name = self.session.nameSlice(),
+        }, &title_text));
+        const unchanged_title = if (self.presentation.title) |previous| std.mem.eql(u8, previous.slice(), title.slice()) else false;
+        if (!unchanged_title) {
+            try title.append(self.allocator, &self.presentation.render_bytes);
+            self.presentation.title = title;
         }
         if (rename) |name| {
             var sequence: [48]u8 = undefined;
@@ -2365,8 +2367,8 @@ pub const Server = struct {
     /// again without the prefix. Returns true when the byte was consumed.
     fn handleRepeatByte(self: *Server, config: *const config_mod.Config, byte: u8, now_ms: u64, effects: *InputEffects) !bool {
         if (!self.ui.repeatActive(now_ms)) return false;
-        if (self.ui.repeat.?.table == .resize and resizeDirection(config.*, byte) != null) {
-            if (try resizeFocusedPane(&self.session, self.paneBounds(), config.*, byte)) effects.layout_changed = true;
+        if (self.ui.repeat.?.table == .resize and resizeDirection(config, byte) != null) {
+            if (try resizeFocusedPane(&self.session, self.paneBounds(), config, byte)) effects.layout_changed = true;
             self.ui.refreshRepeat(now_ms);
             return true;
         }
@@ -2466,8 +2468,8 @@ pub const Server = struct {
             window.focusDirection(direction);
             try self.recordFocusChange(previous, effects);
             effects.redraw = true;
-        } else if (resizeDirection(config.*, byte) != null) {
-            if (try resizeFocusedPane(session, self.paneBounds(), config.*, byte)) effects.layout_changed = true;
+        } else if (resizeDirection(config, byte) != null) {
+            if (try resizeFocusedPane(session, self.paneBounds(), config, byte)) effects.layout_changed = true;
             ui.startRepeat(.resize, now_ms);
         } else if (config.matches(.close_pane, byte)) {
             const window = session.active();
@@ -2608,7 +2610,7 @@ fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.Cop
     return .{ .x = @intCast(pane.rect.x + ui.copy_cursor_x), .y = @intCast(pane.rect.y + ui.copy_cursor_y) };
 }
 
-fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
+fn resizeDirection(config: *const config_mod.Config, byte: u8) ?window_mod.Direction {
     if (config.matches(.resize_left, byte)) return .left;
     if (config.matches(.resize_down, byte)) return .down;
     if (config.matches(.resize_up, byte)) return .up;
@@ -2616,11 +2618,11 @@ fn resizeDirection(config: config_mod.Config, byte: u8) ?window_mod.Direction {
     return null;
 }
 
-fn resizeFocusedPane(session: *session_mod.Session, bounds: layout.Rect, config: config_mod.Config, key: u8) !bool {
+fn resizeFocusedPane(session: *session_mod.Session, bounds: layout.Rect, config: *const config_mod.Config, key: u8) !bool {
     const direction = resizeDirection(config, key) orelse return false;
     const window = session.active();
     const pane = window.focused_pane orelse return false;
-    return session.resizePane(pane, direction, bounds, pane_resize_step);
+    return session.resizePane(pane, direction, bounds, config.pane_resize_step);
 }
 
 fn isPrintable(byte: u8) bool {
@@ -2670,12 +2672,6 @@ fn monotonicMilliseconds() u64 {
     return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
 }
 
-fn queueTitle(allocator: std.mem.Allocator, window: *const window_mod.Window, output: *ansi.Buffer) !void {
-    try output.appendSlice(allocator, "\x1b]2;yam: ");
-    try output.appendSlice(allocator, window.nameSlice());
-    try output.appendSlice(allocator, "\x1b\\");
-}
-
 fn formatProgramStatus(status: pane_mod.ProgramStatus, buf: []u8) ?[]const u8 {
     var writer = std.Io.Writer.fixed(buf);
     writer.writeAll(status.stateLabel()) catch return null;
@@ -2707,6 +2703,51 @@ fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, outp
     var sequence: [64]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[{d} q\x1b[?25h\x1b[{d};{d}H", .{ decscusrCode(cursor), y + 1, x + 1 });
     try output.appendSlice(allocator, bytes);
+}
+
+test "prefix and repeat resize bindings use the configured step" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const id = try server.session.createWindow("main");
+    try server.session.selectWindow(id);
+    const window = server.session.active();
+    _ = try window.splitFocused(.horizontal);
+    try server.relayout();
+    const initial = window.panes.get(0).?.rect.width;
+    var config: config_mod.Config = .{};
+    config_mod.parseLine(&config, "pane-resize-step = 3");
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    const key = config.binding(.resize_right).keys[0];
+    try server.handleInput(&context, &.{ config.prefix, key }, &effects);
+    try std.testing.expect(effects.layout_changed);
+    try server.relayout();
+    try std.testing.expectEqual(initial + 3, window.panes.get(0).?.rect.width);
+
+    effects = .{};
+    try std.testing.expect(try server.handleRepeatByte(&config, key, server.ui.repeat.?.deadline_ms - 1, &effects));
+    try std.testing.expect(effects.layout_changed);
+    try server.relayout();
+    try std.testing.expectEqual(initial + 6, window.panes.get(0).?.rect.width);
+}
+
+test "render emits the configured terminal title only when the payload changes" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.session.setName("work");
+    const id = try server.session.createWindow("logs");
+    try server.session.selectWindow(id);
+    var config: config_mod.Config = .{};
+    config_mod.parseLine(&config, "terminal-title-format = #{session_name}:#{window_index} #{window_name}");
+    const options = Server.RenderOptions.fromConfig(&config, false);
+    try server.render(options);
+    try server.render(options);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;work:0 logs\x1b\\"));
+
+    try setWindowName(&server.session, "build");
+    try server.render(options);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;work:0 build\x1b\\"));
+    try std.testing.expectEqualStrings("work:0 build", server.presentation.title.?.slice());
 }
 
 test "repeatable resize bindings refresh and expire after 500 ms" {
