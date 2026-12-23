@@ -5,6 +5,7 @@
 #include <ghostty/vt.h>
 #include <ghostty/vt/modes.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <libproc.h>
 #include <util.h>
 #else
 #include <pty.h>
@@ -452,6 +454,37 @@ int yam_pane_fd(const YamPane *pane) {
 }
 
 pid_t yam_pane_pid(const YamPane *pane) { return pane ? pane->child : 0; }
+
+size_t yam_pane_process_cwd(const YamPane *pane, char *buf, size_t cap) {
+  if (!pane || pane->child <= 0 || cap < 2)
+    return 0;
+#if defined(__APPLE__)
+  struct proc_vnodepathinfo info;
+  if (proc_pidinfo(pane->child, PROC_PIDVNODEPATHINFO, 0, &info, sizeof(info)) !=
+      sizeof(info))
+    return 0;
+  const char *path = info.pvi_cdir.vip_path;
+  const size_t len = strnlen(path, sizeof(info.pvi_cdir.vip_path));
+  if (len == 0 || len == sizeof(info.pvi_cdir.vip_path) || len >= cap || path[0] != '/')
+    return 0;
+  memcpy(buf, path, len);
+#elif defined(__linux__)
+  char link[64];
+  const int link_len = snprintf(link, sizeof(link), "/proc/%ld/cwd", (long)pane->child);
+  if (link_len < 0 || (size_t)link_len >= sizeof(link))
+    return 0;
+  const ssize_t len = readlink(link, buf, cap);
+  if (len <= 0 || (size_t)len >= cap || buf[0] != '/')
+    return 0;
+#else
+  (void)buf;
+  return 0;
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+  buf[len] = '\0';
+  return (size_t)len;
+#endif
+}
 
 void *yam_pane_terminal(const YamPane *pane) {
   return pane ? pane->terminal : NULL;

@@ -48,6 +48,9 @@ void yam_pane_destroy(YamPane *pane);
 
 int yam_pane_fd(const YamPane *pane);
 pid_t yam_pane_pid(const YamPane *pane);
+/// Copy the pane child's absolute cwd. Returns the length excluding the NUL,
+/// or zero if the path is unavailable or does not fit.
+size_t yam_pane_process_cwd(const YamPane *pane, char *buf, size_t cap);
 void *yam_pane_terminal(const YamPane *pane);
 bool yam_pane_render_held(const YamPane *pane);
 

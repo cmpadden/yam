@@ -293,6 +293,11 @@ pub const Handle = struct {
         return buf[0..n];
     }
 
+    pub fn processCwd(self: Handle, buf: []u8) ?[:0]const u8 {
+        const len = c.yam_pane_process_cwd(self.raw, buf.ptr, buf.len);
+        return if (len == 0) null else buf[0..len :0];
+    }
+
     /// Decode the pane's current OSC 7/9/1337 working directory into a
     /// null-terminated filesystem path suitable for spawning new panes.
     pub fn pwd(self: Handle, buf: []u8) ?[:0]const u8 {
