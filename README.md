@@ -49,6 +49,13 @@ session, window, and pane IDs. For pane commands, specify `--session` and
 `--window` first when you want suggestions from a non-default target. After
 `yam pane split ... --`, command completion is left to Bash.
 
+### Help and output
+
+Run `yam --help` for a quick start, or `yam pane --help` (and likewise for
+other commands) for syntax and flags. Help goes to stdout, errors to stderr.
+Help and session/event reports use terminal styling only on a TTY. Set
+`NO_COLOR=1` to disable it. Piped reports keep their plain table format.
+
 ### Sessions
 
 ```sh

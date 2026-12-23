@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const Mode = enum { pipe, plain, styled };
 pub const Alignment = enum { left, right };
 pub const MaxColumns = 8;
 
@@ -10,6 +11,7 @@ pub const MaxColumns = 8;
 pub const Table = struct {
     allocator: std.mem.Allocator,
     columns: usize,
+    accent_column: ?usize = null,
     alignments: [MaxColumns]Alignment = @splat(.left),
     widths: [MaxColumns]usize = @splat(0),
     cells: std.ArrayListUnmanaged(Cell) = .empty,
@@ -42,7 +44,7 @@ pub const Table = struct {
         }
     }
 
-    pub fn write(self: *const Table, output: *std.ArrayListUnmanaged(u8)) !void {
+    pub fn write(self: *const Table, output: *std.ArrayListUnmanaged(u8), mode: Mode) !void {
         const rows = self.cells.items.len / self.columns;
         for (0..rows) |row| {
             for (0..self.columns) |column| {
@@ -51,7 +53,10 @@ pub const Table = struct {
                 const value = self.storage.items[cell.start..][0..cell.len];
                 const padding = self.widths[column] - value.len;
                 if (self.alignments[column] == .right) try appendSpaces(output, self.allocator, padding);
+                const accent = mode == .styled and (row == 0 or self.accent_column == column);
+                if (accent) try output.appendSlice(self.allocator, if (row == 0) "\x1b[1m" else "\x1b[36m");
                 try output.appendSlice(self.allocator, value);
+                if (accent) try output.appendSlice(self.allocator, "\x1b[0m");
                 if (self.alignments[column] == .left) try appendSpaces(output, self.allocator, padding);
             }
             try output.append(self.allocator, '\n');
@@ -70,6 +75,10 @@ test "table aligns numeric and textual columns" {
     try table.addRow(&.{ "longer-id", "1" });
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
-    try table.write(&bytes);
+    try table.write(&bytes, .pipe);
     try std.testing.expectEqualStrings("ID         WINDOWS\nshort           12\nlonger-id        1\n", bytes.items);
+    bytes.clearRetainingCapacity();
+    table.accent_column = 1;
+    try table.write(&bytes, .styled);
+    try std.testing.expectEqualStrings("\x1b[1mID\x1b[0m         \x1b[1mWINDOWS\x1b[0m\nshort           \x1b[36m12\x1b[0m\nlonger-id        \x1b[36m1\x1b[0m\n", bytes.items);
 }

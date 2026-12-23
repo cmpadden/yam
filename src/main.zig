@@ -9,13 +9,17 @@ const registry = @import("registry.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const table_mod = @import("table.zig");
+const help = @import("help.zig");
 
 const c = @import("c");
 
 pub fn main(init: std.process.Init) !void {
     run(init) catch |err| {
         std.debug.print("yam: {s}\n", .{errorMessage(err)});
-        if (err == error.InvalidCommand) printHelp();
+        switch (err) {
+            error.InvalidCommand, error.InvalidCharacter, error.Overflow => std.debug.print("Try 'yam --help' for usage.\n", .{}),
+            else => {},
+        }
         c._exit(1);
     };
 }
@@ -23,75 +27,60 @@ pub fn main(init: std.process.Init) !void {
 fn run(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
-    const command = args.next();
-    if (command == null) return createSession(init, null);
-    if (std.mem.eql(u8, command.?, "--help") or std.mem.eql(u8, command.?, "-h")) {
+    const name = args.next() orelse return createSession(init, null);
+    if (help.isHelp(name)) {
         if (args.next() != null) return error.InvalidCommand;
-        return printHelp();
+        return printHelp(init, null);
     }
-    if (isVersionFlag(command.?)) {
+    if (isVersionFlag(name)) {
         if (args.next() != null) return error.InvalidCommand;
         return printVersion();
     }
-    if (std.mem.eql(u8, command.?, "sessions") and equal(args.next(), "list") and args.next() == null) return listSessions();
-    if (std.mem.eql(u8, command.?, "session")) return sessionCommand(init, &args);
-    if (std.mem.eql(u8, command.?, "attach")) return attachCommand(init, &args);
-    if (std.mem.eql(u8, command.?, "config")) return configCommand(&args);
-    if (std.mem.eql(u8, command.?, "events")) return eventsCommand(&args);
-    if (std.mem.eql(u8, command.?, "pane")) return paneCommand(&args, null);
-    if (std.mem.eql(u8, command.?, "window")) return windowCommand(&args, null);
-    if (std.mem.eql(u8, command.?, "request")) {
-        const id_text = args.next() orelse return error.InvalidCommand;
-        var id: [16]u8 = undefined;
-        _ = std.fmt.hexToBytes(&id, id_text) catch return error.InvalidCommand;
-        if (id_text.len != 32) return error.InvalidCommand;
-        const base = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidCommand, 10);
-        const retry: @import("request_receipt.zig").Request = .{ .id = id, .base_sequence = base };
-        const target = args.next() orelse return error.InvalidCommand;
-        if (std.mem.eql(u8, target, "window")) return windowCommand(&args, retry);
-        if (std.mem.eql(u8, target, "pane")) return paneCommand(&args, retry);
+    const command = std.meta.stringToEnum(help.Command, name) orelse return error.InvalidCommand;
+    // Only inspect the group position. In particular, `pane split -h` is horizontal.
+    var peek = args;
+    if (peek.next()) |arg| {
+        if (help.isHelp(arg) and peek.next() == null) return printHelp(init, command);
     }
-    return error.InvalidCommand;
+    switch (command) {
+        .sessions => {
+            if (!equal(args.next(), "list") or args.next() != null) return error.InvalidCommand;
+            return listSessions(reportMode(init));
+        },
+        .session => return sessionCommand(init, &args),
+        .attach => return attachCommand(init, &args),
+        .config => return configCommand(&args),
+        .events => return eventsCommand(&args, reportMode(init)),
+        .pane => return paneCommand(&args, null),
+        .window => return windowCommand(&args, null),
+        .request => {
+            const id_text = args.next() orelse return error.InvalidCommand;
+            var id: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&id, id_text) catch return error.InvalidCommand;
+            if (id_text.len != 32) return error.InvalidCommand;
+            const base = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidCommand, 10);
+            const retry: @import("request_receipt.zig").Request = .{ .id = id, .base_sequence = base };
+            const target = args.next() orelse return error.InvalidCommand;
+            if (std.mem.eql(u8, target, "window")) return windowCommand(&args, retry);
+            if (std.mem.eql(u8, target, "pane")) return paneCommand(&args, retry);
+            return error.InvalidCommand;
+        },
+    }
 }
 
-fn printHelp() void {
-    std.debug.print(
-        \\yam — yet another multiplexer
-        \\
-        \\Usage:
-        \\  yam                                           Create and attach a new session
-        \\  yam attach [name-or-id]                       Attach the only live session or the specified live or saved session
-        \\  yam sessions list                             List sessions
-        \\  yam session create [name]                     Create and attach a named session
-        \\  yam session attach [name-or-id]               Alias for `yam attach`
-        \\  yam session delete <name-or-id>               Delete a session
-        \\  yam config init                               Create the default config file
-        \\  yam config list                               Print the current config file
-        \\  yam events [--since <sequence>] <name-or-id>  Replay retained session events
-        \\  yam request <32-hex-id> <base-sequence> window|pane ...  Retry-safe mux mutation
-        \\  yam session inspect [--session <name-or-id>]   Inspect the live session
-        \\  yam session detach [--session <name-or-id>]    Detach the active client
-        \\  yam window list [--session <id>] [--window <id>] List windows
-        \\  yam window create <name> [--session <id>]       Create and focus a window
-        \\  yam window focus <id> [--session <id>]          Focus a window
-        \\  yam window rename <name> [--session <id>] [--window <id>]
-        \\  yam window close [--session <id>] [--window <id>]
-        \\  yam pane list [--session <id>] [--window <id>]  List panes
-        \\  yam pane split -v|-h [--session <id>] [--window <id>] [--pane <id>]
-        \\      [--cwd <dir>] [-- <command>]
-        \\  yam pane focus <id> [--session <id>] [--window <id>]
-        \\  yam pane close [<id>] [--session <id>] [--window <id>]
-        \\  yam pane resize <direction> [amount] [--session <id>]
-        \\      [--window <id>] [--pane <id>]
-        \\  yam pane send-keys [--session <id>] [--window <id>] [--pane <id>] < bytes
-        \\
-        \\Options:
-        \\  -h, --help                                    Show this help
-        \\  --version                                     Show the version
-    ,
-        .{},
-    );
-    std.debug.print("\n", .{});
+fn reportMode(init: std.process.Init) table_mod.Mode {
+    if (!(std.Io.File.stdout().isTty(init.io) catch false)) return .pipe;
+    const env = init.minimal.environ;
+    const term = std.process.Environ.getPosix(env, "TERM") orelse "";
+    const no_color = std.process.Environ.getPosix(env, "NO_COLOR") orelse "";
+    return if (std.mem.eql(u8, term, "dumb") or no_color.len != 0) .plain else .styled;
+}
+
+fn printHelp(init: std.process.Init, topic: ?help.Command) !void {
+    var buffer: [2048]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    try help.render(&stdout.interface, topic, reportMode(init) == .styled);
+    try stdout.interface.flush();
 }
 
 fn printVersion() !void {
@@ -440,7 +429,7 @@ fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !v
     try writeStdout(output);
 }
 
-fn eventsCommand(args: anytype) !void {
+fn eventsCommand(args: anytype, mode: table_mod.Mode) !void {
     var since: u64 = 1;
     var id_text: ?[:0]const u8 = null;
     while (args.next()) |argument| {
@@ -479,7 +468,7 @@ fn eventsCommand(args: anytype) !void {
             try table.addRow(&.{ try std.fmt.bufPrint(&sequence, "{d}", .{event.sequence}), formatSnapshotTime(event.wall_seconds, &timestamp), @tagName(event.kind), try std.fmt.bufPrint(&window, "{?}", .{event.target.window}), try std.fmt.bufPrint(&pane, "{?}", .{event.target.pane}), try codec.formatDetail(event.detail, &detail) });
         }
     }
-    try writeTable(&table);
+    try writeTable(&table, mode);
 }
 
 fn equal(actual: ?[:0]const u8, expected: []const u8) bool {
@@ -514,9 +503,10 @@ fn liveRecords() ![]registry.Record {
     return records.toOwnedSlice(std.heap.c_allocator);
 }
 
-fn listSessions() !void {
+fn listSessions(mode: table_mod.Mode) !void {
     var table = try table_mod.Table.init(std.heap.c_allocator, &.{ "ID", "WINDOWS", "STATE", "SNAPSHOTTED AT" }, &.{ .left, .right, .left, .left });
     defer table.deinit();
+    table.accent_column = 2; // STATE
     const records = try liveRecords();
     defer std.heap.c_allocator.free(records);
     for (records) |record| {
@@ -540,13 +530,14 @@ fn listSessions() !void {
         var windows: [20]u8 = undefined;
         try table.addRow(&.{ id.slice(), try std.fmt.bufPrint(&windows, "{d}", .{saved.windows}), "snapshotted", formatSnapshotTime(saved.snapshotted_at, &timestamp) });
     }
-    try writeTable(&table);
+    if (mode != .pipe and table.cells.items.len == table.columns) return writeStdout("No sessions yet. Run 'yam' to start one.\n");
+    try writeTable(&table, mode);
 }
 
-fn writeTable(table: *const table_mod.Table) !void {
+fn writeTable(table: *const table_mod.Table, mode: table_mod.Mode) !void {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.heap.c_allocator);
-    try table.write(&bytes);
+    try table.write(&bytes, mode);
     try writeStdout(bytes.items);
 }
 
