@@ -47,6 +47,25 @@ pub fn nowUnixSeconds() i64 {
     return c.time(null);
 }
 
+pub const BackendVersion = struct {
+    bytes: [96]u8,
+    len: u8,
+
+    pub fn parse(value: []const u8) ?BackendVersion {
+        var result: BackendVersion = .{ .bytes = @splat(0), .len = 0 };
+        if (value.len == 0 or value.len > result.bytes.len) return null;
+        // This metadata is also used as terminal text, never as escape output.
+        for (value) |byte| if (!std.ascii.isPrint(byte)) return null;
+        @memcpy(result.bytes[0..value.len], value);
+        result.len = @intCast(value.len);
+        return result;
+    }
+
+    pub fn slice(self: *const BackendVersion) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 pub const Record = struct {
     id: transport.SessionId,
     pid: c_int,
@@ -55,6 +74,7 @@ pub const Record = struct {
     attached: bool,
     name: [63]u8 = @splat(0),
     name_len: u8 = 0,
+    backend_version: ?BackendVersion = null,
 
     pub fn setName(self: *Record, value: []const u8) !void {
         if (value.len == 0 or value.len > self.name.len or std.mem.indexOfAny(u8, value, "\n\r\t") != null) return error.InvalidSessionName;
@@ -77,17 +97,21 @@ pub const Record = struct {
     }
 
     pub fn format(self: Record, destination: []u8) ![]const u8 {
-        return std.fmt.bufPrint(destination, "version=1\nid={s}\nname={s}\npid={d}\ncreated_unix_seconds={d}\nwindow_count={d}\nattached={d}\n", .{ self.id.slice(), self.nameSlice(), self.pid, self.created_unix_seconds, self.window_count, @intFromBool(self.attached) });
+        const base = try std.fmt.bufPrint(destination, "version=1\nid={s}\nname={s}\npid={d}\ncreated_unix_seconds={d}\nwindow_count={d}\nattached={d}\n", .{ self.id.slice(), self.nameSlice(), self.pid, self.created_unix_seconds, self.window_count, @intFromBool(self.attached) });
+        const backend = self.backend_version orelse return base;
+        const field = try std.fmt.bufPrint(destination[base.len..], "backend_version={s}\n", .{backend.slice()});
+        return destination[0 .. base.len + field.len];
     }
 };
 
+// Keep published records readable by v1 clients, which use a 512-byte buffer.
+const record_capacity = 512;
+
 pub fn publish(path: [*:0]const u8, record: Record) !void {
-    var bytes: [256]u8 = undefined;
-    const content = try record.format(&bytes);
-    var terminated: [257]u8 = undefined;
-    @memcpy(terminated[0..content.len], content);
-    terminated[content.len] = 0;
-    if (!c.yam_registry_publish(path, &terminated)) return error.RegistryPublishFailed;
+    var bytes: [record_capacity]u8 = undefined;
+    const content = try record.format(bytes[0 .. bytes.len - 2]);
+    bytes[content.len] = 0;
+    if (!c.yam_registry_publish(path, &bytes)) return error.RegistryPublishFailed;
 }
 
 pub fn remove(path: [*:0]const u8) !void {
@@ -102,6 +126,7 @@ pub fn parse(bytes: []const u8) !Record {
     var windows: ?usize = null;
     var attached: ?bool = null;
     var name: ?[]const u8 = null;
+    var backend_version: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -131,16 +156,19 @@ pub fn parse(bytes: []const u8) !Record {
         } else if (std.mem.eql(u8, key, "attached")) {
             if (attached != null) return error.InvalidRegistry;
             attached = if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidRegistry;
+        } else if (std.mem.eql(u8, key, "backend_version")) {
+            if (backend_version != null) return error.InvalidRegistry;
+            backend_version = value;
         }
     }
     if (version != 1 or id == null or name == null or pid == null or created == null or windows == null or attached == null) return error.InvalidRegistry;
-    var record = Record{ .id = id.?, .pid = pid.?, .created_unix_seconds = created.?, .window_count = windows.?, .attached = attached.? };
+    var record = Record{ .id = id.?, .pid = pid.?, .created_unix_seconds = created.?, .window_count = windows.?, .attached = attached.?, .backend_version = if (backend_version) |value| BackendVersion.parse(value) else null };
     try record.setName(name.?);
     return record;
 }
 
 pub fn read(path: [*:0]const u8) !Record {
-    var bytes: [512]u8 = undefined;
+    var bytes: [record_capacity]u8 = undefined;
     if (!c.yam_registry_read(path, &bytes, bytes.len)) return error.RegistryReadFailed;
     const length = std.mem.indexOfScalar(u8, &bytes, 0) orelse return error.RegistryReadFailed;
     return parse(bytes[0..length]);
@@ -239,12 +267,18 @@ test "registry publish read and removal round-trip" {
     // remove a stale interrupted-test artifact before publishing.
     remove(paths.metadataPath().ptr) catch {};
     defer remove(paths.metadataPath().ptr) catch {};
-    const record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 };
+    var record = Record{ .id = paths.id, .pid = 42, .created_unix_seconds = 1_700_000_000, .window_count = 2, .attached = true, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 };
+    var bytes: [record_capacity]u8 = undefined;
+    try std.testing.expect((try parse(try record.format(&bytes))).backend_version == null);
+    try std.testing.expect(BackendVersion.parse("1.2\x1b[2J") == null);
+    const version = "dev+0123456789ab";
+    record.backend_version = BackendVersion.parse(version).?;
     try publish(paths.metadataPath().ptr, record);
     const loaded = try read(paths.metadataPath().ptr);
     try std.testing.expectEqual(record.pid, loaded.pid);
     try std.testing.expectEqual(record.window_count, loaded.window_count);
     try std.testing.expect(loaded.attached);
+    try std.testing.expectEqualStrings(version, loaded.backend_version.?.slice());
     try remove(paths.metadataPath().ptr);
     try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
 }

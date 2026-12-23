@@ -602,7 +602,22 @@ fn resolveCheckpoint(query: []const u8) !transport.SessionId {
 
 fn attachRecord(record: registry.Record) !void {
     const paths = try registry.Paths.init(record.id);
-    try client.run(paths.socketPath().ptr);
+    var buffer: [160]u8 = undefined;
+    try client.run(paths.socketPath().ptr, attachVersionWarning(record.backend_version, build_options.version, &buffer));
+}
+
+fn attachVersionWarning(backend_version: ?registry.BackendVersion, client_version: []const u8, buffer: []u8) ?[]const u8 {
+    const backend = backend_version orelse return "yam: backend version unknown (older session?)";
+    if (std.mem.eql(u8, backend.slice(), client_version)) return null;
+    return std.fmt.bufPrint(buffer, "yam: backend version differs ({s})", .{backend.slice()}) catch "yam: backend and client versions differ";
+}
+
+test "attach warns for a different or unreported backend build" {
+    var buffer: [160]u8 = undefined;
+    const backend = registry.BackendVersion.parse("dev+old").?;
+    try std.testing.expect(attachVersionWarning(backend, "dev+old", &buffer) == null);
+    try std.testing.expectEqualStrings("yam: backend version differs (dev+old)", attachVersionWarning(backend, "dev+new", &buffer).?);
+    try std.testing.expectEqualStrings("yam: backend version unknown (older session?)", attachVersionWarning(null, "dev+new", &buffer).?);
 }
 
 fn requireAttachTerminal(init: std.process.Init) !void {
@@ -632,7 +647,7 @@ fn recoverAndAttach(shell: [*:0]const u8, id: transport.SessionId) !void {
         value.deinit();
         c._exit(0);
     }
-    try client.run(value.paths.socketPath().ptr);
+    try client.run(value.paths.socketPath().ptr, null);
 }
 
 fn createAndAttach(shell: [*:0]const u8, requested_id: ?[:0]const u8) !void {
@@ -655,5 +670,5 @@ fn createAndAttach(shell: [*:0]const u8, requested_id: ?[:0]const u8) !void {
         value.deinit();
         c._exit(0);
     }
-    try client.run(value.paths.socketPath().ptr);
+    try client.run(value.paths.socketPath().ptr, null);
 }

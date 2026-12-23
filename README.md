@@ -75,6 +75,10 @@ You can't create or attach a session from inside a yam pane. Detach first or
 use another terminal. Control commands like `yam sessions list` and
 `yam pane list` still work from inside a pane.
 
+An attach notice appears briefly if the running daemon has a different build
+version or doesn't report one. Installing a new yam binary does not upgrade
+already-running daemons.
+
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
 #### Durability

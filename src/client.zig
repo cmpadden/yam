@@ -130,7 +130,7 @@ pub fn requestDelete(socket_path: [*:0]const u8) !void {
     _ = try requestControl(socket_path, .{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.session_delete), .direction = 0 }, "");
 }
 
-pub fn run(socket_path: [*:0]const u8) !void {
+pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
@@ -152,6 +152,7 @@ pub fn run(socket_path: [*:0]const u8) !void {
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J");
     defer writeAll(stdout_fd, "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+    if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
 
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
     if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
@@ -162,6 +163,15 @@ pub fn run(socket_path: [*:0]const u8) !void {
     var output_start: usize = 0;
     var server_disconnected = false;
     while (true) {
+        // Drain frames already buffered with the attach acknowledgement (or
+        // a later read) before polling for more socket input.
+        while (try protocol.decode(&received)) |message| {
+            if (message.tag == .output) {
+                if (message.payload.len > max_pending_output_bytes -| (pending_output.items.len - output_start)) return error.ClientBackpressure;
+                try pending_output.appendSlice(std.heap.c_allocator, message.payload);
+            }
+            protocol.consume(&received, message);
+        }
         var fds: [3]c.pollfd = undefined;
         var count: usize = 0;
         const input_index = count;
@@ -188,15 +198,6 @@ pub fn run(socket_path: [*:0]const u8) !void {
                 server_disconnected = true;
                 break;
             };
-        }
-        // The attach acknowledgement and first full redraw can be delivered
-        // by one kernel read; process both without dropping the latter.
-        while (try protocol.decode(&received)) |message| {
-            if (message.tag == .output) {
-                if (message.payload.len > max_pending_output_bytes -| (pending_output.items.len - output_start)) return error.ClientBackpressure;
-                try pending_output.appendSlice(std.heap.c_allocator, message.payload);
-            }
-            protocol.consume(&received, message);
         }
         if (output_index) |index| if ((fds[index].revents & c.POLLOUT) != 0) {
             const written = c.write(stdout_fd, pending_output.items[output_start..].ptr, pending_output.items.len - output_start);
@@ -237,6 +238,20 @@ test "client frames prefix bytes without interpreting bindings" {
     const message = (try protocol.decode(&bytes)).?;
     try std.testing.expectEqual(protocol.Tag.input, message.tag);
     try std.testing.expectEqualStrings("\x01d\x01\x01", message.payload);
+}
+
+/// Show a client-owned message before the daemon's first redraw. An input
+/// event dismisses it without consuming the input or altering pane geometry.
+fn showAttachNotice(text: []const u8, columns: u16, socket_fd: c_int) !void {
+    try writeAll(stdout_fd, "\x1b[H\x1b[7m");
+    try writeAll(stdout_fd, text[0..@min(text.len, columns)]);
+    try writeAll(stdout_fd, "\x1b[0m");
+    var fds = [_]c.pollfd{
+        .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 },
+        .{ .fd = socket_fd, .events = 0, .revents = 0 }, // Wake on disconnect, not on redraw data.
+    };
+    _ = c.poll(&fds, fds.len, 1_500);
+    try writeAll(stdout_fd, "\x1b[H\x1b[2J");
 }
 
 fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size) !void {

@@ -90,6 +90,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }),
     });
+    benchmark.root_module.addOptions("build_options", build_options);
     benchmark.root_module.addImport("c", c_mod_release_fast);
     benchmark.root_module.addCSourceFiles(.{
         .root = b.path("src"),
@@ -135,6 +136,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }),
     });
+    crash_fixture.root_module.addOptions("build_options", build_options);
     crash_fixture.root_module.addImport("c", c_mod);
     crash_fixture.root_module.addCSourceFiles(.{
         .root = b.path("src"),
