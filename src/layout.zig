@@ -164,6 +164,27 @@ pub const Tree = struct {
         return result.removed;
     }
 
+    /// Fill the output with live panes in split order: left before right and
+    /// top before bottom at each split. Stops when the output is full.
+    pub fn panesInLayoutOrder(self: *const Tree, out: []PaneId) []PaneId {
+        const root = self.root orelse return out[0..0];
+        return out[0..self.collectPanes(root, out)];
+    }
+
+    fn collectPanes(self: *const Tree, node: NodeId, out: []PaneId) usize {
+        if (out.len == 0) return 0;
+        switch (self.nodes.items[node]) {
+            .pane => |pane| {
+                out[0] = pane;
+                return 1;
+            },
+            .split => |split| {
+                const count = self.collectPanes(split.first, out);
+                return count + self.collectPanes(split.second, out[count..]);
+            },
+        }
+    }
+
     pub fn assignRects(self: *const Tree, bounds: Rect, pane_rects: *std.AutoHashMapUnmanaged(PaneId, Rect), separators: *std.ArrayListUnmanaged(Separator)) !void {
         pane_rects.clearRetainingCapacity();
         separators.clearRetainingCapacity();
