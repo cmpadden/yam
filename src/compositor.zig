@@ -2,7 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const snapshot = @import("snapshot.zig");
-const sidebar_fmt = @import("sidebar_format.zig");
+const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 const labelAt = @import("modal_text.zig").draw;
 
@@ -85,11 +85,11 @@ pub const ModalTheme = struct {
     accent: frame.Color = .default,
 };
 
-pub const SidebarItem = struct { values: sidebar_fmt.Values, selected: bool };
+pub const SidebarItem = struct { values: text_fmt.Values, selected: bool };
 pub const SidebarView = struct {
     rect: layout.Rect,
     items: []const SidebarItem,
-    format: *const sidebar_fmt.Format = &sidebar_fmt.default,
+    format: *const text_fmt.Format = &text_fmt.default_sidebar,
 };
 
 fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, damage: *const frame.Damage) !void {
@@ -116,7 +116,7 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, da
             // A window name is longer than any numeric field can be.
             // Expand before clipping so even Unicode spanning substitutions
             // is measured in grapheme clusters by the normal label renderer.
-            var text: [sidebar_fmt.Format.max_source_bytes + sidebar_fmt.Format.max_fields * window_mod.NameMax]u8 = undefined;
+            var text: [text_fmt.Format.maxExpandedBytes(window_mod.NameMax)]u8 = undefined;
             try labelAt(target, rect.x + 1, y, edge, try view.format.expand(entry.values, &text), style);
         }
     }

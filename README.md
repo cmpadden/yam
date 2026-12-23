@@ -152,8 +152,8 @@ printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
 | `Ctrl-a s` | Split the focused pane left/right (`tmux split-window -h`). |
 | `Ctrl-a h` / `Ctrl-a l` | Focus the nearest pane to the left / right. |
 | `Ctrl-a j` / `Ctrl-a k` | Focus the nearest pane below / above. |
-| `Ctrl-a H` / `Ctrl-a L` | Move the nearest vertical separator left / right by five cells. |
-| `Ctrl-a J` / `Ctrl-a K` | Move the nearest horizontal separator down / up by five cells. |
+| `Ctrl-a H` / `Ctrl-a L` | Move the nearest vertical separator left / right by `pane-resize-step` cells. |
+| `Ctrl-a J` / `Ctrl-a K` | Move the nearest horizontal separator down / up by `pane-resize-step` cells. |
 | `Ctrl-a o` | Focus the next pane. |
 | `Ctrl-a x` | Close the active pane and collapse its split. |
 | `Ctrl-a [` | Enter copy mode for the focused pane. |
@@ -204,12 +204,19 @@ setting (or the default) in effect. Highlighting and clipping are unchanged.
 
 `$XDG_CONFIG_HOME/yam/config` (or `$HOME/.config/yam/config`):
 
+`pane-resize-step` sets the keyboard resize increment (1–256 cells, default 5).
+`terminal-title-format` sets the outer terminal title and accepts
+`#{session_name}`, `#{window_index}`, and `#{window_name}`. It uses plain text
+with substitutions, like `sidebar-format`.
+
 ```ini
 prefix = ctrl-a
 # default-shell =
 # default-command =
 sidebar-format = #{window_index} #{window_name}
 sidebar-width = 28
+pane-resize-step = 5
+terminal-title-format = yam: #{window_name}
 
 # bind-spawn-pane = d : vertical : ssh devbox
 # bind-spawn-pane = p : horizontal : cwd=/Users/me/src/project : ssh production.example
