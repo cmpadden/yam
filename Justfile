@@ -1,6 +1,7 @@
 # `just run sessions list` and `just run -- sessions list` both forward args.
+# Keep Nix's build shell from becoming yam's default pane shell.
 run *args:
-    args='{{ args }}'; nix develop --command zig build run -- ${args#-- }
+    args='{{ args }}'; nix develop --command env SHELL="${SHELL:-/bin/sh}" zig build run -- ${args#-- }
 
 build:
     nix develop --command zig build

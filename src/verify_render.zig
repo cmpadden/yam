@@ -359,7 +359,7 @@ test "closed-loop multi-pane compositor oracle verifies inner VT panes, separato
         _ = try snapshot.captureDirtyInto(@ptrCast(right_term), &right_cache, rf, &damage, right_rect.y);
 
         // Compose base panes + separators + overlay through production compositor.
-        try compositor.compose(&window, separators.items, 238, .{}, overlays[step], &desired, &damage, &overlay_damage, full, 0);
+        try compositor.compose(&window, separators.items, 238, .{}, null, overlays[step], &desired, &damage, &overlay_damage, full, 0);
 
         bytes.clearRetainingCapacity();
         if (full) {

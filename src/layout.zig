@@ -280,25 +280,13 @@ pub const Tree = struct {
         switch (node) {
             .pane => |candidate| return if (candidate == pane) .found else .not_found,
             .split => |split| {
-                const total = if (split.direction == .vertical) rect.height else rect.width;
-                if (total < 3) return .found;
-                const available = total - 1;
-                const first_size: u16 = @max(1, @min(available - 1, @as(u16, @intCast((@as(u32, available) * split.first_per_mille) / 1000))));
-                var first = rect;
-                var second = rect;
-                if (split.direction == .vertical) {
-                    first.height = first_size;
-                    second.y += first_size + 1;
-                    second.height = available - first_size;
-                } else {
-                    first.width = first_size;
-                    second.x += first_size + 1;
-                    second.width = available - first_size;
-                }
+                const parts = partition(rect, split.direction, split.first_per_mille) orelse return .found;
+                const first_size = if (split.direction == .vertical) parts.first.height else parts.first.width;
+                const available = first_size + if (split.direction == .vertical) parts.second.height else parts.second.width;
 
-                const first_result = self.resizeNode(split.first, pane, direction, first, amount);
+                const first_result = self.resizeNode(split.first, pane, direction, parts.first, amount);
                 const in_first = first_result != .not_found;
-                const result = if (in_first) first_result else self.resizeNode(split.second, pane, direction, second, amount);
+                const result = if (in_first) first_result else self.resizeNode(split.second, pane, direction, parts.second, amount);
                 if (result != .found) return result;
 
                 // Directions move the nearest applicable separator, like
@@ -366,34 +354,54 @@ pub const Tree = struct {
         }
     }
 
+    pub fn fits(self: *const Tree, rect: Rect) bool {
+        if (rect.width == 0 or rect.height == 0) return false;
+        return if (self.root) |root| self.nodeFits(root, rect) else true;
+    }
+
+    fn nodeFits(self: *const Tree, node_id: NodeId, rect: Rect) bool {
+        return switch (self.nodes.items[node_id]) {
+            .pane => true,
+            .split => |split| fits: {
+                const parts = partition(rect, split.direction, split.first_per_mille) orelse break :fits false;
+                break :fits self.nodeFits(split.first, parts.first) and self.nodeFits(split.second, parts.second);
+            },
+        };
+    }
+
+    const Partition = struct { first: Rect, second: Rect, separator: Rect };
+
+    fn partition(rect: Rect, direction: SplitDirection, first_per_mille: u16) ?Partition {
+        const total = if (direction == .vertical) rect.height else rect.width;
+        if (total < 3) return null;
+        const available = total - 1; // mux-owned separator row/column
+        const first_size: u16 = @max(1, @min(available - 1, @as(u16, @intCast((@as(u32, available) * first_per_mille) / 1000))));
+        const second_size = available - first_size;
+        var parts = Partition{ .first = rect, .second = rect, .separator = .{ .x = rect.x, .y = rect.y, .width = 1, .height = 1 } };
+        if (direction == .vertical) {
+            parts.first.height = first_size;
+            parts.second.y += first_size + 1;
+            parts.second.height = second_size;
+            parts.separator.y += first_size;
+            parts.separator.width = rect.width;
+        } else {
+            parts.first.width = first_size;
+            parts.second.x += first_size + 1;
+            parts.second.width = second_size;
+            parts.separator.x += first_size;
+            parts.separator.height = rect.height;
+        }
+        return parts;
+    }
+
     fn assignNode(self: *const Tree, node_id: NodeId, rect: Rect, pane_rects: *std.AutoHashMapUnmanaged(PaneId, Rect), separators: *std.ArrayListUnmanaged(Separator)) !void {
         switch (self.nodes.items[node_id]) {
             .pane => |pane| try pane_rects.put(self.allocator, pane, rect),
             .split => |split| {
-                const total = if (split.direction == .vertical) rect.height else rect.width;
-                if (total < 3) return error.TerminalTooSmall;
-                const available = total - 1; // mux-owned separator row/column
-                const first_size: u16 = @max(1, @min(available - 1, @as(u16, @intCast((@as(u32, available) * split.first_per_mille) / 1000))));
-                const second_size = available - first_size;
-                var first = rect;
-                var second = rect;
-                var separator = Rect{ .x = rect.x, .y = rect.y, .width = 1, .height = 1 };
-                if (split.direction == .vertical) {
-                    first.height = first_size;
-                    second.y += first_size + 1;
-                    second.height = second_size;
-                    separator.y += first_size;
-                    separator.width = rect.width;
-                } else {
-                    first.width = first_size;
-                    second.x += first_size + 1;
-                    second.width = second_size;
-                    separator.x += first_size;
-                    separator.height = rect.height;
-                }
-                try separators.append(self.allocator, .{ .rect = separator, .direction = split.direction });
-                try self.assignNode(split.first, first, pane_rects, separators);
-                try self.assignNode(split.second, second, pane_rects, separators);
+                const parts = partition(rect, split.direction, split.first_per_mille) orelse return error.TerminalTooSmall;
+                try separators.append(self.allocator, .{ .rect = parts.separator, .direction = split.direction });
+                try self.assignNode(split.first, parts.first, pane_rects, separators);
+                try self.assignNode(split.second, parts.second, pane_rects, separators);
             },
         }
     }
