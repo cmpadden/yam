@@ -158,11 +158,26 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
     defer _ = c.fcntl(stdout_fd, c.F_SETFL, stdout_flags);
 
+    const resize_fd = c.yam_resize_watch_start();
+    if (resize_fd < 0) return error.ResizeWatchSetupFailed;
+    defer c.yam_resize_watch_stop();
+
     var pending_output: std.ArrayListUnmanaged(u8) = .empty;
     defer pending_output.deinit(std.heap.c_allocator);
     var output_start: usize = 0;
     var server_disconnected = false;
     while (true) {
+        var notifications: [256]u8 = undefined;
+        const resize_notified = c.read(resize_fd, &notifications, notifications.len) > 0;
+        if (terminalSize(stdin_fd)) |current_size| {
+            // Even if a rapid shrink/grow ends at the original dimensions,
+            // the outer terminal may no longer match the daemon's diff base.
+            if (resize_notified or !std.meta.eql(current_size, size)) {
+                try sendResize(&outgoing, current_size);
+                size = current_size;
+            }
+        } else |_| {} // Transient invalid geometry during a drag; retry on notification.
+
         // Drain frames already buffered with the attach acknowledgement (or
         // a later read) before polling for more socket input.
         while (try protocol.decode(&received)) |message| {
@@ -172,8 +187,9 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             }
             protocol.consume(&received, message);
         }
-        var fds: [3]c.pollfd = undefined;
-        var count: usize = 0;
+        var fds: [4]c.pollfd = undefined;
+        fds[0] = .{ .fd = resize_fd, .events = c.POLLIN, .revents = 0 };
+        var count: usize = 1;
         const input_index = count;
         fds[count] = .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
@@ -185,7 +201,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             count += 1;
             break :index count - 1;
         } else null;
-        if (c.poll(&fds, @intCast(count), -1) < 0) continue;
+        if (c.poll(&fds, @intCast(count), -1) < 0) {
+            if (c.yam_errno_is_eintr()) continue;
+            return error.ClientPollFailed;
+        }
 
         const socket_events = fds[socket_index].revents;
         if ((socket_events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
@@ -215,11 +234,6 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             // bindings, literal prefixes, and future commands have one
             // interpretation regardless of how the client disconnects.
             try send(&outgoing, .input, input[0..@intCast(read)]);
-        }
-        const current_size = terminalSize(stdin_fd) catch size;
-        if (current_size.columns != size.columns or current_size.rows != size.rows) {
-            try sendResize(&outgoing, current_size);
-            size = current_size;
         }
     }
     // EOF and client-side failures are a detach boundary. A server-initiated
