@@ -71,6 +71,10 @@ yam events <name,id>
 yam events --since 42 <name,id>
 ```
 
+You can't create or attach a session from inside a yam pane. Detach first or
+use another terminal. Control commands like `yam sessions list` and
+`yam pane list` still work from inside a pane.
+
 Events are retained under `~/.yam/sessions/<generated-id>/events.log`.
 
 #### Durability

@@ -16,8 +16,10 @@ fixture, yam = (str(Path(value).resolve()) for value in sys.argv[1:3])
 
 
 def environment(directory, runtime):
-    return dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=str(runtime),
-                XDG_CONFIG_HOME=str(Path(directory) / "config"))
+    env = dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=str(runtime),
+               XDG_CONFIG_HOME=str(Path(directory) / "config"))
+    env.pop("YAM_SESSION", None)
+    return env
 
 
 def start(arguments, env):
@@ -133,12 +135,12 @@ def detach_regression(env, arguments, session="crash-test", action=None, expecte
         os.close(master)
 
 
-def expect_attach_error(env, message):
+def expect_terminal_error(env, message, *arguments):
     master, slave = os.openpty()
     try:
-        result = subprocess.run([yam, "attach"], env=env, stdin=slave,
+        result = subprocess.run([yam, *arguments], env=env, stdin=slave,
                                 capture_output=True, text=True, timeout=5)
-        assert result.returncode == 1 and message in result.stderr, result.stderr
+        assert result.returncode == 1 and message in result.stderr, (arguments, result.stderr)
     finally:
         os.close(slave)
         os.close(master)
@@ -228,15 +230,22 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
     runtime = Path(directory) / "run"
     runtime.mkdir(mode=0o700)
     env = environment(directory, runtime)
-    expect_attach_error(env, "session not found")
+    expect_terminal_error(env, "session not found", "attach")
     daemon, session_id = start(["live"], env)
     try:
         wait_live(env)
+        pane_env = dict(env, YAM_SESSION=session_id)
+        sessions = command(env, "sessions", "list")
+        for arguments in ((), ("session", "create", "nested"), ("attach",),
+                          ("session", "attach", session_id)):
+            expect_terminal_error(pane_env, "already inside a yam session", *arguments)
+        assert command(pane_env, "sessions", "list") == sessions
+        assert "pane_id=" in command(pane_env, "pane", "list", "--session", session_id)
         detach_regression(env, ["attach"])
         try:
             detach_regression(env, [], session="session")
             assert wait_live(env)["attached"] == "0"
-            expect_attach_error(env, "multiple live sessions")
+            expect_terminal_error(env, "multiple live sessions", "attach")
         finally:
             if len(command(env, "sessions", "list").splitlines()) > 2:
                 command(env, "session", "delete", "session")

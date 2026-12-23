@@ -136,6 +136,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.RequestUnsupported => "durable requests support mux mutations only, not terminal input or read-only commands",
         error.InvalidRequestReceipt => "invalid durable request envelope or journal receipt",
         error.JournalNeedsRecovery => "journal write outcome is uncertain; restart the daemon before further mutations",
+        error.NestedSession => "already inside a yam session; detach first or run this command in another terminal",
         error.NotATerminal => "this command requires a terminal",
         error.ConnectFailed => "session is not reachable",
         error.ForeignSession => "refusing to connect to a session owned by another user",
@@ -163,7 +164,7 @@ fn errorMessage(err: anyerror) []const u8 {
 }
 
 fn createSession(init: std.process.Init, name: ?[:0]const u8) !void {
-    try requireTerminal(init);
+    try requireAttachTerminal(init);
     const shell = std.process.Environ.getPosix(init.minimal.environ, "SHELL") orelse "/bin/sh";
     return createAndAttach(shell.ptr, name);
 }
@@ -171,7 +172,7 @@ fn createSession(init: std.process.Init, name: ?[:0]const u8) !void {
 fn attachCommand(init: std.process.Init, args: anytype) !void {
     const target = args.next();
     if (args.next() != null) return error.InvalidCommand;
-    try requireTerminal(init);
+    try requireAttachTerminal(init);
     const query = target orelse return attachRecord(try resolveDefaultSession());
     const record = resolveSession(query) catch |err| {
         if (err != error.SessionNotFound) return err;
@@ -604,7 +605,10 @@ fn attachRecord(record: registry.Record) !void {
     try client.run(paths.socketPath().ptr);
 }
 
-fn requireTerminal(init: std.process.Init) !void {
+fn requireAttachTerminal(init: std.process.Init) !void {
+    if (std.process.Environ.getPosix(init.minimal.environ, "YAM_SESSION")) |session| {
+        if (session.len != 0) return error.NestedSession;
+    }
     if (!try std.Io.File.stdin().isTty(init.io)) return error.NotATerminal;
 }
 
