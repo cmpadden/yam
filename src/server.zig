@@ -1404,7 +1404,10 @@ pub const Server = struct {
                 label_items[label_count] = .{ .key = label.key, .rect = pane.rect, .focused = label.pane == window.focused_pane };
                 label_count += 1;
             }
-            overlay = .{ .pane_labels = .{ .items = label_items[0..label_count] } };
+            overlay = .{ .pane_labels = .{
+                .items = label_items[0..label_count],
+                .position = options.config.pane_label_position,
+            } };
         }
         if (overlay == null and self.ui.snapshot_notice_until_ms != null) {
             overlay = .{ .notice = if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed" };

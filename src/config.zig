@@ -282,6 +282,7 @@ pub const SpawnBinding = struct {
 };
 
 const text_fmt = @import("text_format.zig");
+const pane_label = @import("pane_label.zig");
 
 pub const Config = struct {
     pub const MaxLaunchText = 255;
@@ -306,6 +307,7 @@ pub const Config = struct {
     sidebar_width: u16 = default_sidebar_width,
     terminal_title_format: text_fmt.Format = text_fmt.default_title,
     pane_resize_step: u16 = default_pane_resize_step,
+    pane_label_position: pane_label.Position = pane_label.default_position,
 
     bindings: [Action.count]Binding = defaultBindings(),
 
@@ -454,8 +456,8 @@ pub const DefaultFile =
     \\# Window sidebar text fields: window_index, window_name, pane_count, active_pane_id.
     \\sidebar-format =
 ++ " " ++ text_fmt.sidebar_source ++ std.fmt.comptimePrint(
-    "\nsidebar-width = {d}\npane-resize-step = {d}\nterminal-title-format = {s}\n\n",
-    .{ Config.default_sidebar_width, Config.default_pane_resize_step, text_fmt.title_source },
+    "\nsidebar-width = {d}\npane-resize-step = {d}\npane-label-position = {s}\nterminal-title-format = {s}\n\n",
+    .{ Config.default_sidebar_width, Config.default_pane_resize_step, @tagName(pane_label.default_position), text_fmt.title_source },
 ) ++
     \\# Prefix bindings may create a split pane with a command. These entries are
     \\# repeatable; `cwd=` is optional and must be an absolute path.
@@ -550,6 +552,8 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     } else if (std.mem.eql(u8, key, "sidebar-width")) {
         const width = std.fmt.parseInt(u16, value, 10) catch return;
         if (width >= 4 and width <= 256) config.sidebar_width = width;
+    } else if (std.mem.eql(u8, key, "pane-label-position")) {
+        config.pane_label_position = std.meta.stringToEnum(pane_label.Position, value) orelse return;
     } else if (std.mem.eql(u8, key, "pane-resize-step")) {
         const step = std.fmt.parseInt(u16, value, 10) catch return;
         if (step >= 1 and step <= 256) config.pane_resize_step = step;
@@ -794,6 +798,26 @@ test "sidebar width accepts a bounded column count and preserves valid settings"
     var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
     while (lines.next()) |line| parseLine(&config, line);
     try std.testing.expectEqual(Config.default_sidebar_width, config.sidebar_width);
+}
+
+test "pane label position accepts corners and defaults to center" {
+    var config: Config = .{};
+    try std.testing.expectEqual(.center, config.pane_label_position);
+    const cases = .{
+        .{ "center", .center },
+        .{ "top-left", .@"top-left" },
+        .{ "top-right", .@"top-right" },
+        .{ "bottom-left", .@"bottom-left" },
+        .{ "bottom-right", .@"bottom-right" },
+    };
+    inline for (cases) |case| {
+        parseLine(&config, "pane-label-position = " ++ case[0]);
+        parseLine(&config, "pane-label-position = invalid");
+        try std.testing.expectEqual(@as(pane_label.Position, case[1]), config.pane_label_position);
+    }
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&config, line);
+    try std.testing.expectEqual(.center, config.pane_label_position);
 }
 
 test "sidebar format config preserves the last valid setting" {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
+const pane_label = @import("pane_label.zig");
 const snapshot = @import("snapshot.zig");
 const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
@@ -125,7 +126,10 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, da
 pub const WindowListItem = struct { id: u16, name: []const u8, selected: bool };
 pub const PickerView = struct { query: []const u8, items: []const WindowListItem, bindings: []const BindingHint = &.{} };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
-pub const PaneLabelView = struct { items: []const PaneLabel };
+pub const PaneLabelView = struct {
+    items: []const PaneLabel,
+    position: pane_label.Position = pane_label.default_position,
+};
 /// Tolerated event-loop failures worth showing the user. Null when none have
 /// occurred so the modal stays uncluttered in the common case.
 pub const DiagnosticsView = struct {
@@ -195,7 +199,9 @@ pub const Overlay = union(enum) {
             .picker => |view| if (pickerRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .session_details => |view| if (sessionDetailsRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .notice => if (desired.height != 0) damage.mark(desired.height - 1),
-            .pane_labels => |view| for (view.items) |label| if (label.rect.height != 0) damage.mark(label.rect.y + label.rect.height / 2),
+            .pane_labels => |view| for (view.items) |label| {
+                if (pane_label.badgeRect(label.rect, view.position)) |rect| damage.markRange(rect.y, rect.height);
+            },
         }
     }
 
@@ -206,7 +212,7 @@ pub const Overlay = union(enum) {
             .picker => |view| try composePicker(view, desired, modal_theme),
             .session_details => |view| try composeSessionDetails(view, desired, modal_theme),
             .notice => |text| try composeNotice(text, desired),
-            .pane_labels => |view| try composePaneLabels(view, desired),
+            .pane_labels => |view| try composePaneLabels(view, desired, modal_theme),
         }
     }
 
@@ -277,16 +283,28 @@ fn hintRow(desired: *frame.Frame, start: usize, y: usize, end: usize, bindings: 
     }
 }
 
-fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame) !void {
+fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame, theme: ModalTheme) !void {
     for (view.items) |label| {
-        const length: usize = 3; // [0] and [a] are one terminal-cell keys.
-        if (label.rect.width < length or label.rect.height == 0) continue;
-        const x = label.rect.x + (label.rect.width - length) / 2;
-        const y = label.rect.y + label.rect.height / 2;
-        const style = if (label.focused) frame.Style{ .inverse = true } else frame.Style{ .bold = true };
-        try desired.set(x, y, "[", .text, style);
-        try desired.set(x + 1, y, &.{label.key}, .text, style);
-        try desired.set(x + 2, y, "]", .text, style);
+        const rect = pane_label.badgeRect(label.rect, view.position) orelse continue;
+        const framed = rect.height > 1;
+        const key_style = frame.Style{
+            .foreground = if (label.focused) theme.accent else theme.foreground,
+            .background = theme.background,
+            .bold = true,
+            .inverse = label.focused or !framed,
+            .underline = if (label.focused and !framed) .single else .none,
+        };
+        if (framed) {
+            const border_style = frame.Style{
+                .foreground = if (label.focused) theme.accent else theme.border,
+                .background = theme.background,
+                .inverse = label.focused,
+            };
+            try drawBorder(rect, desired, border_style);
+            const padding_style = frame.Style{ .background = theme.background, .inverse = label.focused, .foreground = key_style.foreground };
+            for (rect.x + 1..rect.x + rect.width - 1) |x| desired.setBlank(x, rect.y + 1, padding_style);
+        }
+        try desired.set(rect.x + rect.width / 2, rect.y + rect.height / 2, &.{label.key}, .text, key_style);
     }
 }
 
@@ -312,6 +330,11 @@ fn sessionDetailsRect(view: SessionDetailsView, desired: *const frame.Frame) ?fr
 fn panel(rect: frame.Rect, title: []const u8, desired: *frame.Frame, theme: ModalTheme) !void {
     paintModalSurface(rect, desired, theme);
     const border_style = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
+    try drawBorder(rect, desired, border_style);
+    if (title.len + 4 <= rect.width) try labelAt(desired, rect.x + 2, rect.y, rect.x + rect.width - 2, title, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
+}
+
+fn drawBorder(rect: frame.Rect, desired: *frame.Frame, border_style: frame.Style) !void {
     try textAt(desired, rect.x, rect.y, "┌", border_style);
     try textAt(desired, rect.x + rect.width - 1, rect.y, "┐", border_style);
     try textAt(desired, rect.x, rect.y + rect.height - 1, "└", border_style);
@@ -324,8 +347,6 @@ fn panel(rect: frame.Rect, title: []const u8, desired: *frame.Frame, theme: Moda
         try textAt(desired, rect.x, y, "│", border_style);
         try textAt(desired, rect.x + rect.width - 1, y, "│", border_style);
     }
-
-    if (title.len + 4 <= rect.width) try labelAt(desired, rect.x + 2, rect.y, rect.x + rect.width - 2, title, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
 }
 
 fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme: ModalTheme) !void {
@@ -505,7 +526,7 @@ test "overlay contract reports damage and cursor policy" {
     try std.testing.expect(!rename.hidesCursor());
 }
 
-test "pane labels are centered and mark their overlay row" {
+test "centered pane keycaps cover and restore three rows" {
     var desired = try frame.Frame.init(std.testing.allocator, 10, 5);
     defer desired.deinit();
     var damage = try frame.Damage.init(std.testing.allocator, 5);
@@ -516,14 +537,44 @@ test "pane labels are centered and mark their overlay row" {
     defer window.deinit();
     const pane_id = try window.createInitialPane();
     const pane = window.panes.getPtr(pane_id).?;
+    pane.rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 };
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
-    var labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .focused = true }};
+    for (1..4) |y| for (1..8) |x| try pane.render_frame.?.set(x, y, "x", .text, .{});
+    const labels = [_]PaneLabel{.{ .key = '0', .rect = pane.rect, .focused = true }};
 
     try compose(&window, &.{}, 238, .{}, null, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true, 0);
-    try std.testing.expectEqualStrings("[", desired.grapheme(desired.cell(3, 2).*, 2));
+    try std.testing.expectEqualStrings("┌", desired.grapheme(desired.cell(1, 1).*, 1));
     try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
+    try std.testing.expectEqualStrings("┘", desired.grapheme(desired.cell(7, 3).*, 3));
+    try std.testing.expectEqualStrings("", desired.grapheme(desired.cell(3, 2).*, 2));
     try std.testing.expect(desired.cell(4, 2).style.inverse);
-    try std.testing.expectEqual(@as(u8, 1), overlay_damage.rows[2]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 1, 1, 0 }, overlay_damage.rows);
+
+    damage.clear();
+    damage.merge(&overlay_damage);
+    overlay_damage.clear();
+    try compose(&window, &.{}, 238, .{}, null, null, &desired, &damage, &overlay_damage, false, 0);
+    for (1..4) |y| for (1..8) |x| {
+        try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(x, y).*, y));
+        try std.testing.expect(!desired.cell(x, y).style.inverse);
+    };
+}
+
+test "small pane labels use a highlighted key and mark only its row" {
+    var desired = try frame.Frame.init(std.testing.allocator, 10, 5);
+    defer desired.deinit();
+    var damage = try frame.Damage.init(std.testing.allocator, 5);
+    defer damage.deinit();
+    const items = [_]PaneLabel{
+        .{ .key = 'a', .rect = .{ .x = 5, .y = 3, .width = 5, .height = 2 }, .focused = false },
+        .{ .key = 'b', .rect = .{ .x = 0, .y = 0, .width = 0, .height = 1 }, .focused = false },
+    };
+    const overlay = Overlay{ .pane_labels = .{ .items = &items, .position = .@"bottom-right" } };
+    overlay.markDamage(&desired, &damage);
+    try overlay.compose(&desired, .{});
+    try std.testing.expectEqualStrings("a", desired.grapheme(desired.cell(8, 4).*, 4));
+    try std.testing.expect(desired.cell(8, 4).style.inverse);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 1 }, damage.rows);
 }
 
 test "rename cursor stays within the terminal width" {
