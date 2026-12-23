@@ -114,7 +114,11 @@ jobs:
           mkdir -p "$stage"
           mv "$stage/prefix/bin/yam" "$stage/yam"
           rmdir "$stage/prefix/bin" "$stage/prefix"
-          cp README.md CHANGELOG.md LICENSE "$stage/"
+          cp README.md CONTRIBUTING.md ARCHITECTURE.md CHANGELOG.md LICENSE "$stage/"
+          mkdir -p "$stage/assets" "$stage/docs" "$stage/completions"
+          cp assets/yam-logo.png "$stage/assets/"
+          cp docs/usage.md "$stage/docs/"
+          cp completions/yam.bash "$stage/completions/"
           tar -C stage -czf "yam-${TAG}-${{ matrix.platform }}.tar.gz" "yam-${TAG}-${{ matrix.platform }}"
 
       - name: Smoke test archive binary

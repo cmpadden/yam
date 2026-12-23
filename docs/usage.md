@@ -1,0 +1,119 @@
+# yam user guide
+
+## Sessions
+
+```sh
+yam                       # start a new session
+yam session create work   # start a named session
+yam sessions list
+yam attach                # attach when there is only one live session
+yam attach work           # attach by name or ID
+yam session delete work
+yam events --since 42 work
+```
+
+You can't create or attach a session from inside a yam pane. Detach first or
+use another terminal. Control commands such as `yam sessions list` and
+`yam pane list` still work from inside a pane.
+
+If you see a version notice on attach, the running session daemon has a
+different build (or does not report a version). Installing a new binary does
+not upgrade an already-running daemon. See [recovery](../ARCHITECTURE.md#durability-and-recovery)
+for what happens when the daemon itself stops.
+
+## Default bindings
+
+The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
+
+| Key after prefix | Action |
+| --- | --- |
+| `c` | Create and select a window. |
+| `n` / `p` | Select the next / previous window. |
+| `,` | Rename the active window; Return accepts the name. |
+| `w` / `t` | Open the picker / toggle the sidebar. |
+| `?` | Show session details and key hints. |
+| `S` | Save a session snapshot. |
+| `q` | Show temporary pane labels; type a label to focus that pane. |
+| `v` / `s` | Split the pane top/bottom / left/right. |
+| `h` / `j` / `k` / `l` | Focus the nearest pane left / down / up / right. |
+| `H` / `J` / `K` / `L` | Move the nearest separator left / down / up / right by `pane-resize-step` cells. |
+| `o` / `x` | Focus the next pane / close the focused pane and collapse its split. |
+| `[` / `]` | Enter copy mode / paste the last yam selection. |
+| `d` | Detach, leaving the session running. |
+| `Ctrl-a` | Send a literal `Ctrl-a` to the pane. |
+
+### Copy mode
+
+| Key | Action |
+| --- | --- |
+| `h` / `j` / `k` / `l` | Move the copy cursor. |
+| `0` / `$` | Jump to the start / end of the visible row. |
+| `w` / `W` / `b` / `B` / `e` / `E` / `ge` | Move by words or word ends, as in Vim. |
+| `Ctrl-u` / `Ctrl-d` | Move up / down half a pane. |
+| `Ctrl-b` / `Ctrl-f` | Move up / down one pane. |
+| `g` / `G` | Jump to the top / bottom of history. |
+| `[` / `]` | Jump to the previous / next shell prompt (OSC 133). |
+| `/`, then `n` / `N` | Search scrollback; step to the next / previous match. |
+| `v` or Space / `V` / `Ctrl-v` | Toggle characterwise / linewise / rectangular selection. |
+| `o` | Swap the selection endpoint and anchor. |
+| `y` | Yank to yam's paste buffer and the terminal clipboard; stay in copy mode. |
+| Escape / `q` | Clear the selection / return to the live pane. |
+
+### Window picker
+
+Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the
+selection, Return to select, or Escape / `q` to close.
+
+## Configuration
+
+`yam config init` writes the default config without replacing an existing file.
+Use `yam config list` to print your config. Start a new session to use changes.
+
+- `sidebar-width` includes the divider (default 28, range 4–256). The sidebar
+  does not take keyboard focus and hides if fewer than 40 columns would remain
+  for panes or if the split layout would not fit.
+- `sidebar-format` accepts `#{window_index}`, `#{window_name}`, `#{pane_count}`,
+  and `#{active_pane_id}`. The pane ID belongs to the focused pane in that row's
+  window (`-` if none).
+- `terminal-title-format` accepts `#{session_name}`, `#{window_index}`, and
+  `#{window_name}`. Both format settings take up to 128 bytes of plain text with
+  substitutions. Invalid formats leave the last valid setting in effect.
+- `pane-resize-step` sets the keyboard resize increment (default 5, range 1–256).
+
+The default file also shows theme colors, `bind-*` overrides, and sample
+`bind-spawn-pane` entries for launching a command in a split.
+
+## Scripting
+
+Local control commands don't need a terminal or replace an attached client.
+Omit `--session` when only one live session exists. Pane IDs are scoped to a
+window; use `--window` and `--pane` to override the active window and focused
+pane. `window list --window <id>` filters the listing. `window rename` and
+`window close` accept `--window <id>`; `window focus` takes the ID as an argument.
+
+```sh
+yam session inspect --session work
+yam window list --session work --window 1
+yam window create logs --session work
+yam window focus 1 --session work
+yam window rename api --session work --window 1
+yam window close --session work --window 1
+yam pane list --session work --window 0
+yam pane split -v --session work --window 0 --pane 1 --cwd /src/project -- make test
+yam pane focus 2 --session work --window 0
+yam pane resize right 5 --session work --window 0 --pane 2
+yam pane close --session work --window 0 --pane 2
+yam session detach --session work
+printf 'make test\n' | yam pane send-keys --session work --window 0 --pane 2
+```
+
+Help goes to stdout, errors to stderr. Reports use terminal styling only on a
+TTY. Set `NO_COLOR=1` to disable styling.
+
+## Bash completion
+
+Source [`completions/yam.bash`](../completions/yam.bash) in `~/.bashrc`, or copy it to
+`~/.local/share/bash-completion/completions/yam` if you use bash-completion.
+It completes live session, window, and pane IDs; use `--session` and `--window`
+first to target a non-default window. After `yam pane split … --`, completion
+is left to Bash.
