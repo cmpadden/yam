@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -104,6 +105,14 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
             wait_for(master, proc, output, lambda: image_from(output) is not None)
             assert image_from(output) == pixels
             assert b"\x1b_Gi=7;OK" not in output, "pane query reply reached outer terminal"
+            if launch:
+                # Change only the pixels on an idle client. This PTY is not its
+                # controlling terminal, so deliver SIGWINCH explicitly.
+                before = len(output)
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 720, 432))
+                os.kill(proc.pid, signal.SIGWINCH)
+                wait_for(master, proc, output, lambda: image_from(output[before:]) is not None)
+                assert image_from(output[before:]) == pixels
             os.write(master, b"\x01d")
             while b"\x1b[?1049l" not in output:
                 if not select.select([master], [], [], 5)[0]:
@@ -128,4 +137,4 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
         subprocess.run([yam, "session", "delete", "graphics-test"], env=env,
                        capture_output=True, timeout=10, check=False)
 
-print("Kitty/Ghostty auto-detection, Kitty query, multipart presentation, backpressure, cleanup, and reattach passed")
+print("Kitty/Ghostty auto-detection, Kitty query, multipart presentation, backpressure, idle pixel resize, cleanup, and reattach passed")

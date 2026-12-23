@@ -90,7 +90,32 @@ def drain_terminal(fd, sink=None):
             return
 
 
-def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1):
+def expect_resize_redraw(master, columns, rows):
+    # A full frame must clear stale cells and draw the split at the new
+    # midpoint, including on the bottom row.
+    begin = b"\x1b[?2026h"
+    end = b"\x1b[?2026l"
+    clear = b"\x1b[2J"
+    row = f"\x1b[{rows};1H".encode()
+    separator = "│".encode()
+    deadline = time.monotonic() + 5
+    captured = bytearray()
+    while time.monotonic() < deadline:
+        if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        captured.extend(os.read(master, 65536))
+        parts = captured.split(end)
+        for part in parts[:-1]:
+            frame = part.rsplit(begin, 1)[-1]
+            if clear in frame and row in frame:
+                bottom, found, _ = frame.split(row, 1)[1].partition(separator)
+                if found and bottom.count(b" ") == (columns - 1) // 2:
+                    return
+        captured = bytearray(parts[-1])
+    raise AssertionError(f"no complete split redraw at {columns}x{rows} without input")
+
+
+def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1, resize=False):
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     original = termios.tcgetattr(slave)
@@ -119,6 +144,16 @@ def detach_regression(env, arguments, session="crash-test", action=None, expecte
                 time.sleep(0.01)
             else:
                 raise RuntimeError("prefix mutation did not complete")
+        if resize:
+            # start_new_session leaves the test client without a controlling
+            # TTY, so deliver the notification a real terminal would send.
+            drain_terminal(master)
+            # The last notification models a coalesced shrink/grow whose
+            # final dimensions match the last size sent to the daemon.
+            for columns, rows in ((40, 12), (80, 24), (80, 24)):
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+                os.kill(client.pid, signal.SIGWINCH)
+                expect_resize_redraw(master, columns, rows)
         os.write(master, b"\x01d")
         while client.poll() is None and time.monotonic() < deadline:
             drain_terminal(master)
@@ -262,11 +297,11 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
         finally:
             if len(command(env, "sessions", "list").splitlines()) > 2:
                 command(env, "session", "delete", "session")
-        detach_regression(env, ["attach", session_id], action=b"\x01v", expected_panes=2)
+        detach_regression(env, ["attach", session_id], action=b"\x01s", expected_panes=2, resize=True)
         detach_regression(env, ["session", "attach", "crash-test"], action=b"\x01c", expected_panes=3)
         command(env, "session", "delete", "crash-test")
         daemon.wait(timeout=5)
         assert daemon.returncode == 0
-        print("session CLI: creation, attach version notices, and prefix-d detach passed")
+        print("session CLI: creation, attach version notices, idle resize, and prefix-d detach passed")
     finally:
         stop(daemon)

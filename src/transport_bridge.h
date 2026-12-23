@@ -78,6 +78,11 @@ bool yam_state_list_checkpoints(const char *root, char *destination,
 /// syncs directory removal too. Missing sessions are idempotently clean.
 bool yam_state_remove_session(const char *path);
 
+/// Single foreground client's SIGWINCH wakeup pipe. The returned descriptor
+/// is nonblocking and owned by the watcher until stop restores the handler.
+int yam_resize_watch_start(void);
+void yam_resize_watch_stop(void);
+
 /// Creates a listener without replacing an existing filesystem entry.
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);

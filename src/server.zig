@@ -713,12 +713,18 @@ pub const Server = struct {
                     try self.detach();
                     return null;
                 }
-                _ = self.resize(resize_message.size()) catch {
+                const geometry_changed = self.resize(resize_message.size()) catch {
                     try self.detach();
                     return null;
                 };
-                // Resize is a notification, not a request/response. An ack
-                // here would compete with the bounded presentation queue.
+                if (!geometry_changed) {
+                    // A coalesced resize can return to the same dimensions
+                    // without preserving the contents of the outer terminal.
+                    self.presentation.frame_dirty = true;
+                    self.presentation.full_redraw_pending = true;
+                }
+                // The client does not wait for an acknowledgement. A resize
+                // must not compete with a redraw for bounded output space.
             },
             .detach => {
                 if (message.payload.len != 0) {
@@ -3295,16 +3301,22 @@ test "server dispatches framed socket resize and detach" {
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
-    // A resize must still work when slow output has filled the queue.
+    // Both grid and pixel-only resizes must work with a full output queue.
     try server.presentation.output.bytes.resize(std.testing.allocator, output_queue.max_pending_bytes);
-    try protocol.encodeFixed(protocol.Resize, .resize, .{ .columns_le = 80, .rows_le = 24, .cell_width_le = 9, .cell_height_le = 18 }, &bytes, std.testing.allocator);
-    _ = try client.write(bytes.items);
-    for (0..100) |_| {
-        _ = try server.advanceSocket();
-        if (server.size.cell_width == 9) break;
+    for ([_]attachment.Size{
+        .{ .columns = 100, .rows = 30 },
+        .{ .columns = 100, .rows = 30, .cell_width = 9, .cell_height = 18 },
+    }) |size| {
+        bytes.clearRetainingCapacity();
+        try protocol.encodeFixed(protocol.Resize, .resize, protocol.Resize.fromSize(size), &bytes, std.testing.allocator);
+        _ = try client.write(bytes.items);
+        for (0..100) |_| {
+            _ = try server.advanceSocket();
+            if (std.meta.eql(server.size, size)) break;
+        }
+        try std.testing.expectEqual(size, server.size);
+        try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     }
-    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24, .cell_width = 9, .cell_height = 18 }, server.size);
-    try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     bytes.clearRetainingCapacity();
     try protocol.encodeBytes(.detach, "", &bytes, std.testing.allocator);
     _ = try client.write(bytes.items);
