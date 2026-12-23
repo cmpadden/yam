@@ -65,11 +65,11 @@ def command(env, *arguments):
     return result.stdout
 
 
-def wait_live(env):
+def wait_live(env, session="crash-test"):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
-            output = command(env, "session", "inspect", "--session", "crash-test")
+            output = command(env, "session", "inspect", "--session", session)
             return dict(line.split("=", 1) for line in output.splitlines())
         except subprocess.CalledProcessError:
             time.sleep(0.02)
@@ -88,11 +88,11 @@ def drain_terminal(fd, sink=None):
             return
 
 
-def detach_regression(env, action, expected_panes):
+def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1):
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     original = termios.tcgetattr(slave)
-    client = subprocess.Popen([yam, "session", "attach", "crash-test"], env=env,
+    client = subprocess.Popen([yam, *arguments], env=env,
                               stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     captured = bytearray()
     try:
@@ -103,7 +103,7 @@ def detach_regression(env, action, expected_panes):
                 drain_terminal(master, captured)
                 detail = captured.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"terminal client exited before attach (status {client.returncode}): {detail!r}")
-            if not (termios.tcgetattr(slave)[3] & termios.ICANON) and wait_live(env)["attached"] == "1":
+            if not (termios.tcgetattr(slave)[3] & termios.ICANON) and wait_live(env, session)["attached"] == "1":
                 break
             time.sleep(0.01)
         else:
@@ -112,7 +112,7 @@ def detach_regression(env, action, expected_panes):
             os.write(master, action)
             while time.monotonic() < deadline:
                 drain_terminal(master)
-                if command(env, "pane", "list", "--session", "crash-test").count("pane_id=") == expected_panes:
+                if command(env, "pane", "list", "--session", session).count("pane_id=") == expected_panes:
                     break
                 time.sleep(0.01)
             else:
@@ -124,11 +124,22 @@ def detach_regression(env, action, expected_panes):
         client.wait(timeout=1)
         assert client.returncode == 0, "prefix-d client failed instead of restoring the terminal"
         assert termios.tcgetattr(slave)[3] == original[3], "detach did not restore terminal modes"
-        assert wait_live(env)["attached"] == "0"
+        assert wait_live(env, session)["attached"] == "0"
     finally:
         if client.poll() is None:
             client.kill()
             client.wait(timeout=5)
+        os.close(slave)
+        os.close(master)
+
+
+def expect_attach_error(env, message):
+    master, slave = os.openpty()
+    try:
+        result = subprocess.run([yam, "attach"], env=env, stdin=slave,
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 1 and message in result.stderr, result.stderr
+    finally:
         os.close(slave)
         os.close(master)
 
@@ -217,15 +228,23 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
     runtime = Path(directory) / "run"
     runtime.mkdir(mode=0o700)
     env = environment(directory, runtime)
+    expect_attach_error(env, "session not found")
     daemon, session_id = start(["live"], env)
     try:
         wait_live(env)
-        detach_regression(env, None, 1)
-        detach_regression(env, b"\x01v", 2)
-        detach_regression(env, b"\x01c", 3)
+        detach_regression(env, ["attach"])
+        try:
+            detach_regression(env, [], session="session")
+            assert wait_live(env)["attached"] == "0"
+            expect_attach_error(env, "multiple live sessions")
+        finally:
+            if len(command(env, "sessions", "list").splitlines()) > 2:
+                command(env, "session", "delete", "session")
+        detach_regression(env, ["attach", session_id], action=b"\x01v", expected_panes=2)
+        detach_regression(env, ["session", "attach", "crash-test"], action=b"\x01c", expected_panes=3)
         command(env, "session", "delete", "crash-test")
         daemon.wait(timeout=5)
         assert daemon.returncode == 0
-        print("terminal detach: prefix-d exits/restores modes after attach, split, and window create passed")
+        print("session CLI: bare creation, explicit and implicit attach, and prefix-d detach passed")
     finally:
         stop(daemon)
