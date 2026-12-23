@@ -94,6 +94,7 @@ pub const OuterOracle = struct {
                         return error.OracleGraphemeMismatch;
                     }
                 }
+                try std.testing.expectEqualStrings(desired.hyperlink(want, y), self.observed.hyperlink(got, y));
                 if (!stylesEquivalent(want.style, got.style)) {
                     std.debug.print("oracle style mismatch at ({d},{d}): want={} got={}\n", .{ x, y, want.style, got.style });
                     return error.OracleStyleMismatch;
@@ -102,6 +103,54 @@ pub const OuterOracle = struct {
         }
     }
 };
+
+test "OSC 8 targets survive pane composition, redraw, and link-only updates" {
+    const allocator = std.testing.allocator;
+    var source = try OuterOracle.init(allocator, 8, 1);
+    defer source.deinit();
+    var outer = try OuterOracle.init(allocator, 10, 1);
+    defer outer.deinit();
+    var desired = try frame.Frame.init(allocator, 10, 1);
+    defer desired.deinit();
+    var next = try frame.Frame.init(allocator, 10, 1);
+    defer next.deinit();
+    var bytes: ansi.Buffer = .empty;
+    defer bytes.deinit(allocator);
+
+    const bounds: frame.Rect = .{ .x = 0, .y = 0, .width = 8, .height = 1 };
+    const offset: frame.Rect = .{ .x = 1, .y = 0, .width = 8, .height = 1 };
+    try source.feed("\x1b]8;id=docs;https://example.com/old\x1b\\A 界B\x1b]8;;\x1b\\!");
+    try desired.blit(offset, &source.observed, bounds);
+    try std.testing.expectEqualStrings("https://example.com/old", desired.hyperlink(desired.cell(1, 0).*, 0));
+    try std.testing.expectEqualStrings("https://example.com/old", desired.hyperlink(desired.cell(2, 0).*, 0));
+    try std.testing.expectEqualStrings("", desired.hyperlink(desired.cell(6, 0).*, 0));
+    try ansi.fullRedraw(allocator, &desired, &bytes);
+    try outer.feed(bytes.items);
+    try outer.assertMatchesFrame(&desired);
+
+    // Only the target changes. The closing OSC 8 must be sent even though
+    // the unchanged, unlinked cell following the label is not repainted.
+    try source.feed("\x1b[1;1H\x1b]8;;https://example.com/new\x07A 界B\x1b]8;;\x07");
+    try next.blit(offset, &source.observed, bounds);
+    try std.testing.expectEqualStrings("https://example.com/new", next.hyperlink(next.cell(1, 0).*, 0));
+    bytes.clearRetainingCapacity();
+    var damage = try frame.Damage.init(allocator, 1);
+    defer damage.deinit();
+    damage.mark(0);
+    try ansi.presentDamaged(allocator, &desired, &next, &damage, &bytes);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes.items, "\x1b]8;;https://example.com/new\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, bytes.items, "\x1b]8;;\x1b\\"));
+    try outer.feed(bytes.items);
+    try outer.assertMatchesFrame(&next);
+
+    // An overlay replacing a linked wide glyph must remove its link too.
+    try desired.copyDamagedFrom(&next, &damage);
+    try desired.set(4, 0, "x", .text, .{});
+    bytes.clearRetainingCapacity();
+    try ansi.presentDamaged(allocator, &next, &desired, &damage, &bytes);
+    try outer.feed(bytes.items);
+    try outer.assertMatchesFrame(&desired);
+}
 
 fn normalizeBlank(bytes: []const u8) []const u8 {
     if (bytes.len == 1 and bytes[0] == ' ') return "";

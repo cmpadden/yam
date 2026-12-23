@@ -104,6 +104,7 @@ pub fn captureDirtyInto(
     var iterator = cache.iterator;
     if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, @ptrCast(&iterator)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
 
+    var uri_buf: [max_hyperlink_bytes]u8 = undefined;
     var changed = false;
     var y: u16 = 0;
     while (c.ghostty_render_state_row_iterator_next_dirty(iterator, &y)) {
@@ -169,11 +170,12 @@ pub fn captureDirtyInto(
                 continue;
             }
 
+            const uri = if (kind == .text) try cellHyperlink(@ptrCast(terminal), raw, x, y, &uri_buf) else "";
             var stack_buf: [64]u8 = undefined;
             var grapheme: c.GhosttyBuffer = .{ .ptr = &stack_buf, .cap = stack_buf.len, .len = 0 };
             const result = c.ghostty_render_state_row_cells_get(row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &grapheme);
             if (result == c.GHOSTTY_SUCCESS) {
-                try pane_frame.set(x, y, stack_buf[0..grapheme.len], kind, cell_style);
+                try pane_frame.setWithHyperlink(x, y, stack_buf[0..grapheme.len], kind, cell_style, uri);
             } else if (result == c.GHOSTTY_OUT_OF_SPACE) {
                 const heap_buf = try allocator.alloc(u8, grapheme.len);
                 defer allocator.free(heap_buf);
@@ -181,7 +183,7 @@ pub fn captureDirtyInto(
                 if (c.ghostty_render_state_row_cells_get(row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &large) != c.GHOSTTY_SUCCESS) {
                     return error.SnapshotFailed;
                 }
-                try pane_frame.set(x, y, heap_buf[0..large.len], kind, cell_style);
+                try pane_frame.setWithHyperlink(x, y, heap_buf[0..large.len], kind, cell_style, uri);
             } else {
                 return error.SnapshotFailed;
             }
@@ -190,6 +192,39 @@ pub fn captureDirtyInto(
 
     _ = c.ghostty_render_state_clean(cache.state);
     return changed;
+}
+
+// Bound the bytes a pane can add per link. An oversized or non-printable
+// target stays visible as plain text; never truncate or rewrite the target.
+const max_hyperlink_bytes = 2048;
+
+fn cellHyperlink(terminal: c.GhosttyTerminal, raw: c.GhosttyCell, x: u16, y: u16, buf: []u8) ![]const u8 {
+    var linked: bool = false;
+    if (c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_HAS_HYPERLINK, &linked) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+    if (!linked) return "";
+
+    var point = std.mem.zeroes(c.GhosttyPoint);
+    point.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
+    point.value.coordinate = .{ .x = x, .y = y };
+    var ref: c.GhosttyGridRef = undefined;
+    if (c.ghostty_terminal_grid_ref(terminal, point, &ref) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+    var len: usize = 0;
+    switch (c.ghostty_grid_ref_hyperlink_uri(&ref, buf.ptr, buf.len, &len)) {
+        c.GHOSTTY_SUCCESS => return if (safeHyperlink(buf[0..len])) buf[0..len] else "",
+        c.GHOSTTY_OUT_OF_SPACE => return "",
+        else => return error.SnapshotFailed,
+    }
+}
+
+fn safeHyperlink(uri: []const u8) bool {
+    // Treat the URI as data, not as a raw terminal sequence. Reject C0, DEL,
+    // and C1 (including ST) while allowing printable UTF-8 and URI delimiters.
+    const view = std.unicode.Utf8View.init(uri) catch return false;
+    var iter = view.iterator();
+    while (iter.nextCodepoint()) |cp| {
+        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
+    }
+    return true;
 }
 
 fn styleFromGhostty(style: c.GhosttyStyle, selected: bool) frame.Style {
@@ -230,6 +265,14 @@ fn paletteColor(index: u8) frame.Color {
     return .{ .indexed = index };
 }
 
+test "OSC 8 URI validation rejects terminal controls without rejecting UTF-8" {
+    try std.testing.expect(safeHyperlink("https://example.com/界?x=a;b"));
+    try std.testing.expect(!safeHyperlink("https://example.com/\x1b\\"));
+    try std.testing.expect(!safeHyperlink("https://example.com/\x07"));
+    try std.testing.expect(!safeHyperlink("https://example.com/\u{009c}"));
+    try std.testing.expect(!safeHyperlink("https://example.com/\xff"));
+}
+
 test "snapshot preserves styled underline variants and underline color" {
     var terminal: c.GhosttyTerminal = null;
     try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_new(null, &terminal, 16, 2));
@@ -259,7 +302,7 @@ test "render cache exposes viewport cursor shape, blinking, and scroll visibilit
     var cache = try RenderCache.init();
     defer cache.deinit();
 
-    const vt = "\x1b[5 qline1\r\nline2\r\nline3\r\nline4\r\nline5";
+    const vt = "\x1b[5 q\x1b]8;;https://example.com/first\x1b\\line1\x1b]8;;\x1b\\\r\nline2\r\nline3\r\nline4\r\nline5";
     c.ghostty_terminal_vt_write(terminal, vt.ptr, vt.len);
 
     var pane_frame = try frame.Frame.init(std.testing.allocator, 16, 3);
@@ -270,12 +313,15 @@ test "render cache exposes viewport cursor shape, blinking, and scroll visibilit
     try std.testing.expect(active.visible);
     try std.testing.expect(active.blinking);
     try std.testing.expectEqual(CursorShape.bar, active.shape);
+    try std.testing.expectEqualStrings("", pane_frame.hyperlink(pane_frame.cell(0, 0).*, 0));
 
-    // Scrolling up moves the active cursor out of the viewport.
+    // Scrolling up moves the active cursor out of the viewport and brings
+    // the first line's link back into view.
     var top = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
     top.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
     _ = c.ghostty_terminal_scroll_viewport(terminal, top);
     _ = try captureDirtyInto(@ptrCast(terminal), &cache, &pane_frame, null, 0);
     const scrolled = cache.cursor(@ptrCast(terminal)).?;
     try std.testing.expect(!scrolled.visible);
+    try std.testing.expectEqualStrings("https://example.com/first", pane_frame.hyperlink(pane_frame.cell(0, 0).*, 0));
 }

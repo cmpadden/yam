@@ -34,16 +34,15 @@ pub const CellKind = enum {
     wide_tail,
 };
 
-/// An offset into a Frame-owned UTF-8 arena. An empty slice is a visually
-/// blank cell, which may still be styled and must therefore remain a real
-/// presentation cell.
-pub const Grapheme = struct {
+/// An offset into a Frame-owned row text arena.
+const TextSpan = struct {
     offset: u32 = 0,
     len: u32 = 0,
 };
 
 pub const Cell = struct {
-    grapheme: Grapheme = .{},
+    grapheme: TextSpan = .{},
+    hyperlink: TextSpan = .{},
     kind: CellKind = .text,
     style: Style = .{},
 };
@@ -55,18 +54,16 @@ pub const Rect = struct {
     height: usize,
 };
 
-/// A terminal-sized desired/presented image. Every non-empty grapheme is
-/// copied into this frame's own UTF-8 arena, so no cell borrows libghostty or
-/// another frame's memory. The arena permits arbitrary combining sequences,
-/// ZWJ emoji, and future OSC text without a fixed codepoint limit.
+/// A terminal-sized desired/presented image. Graphemes and hyperlinks are
+/// copied into this frame's own row arenas; no cell borrows libghostty or
+/// another frame's memory.
 pub const Frame = struct {
     allocator: std.mem.Allocator,
     width: usize,
     height: usize,
     cells: []Cell,
-    /// Row-local arenas make replacement proportional to dirty rows without
-    /// increasing the per-cell representation. Callers resolve a grapheme with
-    /// the cell's row, which is already known while composing or serializing.
+    /// Row-local grapheme and URI storage. The cell's row is already known
+    /// during composition and serialization, so spans need no row index.
     grapheme_rows: []std.ArrayListUnmanaged(u8),
 
     pub fn init(allocator: std.mem.Allocator, width: usize, height: usize) !Frame {
@@ -104,9 +101,17 @@ pub const Frame = struct {
     }
 
     pub fn grapheme(self: *const Frame, value: Cell, y: usize) []const u8 {
-        if (value.grapheme.len == 0) return "";
-        const start: usize = value.grapheme.offset;
-        const end = start + value.grapheme.len;
+        return self.text(value.grapheme, y);
+    }
+
+    pub fn hyperlink(self: *const Frame, value: Cell, y: usize) []const u8 {
+        return self.text(value.hyperlink, y);
+    }
+
+    fn text(self: *const Frame, span: TextSpan, y: usize) []const u8 {
+        if (span.len == 0) return "";
+        const start: usize = span.offset;
+        const end = start + span.len;
         std.debug.assert(y < self.grapheme_rows.len and end <= self.grapheme_rows[y].items.len);
         return self.grapheme_rows[y].items[start..end];
     }
@@ -117,18 +122,35 @@ pub const Frame = struct {
     /// invariant so partial overwrites (such as overlays cutting across a wide
     /// glyph) never leave orphaned leads or orphaned tails.
     pub fn set(self: *Frame, x: usize, y: usize, grapheme_bytes: []const u8, kind: CellKind, style: Style) !void {
+        return self.setWithHyperlink(x, y, grapheme_bytes, kind, style, "");
+    }
+
+    /// The caller supplies a URI already validated for OSC 8 output. Adjacent
+    /// cells of a link share its arena entry instead of storing it per glyph.
+    pub fn setWithHyperlink(self: *Frame, x: usize, y: usize, grapheme_bytes: []const u8, kind: CellKind, style: Style, uri: []const u8) !void {
         std.debug.assert(x < self.width and y < self.height);
-        self.clearWideNeighbors(x, y, kind);
+        std.debug.assert(kind != .wide_tail or uri.len == 0);
         const row = &self.grapheme_rows[y];
-        if (grapheme_bytes.len > std.math.maxInt(u32) or row.items.len > std.math.maxInt(u32) or
-            grapheme_bytes.len > std.math.maxInt(u32) - row.items.len)
-        {
-            return error.GraphemeArenaTooLarge;
+        var link: TextSpan = .{};
+        if (uri.len != 0 and x != 0) {
+            const prev_x = if (self.cell(x - 1, y).kind == .wide_tail and x > 1) x - 2 else x - 1;
+            const prev = self.cell(prev_x, y).*;
+            if (std.mem.eql(u8, self.hyperlink(prev, y), uri)) link = prev.hyperlink;
         }
+        const extra_uri = if (link.len == 0) uri else "";
+        const extra = grapheme_bytes.len +| extra_uri.len;
+        if (extra > std.math.maxInt(u32) - row.items.len) return error.GraphemeArenaTooLarge;
+        try row.ensureUnusedCapacity(self.allocator, extra);
         const offset: u32 = @intCast(row.items.len);
-        try row.appendSlice(self.allocator, grapheme_bytes);
+        row.appendSliceAssumeCapacity(grapheme_bytes);
+        if (extra_uri.len != 0) {
+            link = .{ .offset = @intCast(row.items.len), .len = @intCast(extra_uri.len) };
+            row.appendSliceAssumeCapacity(extra_uri);
+        }
+        self.clearWideNeighbors(x, y, kind);
         self.cells[y * self.width + x] = .{
             .grapheme = .{ .offset = offset, .len = @intCast(grapheme_bytes.len) },
+            .hyperlink = link,
             .kind = kind,
             .style = style,
         };
@@ -152,12 +174,12 @@ pub const Frame = struct {
 
     pub fn cellEql(self: *const Frame, other: *const Frame, a: Cell, b: Cell, y: usize) bool {
         return a.kind == b.kind and std.meta.eql(a.style, b.style) and
-            std.mem.eql(u8, self.grapheme(a, y), other.grapheme(b, y));
+            std.mem.eql(u8, self.grapheme(a, y), other.grapheme(b, y)) and
+            std.mem.eql(u8, self.hyperlink(a, y), other.hyperlink(b, y));
     }
 
-    /// Copy pane-local source cells into the outer frame. Graphemes are copied
-    /// into the destination arena; source frame offsets never leak across the
-    /// composition boundary.
+    /// Copy pane-local source cells into the outer frame, including the text
+    /// and hyperlink bytes referenced by each cell.
     pub fn blit(self: *Frame, destination: Rect, source: *const Frame, source_rect: Rect) !void {
         const rows = @min(destination.height, source_rect.height);
         for (0..rows) |row| try self.blitRow(destination, source, source_rect, row);
@@ -178,8 +200,9 @@ pub const Frame = struct {
         const columns = @min(destination.width, source_rect.width);
         for (0..columns) |column| {
             if (destination.x + column >= self.width or source_rect.x + column >= source.width) break;
-            const source_cell = source.cell(source_rect.x + column, source_rect.y + row).*;
-            try self.set(destination.x + column, destination.y + row, source.grapheme(source_cell, source_rect.y + row), source_cell.kind, source_cell.style);
+            const source_y = source_rect.y + row;
+            const source_cell = source.cell(source_rect.x + column, source_y).*;
+            try self.setWithHyperlink(destination.x + column, destination.y + row, source.grapheme(source_cell, source_y), source_cell.kind, source_cell.style, source.hyperlink(source_cell, source_y));
         }
     }
 };

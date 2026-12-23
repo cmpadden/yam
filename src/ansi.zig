@@ -4,7 +4,8 @@ const frame = @import("frame.zig");
 pub const Buffer = std.ArrayListUnmanaged(u8);
 
 /// Serialize changed frame spans while retaining terminal style state across
-/// cursor-separated runs. Transactions begin and end in the default style.
+/// cursor-separated runs. Transactions begin and end with default style and
+/// no active hyperlink.
 pub fn present(allocator: std.mem.Allocator, previous: *const frame.Frame, next: *const frame.Frame, output: *Buffer) !void {
     return presentRows(allocator, previous, next, null, output);
 }
@@ -19,8 +20,7 @@ pub fn presentDamaged(allocator: std.mem.Allocator, previous: *const frame.Frame
 
 fn presentRows(allocator: std.mem.Allocator, previous: *const frame.Frame, next: *const frame.Frame, damage: ?*const frame.Damage, output: *Buffer) !void {
     std.debug.assert(previous.width == next.width and previous.height == next.height);
-    var active_style = frame.Style{};
-    var styled = false;
+    var pen: Pen = .{};
     for (0..next.height) |y| {
         if (damage) |value| if (value.rows[y] == 0) continue;
         var x: usize = 0;
@@ -37,20 +37,11 @@ fn presentRows(allocator: std.mem.Allocator, previous: *const frame.Frame, next:
             try cursor(allocator, output, start, y);
             var column = start;
             while (column < x) : (column += 1) {
-                const cell = next.cell(column, y).*;
-                if (cell.kind == .wide_tail) continue;
-                if (!std.meta.eql(active_style, cell.style)) {
-                    try output.appendSlice(allocator, "\x1b[0m");
-                    try style(allocator, output, cell.style);
-                    active_style = cell.style;
-                    styled = !std.meta.eql(active_style, frame.Style{});
-                }
-                const grapheme = next.grapheme(cell, y);
-                try output.appendSlice(allocator, if (grapheme.len == 0) " " else grapheme);
+                try pen.writeCell(allocator, output, next, column, y);
             }
         }
     }
-    if (styled) try output.appendSlice(allocator, "\x1b[0m");
+    try pen.finish(allocator, output);
 }
 
 /// Append an OSC 52 write to the terminal's clipboard. The payload is base64
@@ -66,25 +57,47 @@ pub fn clipboard(allocator: std.mem.Allocator, text: []const u8, output: *Buffer
 
 pub fn fullRedraw(allocator: std.mem.Allocator, next: *const frame.Frame, output: *Buffer) !void {
     try output.appendSlice(allocator, "\x1b[0m\x1b[2J");
-    var active_style = frame.Style{};
-    var styled = false;
+    var pen: Pen = .{};
     for (0..next.height) |y| {
         try cursor(allocator, output, 0, y);
-        for (0..next.width) |x| {
-            const cell = next.cell(x, y).*;
-            if (cell.kind == .wide_tail) continue;
-            if (!std.meta.eql(active_style, cell.style)) {
-                try output.appendSlice(allocator, "\x1b[0m");
-                try style(allocator, output, cell.style);
-                active_style = cell.style;
-                styled = !std.meta.eql(active_style, frame.Style{});
-            }
-            const grapheme = next.grapheme(cell, y);
-            try output.appendSlice(allocator, if (grapheme.len == 0) " " else grapheme);
-        }
+        for (0..next.width) |x| try pen.writeCell(allocator, output, next, x, y);
     }
-    if (styled) try output.appendSlice(allocator, "\x1b[0m");
+    try pen.finish(allocator, output);
 }
+
+const Pen = struct {
+    active_style: frame.Style = .{},
+    active_uri: []const u8 = "",
+
+    const close_link = "\x1b]8;;\x1b\\";
+
+    fn writeCell(self: *Pen, allocator: std.mem.Allocator, output: *Buffer, next: *const frame.Frame, x: usize, y: usize) !void {
+        const cell = next.cell(x, y).*;
+        if (cell.kind == .wide_tail) return;
+        if (!std.meta.eql(self.active_style, cell.style)) {
+            try output.appendSlice(allocator, "\x1b[0m");
+            try style(allocator, output, cell.style);
+            self.active_style = cell.style;
+        }
+        const uri = next.hyperlink(cell, y);
+        if (!std.mem.eql(u8, self.active_uri, uri)) {
+            if (self.active_uri.len != 0) try output.appendSlice(allocator, close_link);
+            if (uri.len != 0) {
+                try output.appendSlice(allocator, "\x1b]8;;");
+                try output.appendSlice(allocator, uri);
+                try output.appendSlice(allocator, "\x1b\\");
+            }
+            self.active_uri = uri;
+        }
+        const grapheme = next.grapheme(cell, y);
+        try output.appendSlice(allocator, if (grapheme.len == 0) " " else grapheme);
+    }
+
+    fn finish(self: *const Pen, allocator: std.mem.Allocator, output: *Buffer) !void {
+        if (self.active_uri.len != 0) try output.appendSlice(allocator, close_link);
+        if (!std.meta.eql(self.active_style, frame.Style{})) try output.appendSlice(allocator, "\x1b[0m");
+    }
+};
 
 fn cursor(allocator: std.mem.Allocator, output: *Buffer, x: usize, y: usize) !void {
     try appendFmt(allocator, output, "\x1b[{d};{d}H", .{ y + 1, x + 1 });
