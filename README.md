@@ -20,10 +20,11 @@ yam attach work          # reconnect after detaching
 
 ## Kitty graphics (experimental)
 
-On a terminal that supports the Kitty graphics protocol, opt in with
-`YAM_KITTY_GRAPHICS=1 yam attach work` (or set it when you create the session).
-If your terminal doesn't report pixel dimensions, supply the actual cell size,
-for example `YAM_KITTY_GRAPHICS=8x16`. The setting belongs to the attaching client.
+Graphics are enabled automatically when the attaching terminal identifies as
+Kitty or Ghostty and the TTY reports pixel dimensions. Yam sends no startup
+probe. On other compatible terminals, set `YAM_KITTY_GRAPHICS=1` to enable
+images. If the TTY doesn't report pixels, supply the actual cell size (for
+example, `YAM_KITTY_GRAPHICS=8x16`). Set `YAM_KITTY_GRAPHICS=0` to disable images.
 
 Yam supports static PNG and raw RGB/RGBA sent directly in the escape sequence
 (for example, `kitten icat --transfer-mode=stream image.png`). Images are clipped to their pane, and images touching an overlay's rows hide

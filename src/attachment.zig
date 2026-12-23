@@ -3,14 +3,23 @@ const output_queue = @import("output_queue.zig");
 
 const c = @import("c");
 
-pub const Size = @import("geometry.zig").Size;
+const geometry = @import("geometry.zig");
+pub const Size = geometry.Size;
+pub const GraphicsMode = geometry.GraphicsMode;
 
-pub fn terminalSize(fd: c_int) !Size {
+pub fn graphicsMode() GraphicsMode {
+    return GraphicsMode.detect(environment("YAM_KITTY_GRAPHICS"), environment("TERM") orelse "", environment("TERM_PROGRAM") orelse "");
+}
+
+fn environment(name: [*:0]const u8) ?[]const u8 {
+    return if (c.getenv(name)) |value| std.mem.span(value) else null;
+}
+
+pub fn terminalSize(fd: c_int, graphics: GraphicsMode) !Size {
     var value: c.winsize = undefined;
     if (c.ioctl(fd, c.TIOCGWINSZ, &value) == -1 or value.ws_col < 3 or value.ws_row < 1) return error.InvalidTerminalSize;
     const size: Size = .{ .columns = value.ws_col, .rows = value.ws_row };
-    const mode = c.getenv("YAM_KITTY_GRAPHICS") orelse return size;
-    return size.withGraphics(std.mem.span(mode), value.ws_xpixel, value.ws_ypixel);
+    return graphics.apply(size, value.ws_xpixel, value.ws_ypixel);
 }
 
 /// One terminal client's transport and geometry. The session daemon owns at
@@ -21,6 +30,8 @@ pub const Attachment = struct {
     output_fd: c_int,
     resize_fd: c_int,
     size: Size,
+    // Local TTY policy only; socket clients send the resolved dimensions.
+    graphics_mode: GraphicsMode = .disabled,
 };
 
 /// Server-owned state for the one permitted terminal client. This type does

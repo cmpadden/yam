@@ -135,7 +135,8 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
 
-    var size = try attachment.terminalSize(stdin_fd);
+    const graphics_mode = attachment.graphicsMode();
+    var size = try attachment.terminalSize(stdin_fd, graphics_mode);
     var graphics_used = size.cell_width != 0;
     var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(std.heap.c_allocator);
@@ -230,7 +231,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             // interpretation regardless of how the client disconnects.
             try send(&outgoing, .input, input[0..@intCast(read)]);
         }
-        const current_size = attachment.terminalSize(stdin_fd) catch size;
+        const current_size = attachment.terminalSize(stdin_fd, graphics_mode) catch size;
         if (!std.meta.eql(current_size, size)) {
             try sendResize(&outgoing, current_size);
             graphics_used = graphics_used or current_size.cell_width != 0;

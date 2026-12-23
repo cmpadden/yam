@@ -52,9 +52,11 @@ with tempfile.TemporaryDirectory(prefix="yam-kg-", dir="/tmp") as tmp:
     runtime = Path(tmp, "run")
     runtime.mkdir(mode=0o700)
     env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=str(runtime),
-               XDG_CONFIG_HOME=str(Path(tmp, "config")), YAM_KITTY_GRAPHICS="1",
-               SHELL="/bin/sh", TERM="xterm-256color")
+               XDG_CONFIG_HOME=str(Path(tmp, "config")), SHELL="/bin/sh",
+               TERM="xterm-kitty")
     env.pop("YAM_SESSION", None)
+    env.pop("YAM_KITTY_GRAPHICS", None)
+    env.pop("TERM_PROGRAM", None)
     status = Path(tmp, "status")
     program = Path(tmp, "send.py")
     program.write_text(f"""
@@ -120,9 +122,10 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
 
     try:
         interact(["session", "create", "graphics-test"], launch=True)
+        env.update(TERM="xterm-256color", TERM_PROGRAM="ghostty")
         interact(["attach", "graphics-test"], launch=False)
     finally:
         subprocess.run([yam, "session", "delete", "graphics-test"], env=env,
                        capture_output=True, timeout=10, check=False)
 
-print("Kitty query, multipart presentation, backpressure, cleanup, and reattach passed")
+print("Kitty/Ghostty auto-detection, Kitty query, multipart presentation, backpressure, cleanup, and reattach passed")

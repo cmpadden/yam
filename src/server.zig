@@ -1617,7 +1617,7 @@ pub const Server = struct {
             // never overwrite the retained client geometry with the daemon's
             // initial fallback size.
             const new_size = if (attachment_slot.value) |client|
-                if (self.socket_client == null) terminalSize(client.resize_fd) catch self.size else self.size
+                if (self.socket_client == null) attachment.terminalSize(client.resize_fd, client.graphics_mode) catch self.size else self.size
             else
                 self.size;
             const geometry_resized = try self.resize(new_size);
@@ -2657,7 +2657,7 @@ fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
 }
 
 fn terminalSize(fd: c_int) !attachment.Size {
-    return attachment.terminalSize(fd);
+    return attachment.terminalSize(fd, .disabled);
 }
 
 /// Rejections are terminal: one bounded envelope is attempted and the socket

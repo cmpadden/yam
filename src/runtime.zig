@@ -21,7 +21,8 @@ pub const SessionIo = struct {
 /// The in-process terminal wrapper. All session-loop ownership, including
 /// input, output, PTY polling, UI dispatch, and rendering, belongs to Server.
 pub fn run(shell: [*:0]const u8) !void {
-    const size = try attachment.terminalSize(stdin_fd);
+    const graphics_mode = attachment.graphicsMode();
+    const size = try attachment.terminalSize(stdin_fd, graphics_mode);
     var saved: c.termios = undefined;
     if (c.tcgetattr(stdin_fd, &saved) == -1) return error.TerminalSetupFailed;
     var raw = saved;
@@ -30,7 +31,7 @@ pub fn run(shell: [*:0]const u8) !void {
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J");
     defer {
-        if (size.cell_width != 0 or (attachment.terminalSize(stdin_fd) catch size).cell_width != 0) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
+        if (graphics_mode != .disabled) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
         writeAll(stdout_fd, "\x1b[?2026l\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     }
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
@@ -43,6 +44,7 @@ pub fn run(shell: [*:0]const u8) !void {
             .output_fd = stdout_fd,
             .resize_fd = stdin_fd,
             .size = size,
+            .graphics_mode = graphics_mode,
         },
     });
 }
