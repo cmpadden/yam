@@ -18,6 +18,21 @@ yam attach work          # reconnect after detaching
 
 `Ctrl-a d` detaches and leaves your programs running. Use `yam --help` or `yam <command> --help` for CLI usage.
 
+## Kitty graphics (experimental)
+
+On a terminal that supports the Kitty graphics protocol, opt in with
+`YAM_KITTY_GRAPHICS=1 yam attach work` (or set it when you create the session).
+If your terminal doesn't report pixel dimensions, supply the actual cell size,
+for example `YAM_KITTY_GRAPHICS=8x16`. The setting belongs to the attaching client.
+
+Yam supports static PNG and raw RGB/RGBA sent directly in the escape sequence
+(for example, `kitten icat --transfer-mode=stream image.png`). Images are clipped to their pane, and images touching an overlay's rows hide
+until the overlay closes. File and shared-memory uploads and animation aren't
+supported. Images stay with their live pane when you detach; attaching without
+Kitty graphics clears them. Image storage is capped at 1 MiB per pane screen,
+and the outer frame displays at most 32 placements and 262,144 visible image
+pixels across them. Client and daemon must use the same wire protocol version.
+
 ## Bindings
 
 | Binding | Action |

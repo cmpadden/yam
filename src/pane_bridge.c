@@ -34,6 +34,8 @@ struct YamPane {
   GhosttyTerminal terminal;
   uint16_t columns;
   uint16_t rows;
+  uint16_t cell_width;
+  uint16_t cell_height;
   bool render_held;
   bool bell_pending;
   bool notification_pending;
@@ -169,8 +171,8 @@ static bool terminal_size(GhosttyTerminal terminal, void *userdata,
     return false;
   out_size->rows = pane->rows;
   out_size->columns = pane->columns;
-  out_size->cell_width = 0;
-  out_size->cell_height = 0;
+  out_size->cell_width = pane->cell_width;
+  out_size->cell_height = pane->cell_height;
   return true;
 }
 
@@ -387,6 +389,17 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   const size_t scrollback_bytes = 16 * 1024 * 1024;
   const size_t continuation_bytes = 64 * 1024;
   const size_t clipboard_max_bytes = YAM_MAX_CLIPBOARD_BYTES;
+  const uint64_t image_storage_bytes = 0;
+  const size_t image_command_bytes = 32 * 1024;
+  if (ghostty_terminal_set(pane->terminal,
+                           GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                           &image_storage_bytes) != GHOSTTY_SUCCESS ||
+      ghostty_terminal_set(pane->terminal,
+                           GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
+                           &image_command_bytes) != GHOSTTY_SUCCESS) {
+    yam_pane_destroy(pane);
+    return NULL;
+  }
   const char *term_env = getenv("TERM");
   const char *terminfo = (term_env && term_env[0] != '\0' && strlen(term_env) <= 128)
                              ? term_env
@@ -545,7 +558,8 @@ void yam_pane_progress_report(const YamPane *pane, YamProgressReport *out) {
   *out = pane->progress_report;
 }
 
-bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
+bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows,
+                     uint16_t cell_width, uint16_t cell_height) {
   if (!pane || pane->pty_master < 0 || pane->child <= 0 || columns == 0 ||
       rows == 0)
     return false;
@@ -572,7 +586,7 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
       return false;
   }
   const GhosttyResult resize_result =
-      ghostty_terminal_resize(pane->terminal, columns, rows, 0, 0);
+      ghostty_terminal_resize(pane->terminal, columns, rows, cell_width, cell_height);
   if (restore_wraparound) {
     wraparound.value = true;
     (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_MODE,
@@ -582,9 +596,22 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows) {
     return false;
   pane->columns = columns;
   pane->rows = rows;
-  const struct winsize size = {.ws_col = columns, .ws_row = rows};
+  const uint32_t width = (uint32_t)columns * cell_width;
+  const uint32_t height = (uint32_t)rows * cell_height;
+  const struct winsize size = {.ws_col = columns, .ws_row = rows,
+                               .ws_xpixel = width <= UINT16_MAX ? width : 0,
+                               .ws_ypixel = height <= UINT16_MAX ? height : 0};
   if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
     return false;
+  if ((pane->cell_width == 0) != (cell_width == 0)) {
+    const uint64_t limit = cell_width == 0 ? 0 : 1024 * 1024;
+    if (ghostty_terminal_set(pane->terminal,
+                             GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                             &limit) != GHOSTTY_SUCCESS)
+      return false;
+  }
+  pane->cell_width = cell_width;
+  pane->cell_height = cell_height;
   // TIOCSWINSZ notifies the slave's foreground process group. Do not signal
   // the original forkpty child ourselves: it may no longer be foreground.
   return true;

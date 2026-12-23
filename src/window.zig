@@ -2,6 +2,7 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const pane_bridge = @import("pane.zig");
 const frame = @import("frame.zig");
+const Size = @import("geometry.zig").Size;
 
 pub const PaneId = layout.PaneId;
 
@@ -32,8 +33,7 @@ pub const Pane = struct {
     /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
     pending_input: std.ArrayListUnmanaged(u8) = .empty,
     input_start: usize = 0,
-    applied_columns: u16 = 0,
-    applied_rows: u16 = 0,
+    applied_size: ?Size = null,
     open: bool = false,
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 
@@ -92,19 +92,13 @@ pub const Pane = struct {
         }
     }
 
-    pub fn resizeHandle(self: *Pane, columns: u16, rows: u16) !void {
-        if (self.applied_columns == columns and self.applied_rows == rows) return;
+    pub fn resizeHandle(self: *Pane, size: Size) !void {
+        if (std.meta.eql(self.applied_size, @as(?Size, size))) return;
         const handle = self.handle orelse return;
-        handle.resize(columns, rows) catch |err| {
-            // The bridge may fail after changing libghostty but before applying
-            // the PTY size. Mark the attempted geometry so transaction rollback
-            // always reissues the previous size instead of skipping it.
-            self.applied_columns = columns;
-            self.applied_rows = rows;
-            return err;
-        };
-        self.applied_columns = columns;
-        self.applied_rows = rows;
+        // The bridge can fail after updating Ghostty, so rollback must reapply
+        // the previous size even on failure.
+        self.applied_size = size;
+        try handle.resizePixels(size.columns, size.rows, size.cell_width, size.cell_height);
     }
 
     pub fn ensureRenderFrame(self: *Pane, columns: usize, rows: usize) !*frame.Frame {

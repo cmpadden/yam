@@ -3,15 +3,12 @@ const protocol = @import("protocol.zig");
 
 const c = @import("c");
 
-/// One complete presentation transaction is the most a client may hold. A
-/// slow client is detached rather than allowing it to grow daemon memory.
-/// A socket queue contains one complete framed protocol message, including
-/// its envelope. Larger presentations are streamed as consecutive output
-/// frames by Server rather than requiring one oversized allocation.
+/// Space for a protocol-sized slice and its optional socket envelope. The
+/// server streams larger presentations in order without growing this queue.
 pub const max_pending_bytes: usize = protocol.Header.bytes_len + protocol.max_payload_bytes;
 
-/// Ordered, bounded bytes waiting for the outer terminal. Rendering may append
-/// only complete ANSI transactions; flushing never blocks PTY I/O or input.
+/// Ordered bytes waiting for the outer terminal. Flushing never blocks PTY
+/// I/O or input.
 pub const Queue = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     start: usize = 0,
@@ -25,13 +22,12 @@ pub const Queue = struct {
         return self.bytes.items.len - self.start;
     }
 
-    /// Appends ordinary terminal output. The in-process terminal client keeps
-    /// the legacy queue semantics; socket transport opts into its own bound.
+    /// Appends ordinary terminal output.
     pub fn append(self: *Queue, allocator: std.mem.Allocator, value: []const u8) !void {
         try self.bytes.appendSlice(allocator, value);
     }
 
-    /// Appends one socket-facing transaction within the daemon memory bound.
+    /// Append an output slice within the transport memory bound.
     pub fn appendBounded(self: *Queue, allocator: std.mem.Allocator, value: []const u8) !void {
         if (value.len > max_pending_bytes -| self.pending()) return error.Backpressure;
         try self.bytes.appendSlice(allocator, value);

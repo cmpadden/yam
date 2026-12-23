@@ -11,9 +11,11 @@ pub fn build(b: *std.Build) !void {
     const ghostty = b.dependency("ghostty", .{
         .target = target,
         .optimize = optimize,
-        .@"vt-features" = "-kitty_graphics,-glyph_protocol,-color",
+        .@"vt-features" = "-glyph_protocol,-color",
     });
     const ghostty_vt = ghostty.artifact("ghostty-vt-static");
+    // Reuse the exact Wuffs module already linked by libghostty-vt.
+    const wuffs = ghostty_vt.root_module.import_table.get("wuffs") orelse return error.MissingGhosttyWuffs;
 
     const yam_c_source =
         \\#undef _FORTIFY_SOURCE
@@ -62,6 +64,7 @@ pub fn build(b: *std.Build) !void {
     const yam_version_macro = b.fmt("\"{s}\"", .{version});
     yam.root_module.addOptions("build_options", build_options);
     yam.root_module.addImport("c", c_mod);
+    yam.root_module.addImport("wuffs", wuffs);
     yam.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c" },
@@ -115,6 +118,7 @@ pub fn build(b: *std.Build) !void {
     });
     frame_tests.root_module.addOptions("build_options", build_options);
     frame_tests.root_module.addImport("c", c_mod);
+    frame_tests.root_module.addImport("wuffs", wuffs);
     frame_tests.root_module.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{ "pane_bridge.c", "transport_bridge.c" },
@@ -154,6 +158,11 @@ pub fn build(b: *std.Build) !void {
     crash_run.addArtifactArg(yam);
     const crash_step = b.step("test-crash", "Kill a session owner and recover committed mux state");
     crash_step.dependOn(&crash_run.step);
+
+    const graphics_run = b.addSystemCommand(&.{"python3"});
+    graphics_run.addFileArg(b.path("scripts/kitty-graphics.py"));
+    graphics_run.addArtifactArg(yam);
+    b.step("test-graphics", "Verify Kitty graphics through a live PTY and daemon").dependOn(&graphics_run.step);
 
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");

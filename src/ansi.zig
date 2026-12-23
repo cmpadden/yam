@@ -143,7 +143,7 @@ const Pen = struct {
     }
 };
 
-fn cursor(allocator: std.mem.Allocator, output: *Buffer, x: usize, y: usize) !void {
+pub fn cursor(allocator: std.mem.Allocator, output: *Buffer, x: usize, y: usize) !void {
     try appendFmt(allocator, output, "\x1b[{d};{d}H", .{ y + 1, x + 1 });
 }
 

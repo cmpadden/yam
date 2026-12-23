@@ -5,6 +5,21 @@ state. Each pane is emulated by libghostty. An attached client sends input and
 terminal dimensions and receives the composed terminal display. Local control
 commands talk to the daemon without replacing the attached client.
 
+## Kitty image presentation
+
+Libghostty owns each live pane's image pixels and placements. Yam projects the
+current viewport's placements into outer-terminal pixel coordinates, clips to
+pane bounds, and uses the same overlay damage rows as the cell compositor to
+hide obscured placements. Image bytes are borrowed only while building a frame;
+the attachment retains only the placements it has queued under its own Kitty
+IDs. A full redraw or new attachment rebuilds that projection. Neither image
+bytes nor cell pixel dimensions are journaled.
+
+The renderer bounds visible placements and pixels before encoding. An ANSI
+transaction can span several bounded output frames, but clipboard and render
+bytes never interleave mid-transaction. Only the terminal-facing client cleans
+up those IDs before it leaves the alternate screen, including on daemon EOF.
+
 ## Durability and recovery
 
 Client disconnects leave the daemon and its pane processes running. New sessions

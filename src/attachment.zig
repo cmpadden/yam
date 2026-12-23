@@ -1,7 +1,17 @@
 const std = @import("std");
 const output_queue = @import("output_queue.zig");
 
-pub const Size = struct { columns: u16, rows: u16 };
+const c = @import("c");
+
+pub const Size = @import("geometry.zig").Size;
+
+pub fn terminalSize(fd: c_int) !Size {
+    var value: c.winsize = undefined;
+    if (c.ioctl(fd, c.TIOCGWINSZ, &value) == -1 or value.ws_col < 3 or value.ws_row < 1) return error.InvalidTerminalSize;
+    const size: Size = .{ .columns = value.ws_col, .rows = value.ws_row };
+    const mode = c.getenv("YAM_KITTY_GRAPHICS") orelse return size;
+    return size.withGraphics(std.mem.span(mode), value.ws_xpixel, value.ws_ypixel);
+}
 
 /// One terminal client's transport and geometry. The session daemon owns at
 /// most one at a time; a reattach replaces it without recreating the Session
