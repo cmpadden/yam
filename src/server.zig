@@ -2426,12 +2426,16 @@ pub const Server = struct {
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
         try window.panes.ensureUnusedCapacity(session.allocator, 1);
-        var inherited_cwd_buf: [512]u8 = undefined;
+        var inherited_cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
         const effective_cwd: ?[*:0]const u8 = cwd orelse inherited: {
             const source_pane = window.panes.get(split_source) orelse break :inherited null;
             const source_handle = source_pane.handle orelse break :inherited null;
-            const path = source_handle.pwd(&inherited_cwd_buf) orelse break :inherited null;
-            break :inherited if (c.access(path.ptr, c.X_OK) == 0) path.ptr else null;
+            // Shell integration is optional, and its last report can be stale.
+            if (source_handle.processCwd(&inherited_cwd_buf)) |path| {
+                if (c.access(path.ptr, c.X_OK) == 0) break :inherited path.ptr;
+            }
+            const reported = source_handle.pwd(&inherited_cwd_buf) orelse break :inherited null;
+            break :inherited if (c.access(reported.ptr, c.X_OK) == 0) reported.ptr else null;
         };
         var handle = pane_mod.Handle.spawnInSession(shell, command, effective_cwd, 1, 1, self.sessionId()) catch |err| {
             self.diagnostics.spawn.record(err);
@@ -3347,6 +3351,40 @@ test "prefix split creates a pane with its own process and prefix close removes 
     try server.handleInput(&context, &.{ config.prefix, config.binding(.close_pane).keys[0] }, &effects);
     try std.testing.expect(effects.layout_changed);
     try std.testing.expectEqual(@as(usize, 1), window.paneCount());
+}
+
+fn waitForPaneCwd(handle: pane_mod.Handle, path: []const u8) !void {
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    for (0..1000) |_| {
+        if (handle.processCwd(&buf)) |cwd| {
+            if (std.mem.eql(u8, cwd, path)) return;
+        }
+        _ = c.usleep(1_000);
+    }
+    return error.PaneCwdTimeout;
+}
+
+test "prefix split inherits the focused shell cwd without an OSC report" {
+    const os = @import("builtin").os.tag;
+    if (os != .macos and os != .linux) return error.SkipZigTest;
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell);
+    defer server.deinit();
+    const window = server.session.active();
+    const source = window.panes.get(window.focused_pane.?).?.handle.?;
+    const cd = "cd /dev\n";
+    try std.testing.expectEqual(cd.len, try source.write(cd));
+    try waitForPaneCwd(source, "/dev");
+
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null, .disconnect_policy = .retain_session };
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
+    try std.testing.expect(effects.layout_changed);
+    try waitForPaneCwd(window.panes.get(window.focused_pane.?).?.handle.?, "/dev");
+
+    try std.testing.expect(try server.splitFocusedPaneWithLaunch(shell, .vertical, null, "/"));
+    try waitForPaneCwd(window.panes.get(window.focused_pane.?).?.handle.?, "/");
 }
 
 test "failed split leaves the tree unchanged and records a diagnostic" {
