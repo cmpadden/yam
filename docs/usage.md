@@ -148,7 +148,10 @@ successful `wait` means yam observed the exit and drained the PTY, **not** that
 the program succeeded: check JSON `status.exit.exited` for its exit code or
 `status.exit.signaled` for a signal. A timeout exits nonzero with
 `timed_out: true`; it does not cancel the process. An inherited PTY fd in a
-child process can delay draining after the launched program exits.
+child process can delay draining after the launched program exits. yam ends
+the original process group when the run pane closes or when its leader has
+exited and the PTY finishes draining. This does not manage processes that
+have detached into a different process group.
 
 `capture` returns JSON `text` and `truncated`: up to 200 retained terminal
 rows and the newest 32 KiB of plain text, not a stdout/stderr transcript. It reads recent

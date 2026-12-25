@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -120,7 +121,47 @@ def exercise(binary, root):
             assert len(response) > 65536
             tail = json.loads(response)
             assert tail["truncated"] and tail["text"].endswith("FINAL_OUTPUT_SENTINEL")
-        print("PASS: pane launch, wait, focus, detach, stale reference, and multi-frame capture tail")
+        # Keep the slave open after the launched leader exits. The worker
+        # ignores HUP/TERM; its private test socket must close when yam closes
+        # the pane, not just when this test finally releases the connection.
+        worker = """
+import os, signal, socket, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+read_ack, write_ack = os.pipe()
+if os.fork():
+    os.close(write_ack)
+    assert os.read(read_ack, 1) == b'1'
+    os._exit(0)
+os.close(read_ack)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    connection.connect(sys.argv[1])
+    connection.sendall(b'ready')
+    os.write(write_ack, b'1')
+    os.close(write_ack)
+    connection.recv(1)
+"""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            path = str(root / "worker.sock")
+            listener.bind(path)
+            listener.listen(1)
+            listener.settimeout(5)
+            remaining = launch(sys.executable, "-c", worker, path)
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                assert connection.recv(5, socket.MSG_WAITALL) == b"ready"
+                code, draining = wait(remaining, "400", check=False)
+                assert draining["status"]["exit"] == {"exited": 0}, draining
+                output = draining["status"]["output"]
+                # Darwin can revoke the slave on leader exit; Linux can
+                # instead keep it open until the last holder is gone.
+                assert output in ("eof", "open"), draining
+                assert bool(code) == draining["timed_out"] == (output == "open"), draining
+                yam("pane", "close", str(remaining["pane_id"]), "--session", session,
+                    "--window", str(remaining["window_id"]))
+                assert connection.recv(1) == b"", "worker survived its pane closing"
+        print("PASS: pane launch, wait, focus, detach, capture tail, and retained process-group cleanup")
     finally:
         for entry in session_ids(yam("sessions", "list", check=False).stdout):
             yam("session", "delete", entry.decode(), check=False)

@@ -81,6 +81,11 @@ typedef struct {
   int signal; // 0 if no terminating signal was observed
 } YamProcessExit;
 
+/// Observe completion without releasing the leader PID, so its process
+/// group can still be signaled while descendants hold the PTY open.
+bool yam_pane_observe_exit(YamPane *pane, YamProcessExit *out);
+/// End the observed leader's original group and reap the leader after PTY EOF.
+void yam_pane_finish_observed(YamPane *pane);
 /// Nonblocking waitpid. Reports completion at most once.
 bool yam_pane_reap(YamPane *pane, YamProcessExit *out);
 

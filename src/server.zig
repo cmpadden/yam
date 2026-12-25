@@ -793,7 +793,8 @@ pub const Server = struct {
             while (panes.next()) |entry| {
                 const handle = entry.value_ptr.handle orelse continue;
                 const live_ref = handle.live_ref orelse continue;
-                if ((scope == .retained or handle.pid() > 0) and std.mem.eql(u8, &ref.bytes, &live_ref.bytes))
+                const running = handle.pid() > 0 and (if (entry.value_ptr.run) |execution| execution.exit == null else true);
+                if ((scope == .retained or running) and std.mem.eql(u8, &ref.bytes, &live_ref.bytes))
                     return .{ .window = @intCast(index), .pane = entry.key_ptr.* };
             }
         }
@@ -1078,9 +1079,7 @@ pub const Server = struct {
         var expired = false;
         var panes = self.session.active().panes.valueIterator();
         while (panes.next()) |pane| {
-            if (pane.renderHoldDeadline()) |deadline| {
-                if (now_ms >= deadline) expired = true;
-            }
+            if (pane.expireRenderHold(now_ms)) expired = true;
         }
         return expired;
     }
@@ -1686,7 +1685,8 @@ pub const Server = struct {
             const now_ms = monotonicMilliseconds();
             if (poll_result == 0 and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
             self.expireRepeat(now_ms);
-            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) or self.expireRenderHolds(now_ms) };
+            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) };
+            if (self.expireRenderHolds(now_ms)) effects.redraw = true;
 
             self.serviceListener(listener, poll_set);
             // Observe ready pane mode changes before routing a framed paste.
@@ -1933,6 +1933,7 @@ pub const Server = struct {
                 .eof, .failed => if (pane.run) |*execution| {
                     execution.output = if (drained == .eof) .eof else .failed;
                     pane.discardInput();
+                    pane.render_hold = .off;
                     handle.closePty();
                     if (active or (previous != null and previous.? != handle.programStatus().activity())) redraw = true;
                 },
@@ -2003,12 +2004,20 @@ pub const Server = struct {
                 while (iterator.next()) |entry| {
                     const pane = entry.value_ptr;
                     const handle = pane.handle orelse continue;
-                    const outcome = handle.reap() orelse continue;
                     if (pane.run) |*execution| {
-                        execution.exit = outcome;
-                        pane.discardInput();
-                        effects.redraw = true;
-                    } else try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                        // Hold the exited leader's PID while workers still
+                        // own the slave. Closing the pane can then signal
+                        // the original group, never a recycled numeric PID.
+                        if (execution.exit == null) {
+                            execution.exit = handle.observeExit() orelse continue;
+                            pane.discardInput();
+                            effects.redraw = true;
+                        }
+                        // Some systems revoke the slave at leader exit even
+                        // when another group member has it open. End the group
+                        // before reaping the leader, including on that path.
+                        if (execution.output != .open and handle.pid() > 0) handle.finishObserved();
+                    } else if (handle.reap() != null) try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
                 }
             }
         }

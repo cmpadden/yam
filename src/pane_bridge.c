@@ -767,6 +767,32 @@ ssize_t yam_pane_drain(YamPane *pane) {
   return count;
 }
 
+bool yam_pane_observe_exit(YamPane *pane, YamProcessExit *out) {
+  if (!pane || pane->child <= 0 || !out) return false;
+  siginfo_t info = {0};
+  int result;
+  do { result = waitid(P_PID, (id_t)pane->child, &info, WEXITED | WNOHANG | WNOWAIT); }
+  while (result == -1 && errno == EINTR);
+  if (result == -1) {
+    if (errno != ECHILD) return false;
+    pane->child = 0;
+  } else if (info.si_pid == 0) return false;
+
+  *out = (YamProcessExit){.code = -1, .signal = 0};
+  if (result == 0) {
+    if (info.si_code == CLD_EXITED) out->code = info.si_status;
+    else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)
+      out->signal = info.si_status;
+  }
+  clear_transient_status(pane);
+  return true;
+}
+
+void yam_pane_finish_observed(YamPane *pane) {
+  // waitid(WNOWAIT) left the leader waitable; its PID/PGID is still ours.
+  terminate_and_reap(pane);
+}
+
 bool yam_pane_reap(YamPane *pane, YamProcessExit *out) {
   if (!pane || pane->child <= 0 || !out) return false;
   int status;
