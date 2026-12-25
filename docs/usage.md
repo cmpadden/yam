@@ -43,6 +43,19 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 | `d` | Detach, leaving the session running. |
 | `Ctrl-a` | Send a literal `Ctrl-a` to the pane. |
 
+### Program activity
+
+The sidebar (`Ctrl-a t`) and window picker (`Ctrl-a w`) mark windows with
+reported activity, even when the pane reporting it is not focused. From highest
+to lowest priority: `!` needs input, `x` failed, `+` has a result ready, `~` is
+working. No mark means no report or idle. The marks don't take focus, and a
+result-ready mark does not imply a successful command exit.
+
+Programs such as interactive Pi report activity through OSC 7501 without a yam
+plugin. `Ctrl-a ?` shows details for the focused pane, including the program
+name when reported. yam displays one root report per pane and does not infer
+activity from screen text. Closing the pane removes its report.
+
 ### Copy mode
 
 | Key | Action |

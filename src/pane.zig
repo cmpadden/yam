@@ -22,6 +22,19 @@ pub const SearchSummary = struct {
     selected_index: ?usize = null,
 };
 
+/// Window lists show the highest-priority activity from any of their panes.
+pub const Activity = enum {
+    none,
+    working,
+    done,
+    failed,
+    blocked,
+
+    pub fn summarize(a: Activity, b: Activity) Activity {
+        return @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
+    }
+};
+
 pub const ProgramStatus = struct {
     pub const State = enum(u8) { idle = 0, working = 1, done = 2, blocked = 3, err = 4 };
     pub const Kind = enum(u8) { none = 0, permission = 1, question = 2, auth = 3 };
@@ -41,6 +54,17 @@ pub const ProgramStatus = struct {
 
     pub fn messageSlice(self: *const ProgramStatus) []const u8 {
         return self.message[0..self.message_len];
+    }
+
+    pub fn activity(self: ProgramStatus) Activity {
+        if (!self.active) return .none;
+        return switch (self.state) {
+            .idle => .none,
+            .working => .working,
+            .done => .done,
+            .err => .failed,
+            .blocked => .blocked,
+        };
     }
 
     pub fn stateLabel(self: ProgramStatus) []const u8 {

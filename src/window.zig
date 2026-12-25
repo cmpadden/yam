@@ -217,6 +217,17 @@ pub const Window = struct {
         return new_pane;
     }
 
+    pub fn activity(self: *const Window) pane_bridge.Activity {
+        var result: pane_bridge.Activity = .none;
+        var panes = self.panes.valueIterator();
+        while (panes.next()) |pane| {
+            const handle = pane.handle orelse continue;
+            result = result.summarize(handle.programStatus().activity());
+            if (result == .blocked) break;
+        }
+        return result;
+    }
+
     pub fn attachHandle(self: *Window, pane: PaneId, handle: pane_bridge.Handle) !void {
         const entry = self.panes.getPtr(pane) orelse return error.PaneNotFound;
         if (entry.handle != null) return error.HandleAlreadyAttached;
