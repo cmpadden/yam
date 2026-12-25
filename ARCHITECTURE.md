@@ -22,6 +22,17 @@ machines. To attach to a session on another computer, connect to that host with
 SSH and run `yam attach` there. SSH carries the terminal input and output, not
 the yam socket protocol.
 
+## Terminal appearance
+
+On socket attach, yam asks the outer terminal for its default foreground and
+background and subscribes to light/dark changes. Outer replies are consumed
+before key dispatch, but never inside bracketed paste. On a change, yam asks
+for fresh colors and installs them as libghostty defaults before notifying
+subscribed panes. Pane-local color overrides still take precedence. The last
+known defaults stay available to running panes while detached and are replaced
+when the next client is probed. No appearance data is journaled, and the outer
+ANSI palette is not inherited.
+
 ## Kitty image presentation
 
 Experimental Kitty graphics auto-enable on Kitty and Ghostty when the TTY

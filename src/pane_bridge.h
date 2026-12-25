@@ -56,6 +56,8 @@ pid_t yam_pane_pid(const YamPane *pane);
 /// or zero if the path is unavailable or does not fit.
 size_t yam_pane_process_cwd(const YamPane *pane, char *buf, size_t cap);
 void *yam_pane_terminal(const YamPane *pane);
+bool yam_pane_color_scheme(const YamPane *pane, bool *dark);
+void yam_pane_set_outer_scheme(YamPane *pane, bool known, bool dark);
 bool yam_pane_render_held(const YamPane *pane);
 
 /// Edge-triggered and latest terminal effects captured from libghostty
