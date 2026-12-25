@@ -1,5 +1,6 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
+const bracketed_paste = @import("bracketed_paste.zig");
 const server_mod = @import("server.zig");
 
 const c = @import("c");
@@ -27,11 +28,11 @@ pub fn run(shell: [*:0]const u8) !void {
     c.cfmakeraw(&raw);
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
-    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J");
+    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
+    defer writeAll(stdout_fd, bracketed_paste.disable ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
     if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
     defer _ = c.fcntl(stdout_fd, c.F_SETFL, stdout_flags);
-    defer writeAll(stdout_fd, "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
 
     try runSession(shell, .{
         .attachment = .{

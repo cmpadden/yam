@@ -1,5 +1,6 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
+const bracketed_paste = @import("bracketed_paste.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
@@ -8,6 +9,7 @@ const c = @import("c");
 const stdin_fd = 0;
 const stdout_fd = 1;
 const max_pending_output_bytes = protocol.max_payload_bytes;
+const input_read_bytes = 4096;
 
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
@@ -150,8 +152,8 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     c.cfmakeraw(&raw);
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
-    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J");
-    defer writeAll(stdout_fd, "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
+    defer writeAll(stdout_fd, bracketed_paste.disable ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
 
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
@@ -186,7 +188,11 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
         fds[0] = .{ .fd = resize_fd, .events = c.POLLIN, .revents = 0 };
         var count: usize = 1;
         const input_index = count;
-        fds[count] = .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 };
+        // A paste can fill the socket queue faster than the daemon drains it.
+        // Wait for space rather than disconnecting mid-paste; reserve a resize frame.
+        const input_frame_space = input_read_bytes + 2 * protocol.Header.bytes_len + @sizeOf(protocol.Resize);
+        const input_fd: c_int = if (transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
+        fds[count] = .{ .fd = input_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
         const socket_index = count;
         const socket_read: c_short = if (output_blocked) 0 else c.POLLIN;
@@ -224,7 +230,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             }
         };
         if ((fds[input_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-            var input: [4096]u8 = undefined;
+            var input: [input_read_bytes]u8 = undefined;
             const read = c.read(stdin_fd, &input, input.len);
             if (read <= 0) break;
             // Prefix and modal bindings belong to the server so configured

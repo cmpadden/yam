@@ -519,14 +519,18 @@ pub const Handle = struct {
         };
     }
 
+    pub fn bracketedPaste(self: Handle) bool {
+        var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_BRACKETED_PASTE, .value = false };
+        _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
+        return mode.value;
+    }
+
     /// Encode paste text according to this pane's active bracketed paste mode
     /// (DEC mode 2004), sanitizing unsafe control bytes and translating
     /// newlines when unbracketed. The caller queues the returned bytes through
     /// yam's nonblocking PTY writer.
     pub fn encodePaste(self: Handle, allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
-        var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_BRACKETED_PASTE, .value = false };
-        _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
-        return encodePasteBytes(allocator, bytes, mode.value);
+        return encodePasteBytes(allocator, bytes, self.bracketedPaste());
     }
 
     pub fn pasteIsSafe(bytes: []const u8) bool {

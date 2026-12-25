@@ -1,6 +1,7 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
 const ansi = @import("ansi.zig");
+const bracketed_paste = @import("bracketed_paste.zig");
 const compositor = @import("compositor.zig");
 const config_mod = @import("config.zig");
 const frame = @import("frame.zig");
@@ -51,6 +52,8 @@ pub const Presentation = struct {
     damage: frame.Damage,
     overlay_damage: frame.Damage,
     title: ?ansi.Title = null,
+    /// Last paste mode queued for this attachment, derived from the focused pane.
+    bracketed_paste_enabled: bool = false,
     frame_dirty: bool = false,
     /// A structural layout change must not fall back to a damaged update when
     /// an earlier output transaction delays its presentation.
@@ -355,6 +358,8 @@ pub const Server = struct {
     lifecycle_callback: ?*const fn (*anyopaque, *const Server) bool = null,
     lifecycle_retry_callback: ?*const fn (*anyopaque, *const Server) void = null,
     presentation: Presentation,
+    terminal_input: bracketed_paste.Decoder = .{},
+    paste_target: ?PollTarget = null,
     ui: UiState = .{},
     /// The daemon loop's lifecycle and render cadence survive attachment
     /// replacement. Runtime supplies terminal setup only.
@@ -435,6 +440,7 @@ pub const Server = struct {
         self.poll_targets.deinit(self.allocator);
         self.active_received.deinit(self.allocator);
         self.closed_panes.deinit(self.allocator);
+        self.terminal_input.deinit(self.allocator);
         self.presentation.deinit(self.allocator);
         self.session.deinit();
         self.* = undefined;
@@ -469,6 +475,9 @@ pub const Server = struct {
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
         self.attachment.detach(&self.presentation.output);
+        self.terminal_input.reset();
+        self.paste_target = null;
+        self.presentation.bracketed_paste_enabled = false;
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
         try self.session.record(.client_detached, .{}, .none);
@@ -974,6 +983,7 @@ pub const Server = struct {
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.notification_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
+        if (self.terminal_input.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
         if (self.session.windows[self.session.active_window]) |*window| {
             var panes = window.panes.valueIterator();
             while (panes.next()) |pane| {
@@ -1494,6 +1504,10 @@ pub const Server = struct {
         } else if (if (overlay) |value| value.hidesCursor() else false) {
             try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
         } else try queueCursor(self.allocator, &self.session, &self.presentation.render_bytes);
+        const enable_paste = self.bracketedPasteTarget(monotonicMilliseconds()) != null;
+        if (enable_paste != self.presentation.bracketed_paste_enabled) {
+            try self.presentation.render_bytes.appendSlice(self.allocator, if (enable_paste) bracketed_paste.enable else bracketed_paste.disable);
+        }
         try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026l");
         if (self.ui.pending_bell) {
             try self.presentation.render_bytes.append(self.allocator, 0x07);
@@ -1509,6 +1523,7 @@ pub const Server = struct {
             try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
             self.presentation.render_bytes.clearRetainingCapacity();
         }
+        self.presentation.bracketed_paste_enabled = enable_paste;
         try self.presentation.presented.copyDamagedFrom(&self.presentation.desired, &self.presentation.damage);
     }
 
@@ -1571,6 +1586,8 @@ pub const Server = struct {
             var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) or self.expireRenderHolds(now_ms) };
 
             self.serviceListener(listener, poll_set);
+            // Observe ready pane mode changes before routing a framed paste.
+            if (self.drainPanes(now_ms)) effects.redraw = true;
 
             if (poll_set.attachment.input) |input_index| {
                 // A single kernel read can contain several frames. Continue
@@ -1594,13 +1611,15 @@ pub const Server = struct {
                         }
                         break :input raw_input[0..@intCast(count)];
                     };
-                    try self.handleInput(&context, input, &effects);
+                    try self.handleTerminalInput(&context, input, now_ms, &effects);
                     // Prefix detach clears the active receive buffer as part
                     // of closing the socket, so only consume a still-live
                     // input envelope.
                     if (socket_input) |bytes| if (self.socket_client != null) self.consumeSocketInput(bytes);
                 }
             }
+
+            if (self.terminal_input.expireKeys(now_ms)) |keys| try self.handleInput(&context, keys, &effects);
 
             // Input can detach the client, so output readiness from the same
             // poll snapshot is handled afterward and only for a still-current
@@ -1617,7 +1636,6 @@ pub const Server = struct {
                 }
             }
 
-            if (self.drainPanes(now_ms)) effects.redraw = true;
             if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
             if (try self.reapExitedPanes()) effects.layout_changed = true;
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
@@ -1652,7 +1670,8 @@ pub const Server = struct {
             // A detached daemon keeps draining PTYs but has no outer terminal to
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
-            self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or effects.redraw);
+            const paste_mode_changed = self.presentation.bracketed_paste_enabled != (self.bracketedPasteTarget(now_ms) != null);
+            self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or effects.redraw or paste_mode_changed);
             // A completed socket frame makes room for exactly one following
             // chunk before considering a newer semantic presentation.
             try self.queueOutputChunk();
@@ -1981,6 +2000,67 @@ pub const Server = struct {
         if (self.session.openCount() == 0) return .{ .window_id = self.session.active_window, .pane_id = std.math.maxInt(layout.PaneId) };
         const window = self.session.active();
         return .{ .window_id = self.session.active_window, .pane_id = window.focused_pane orelse std.math.maxInt(layout.PaneId) };
+    }
+
+    fn bracketedPasteTarget(self: *const Server, now_ms: u64) ?PollTarget {
+        const ui = &self.ui;
+        if (ui.scrolling or ui.renaming or ui.picker != null or ui.session_details or
+            ui.labelsActive(now_ms) or ui.prefix_pending or ui.repeatActive(now_ms)) return null;
+        const window = &(self.session.windows[self.session.active_window] orelse return null);
+        const id = window.focused_pane orelse return null;
+        const handle = (window.panes.get(id) orelse return null).handle orelse return null;
+        return if (handle.bracketedPaste()) .{ .window = self.session.active_window, .pane = id } else null;
+    }
+
+    fn handleTerminalInput(self: *Server, context: *const InputContext, bytes: []const u8, now_ms: u64, effects: *InputEffects) !void {
+        var input = bytes;
+        const max_paste_bytes = window_mod.Pane.max_input_bytes - bracketed_paste.frame_bytes;
+        while (try self.terminal_input.next(self.allocator, max_paste_bytes, &input, now_ms)) |event| {
+            switch (event) {
+                .keys => |keys| try self.handleInput(context, keys, effects),
+                .begin => {
+                    self.paste_target = self.bracketedPasteTarget(now_ms);
+                    self.ui.prefix_pending = false;
+                },
+                .paste => |text| {
+                    const target = self.paste_target;
+                    self.paste_target = null;
+                    // Terminal output is asynchronous. Never turn a paste the
+                    // outer terminal trusted into unframed input if focus or
+                    // the pane's mode changed before delivery.
+                    if (target != null and std.meta.eql(target, self.bracketedPasteTarget(now_ms))) {
+                        try self.pasteFocused(text, now_ms, effects);
+                    } else {
+                        self.pasteNotice("Bracketed paste no longer available in this pane", now_ms, effects);
+                    }
+                },
+                .discarded => {
+                    self.paste_target = null;
+                    self.pasteNotice("Incomplete or oversized terminal paste discarded", now_ms, effects);
+                },
+            }
+            if (self.shouldStop() or !self.attachment.attached()) break;
+        }
+    }
+
+    fn pasteFocused(self: *Server, text: []const u8, now_ms: u64, effects: *InputEffects) !void {
+        const window = self.session.active();
+        const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+        const handle = pane.handle orelse return;
+        const encoded = try handle.encodePaste(self.allocator, text);
+        defer self.allocator.free(encoded);
+        writeFocused(&self.session, encoded) catch |err| switch (err) {
+            // Don't send a partial paste or terminate the session for a full queue.
+            error.PaneInputBackpressure => self.pasteNotice("Paste exceeds available pane input space", now_ms, effects),
+            else => return err,
+        };
+    }
+
+    fn pasteNotice(self: *Server, message: []const u8, now_ms: u64, effects: *InputEffects) void {
+        @memcpy(self.ui.notification_buffer[0..message.len], message);
+        self.ui.notification_len = message.len;
+        self.ui.notification_until_ms = now_ms + 3_000;
+        effects.redraw = true;
     }
 
     /// Dispatches one client read. Stops early when the client detached or the
@@ -2461,23 +2541,7 @@ pub const Server = struct {
             ui.scrolling = true;
             effects.redraw = true;
         } else if (config.matches(.paste, byte)) {
-            const window = session.active();
-            if (window.panes.get(window.focused_pane orelse return)) |pane| {
-                const encoded = if (pane.handle) |handle| try handle.encodePaste(self.allocator, session.paste_buffer.items) else null;
-                defer if (encoded) |bytes| self.allocator.free(bytes);
-                writeFocused(session, encoded orelse session.paste_buffer.items) catch |err| switch (err) {
-                    error.PaneInputBackpressure => {
-                        // Never send a partial paste (including its bracketed
-                        // paste markers) or terminate the session for a full queue.
-                        const message = "Paste exceeds available pane input space";
-                        @memcpy(ui.notification_buffer[0..message.len], message);
-                        ui.notification_len = message.len;
-                        ui.notification_until_ms = now_ms + 3_000;
-                        effects.redraw = true;
-                    },
-                    else => return err,
-                };
-            }
+            try self.pasteFocused(session.paste_buffer.items, now_ms, effects);
         } else if (config.spawnBinding(byte)) |binding| {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
@@ -3516,6 +3580,43 @@ test "oversized paste is rejected without changing the yank buffer or queueing p
     try std.testing.expectEqualSlices(u8, text, server.session.paste_buffer.items);
     const window = server.session.active();
     try std.testing.expect(!window.panes.get(window.focused_pane.?).?.inputPending());
+}
+
+test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const options = Server.RenderOptions.fromConfig(&config, false);
+    const window = server.session.active();
+    const handle = window.panes.get(window.focused_pane.?).?.handle.?;
+    const terminal = handle.terminal();
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
+    try server.render(options);
+    try std.testing.expect(server.presentation.bracketed_paste_enabled);
+    try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, bracketed_paste.enable) != null);
+
+    const before = server.session.journal.events.items.len;
+    var effects: Server.InputEffects = .{};
+    try server.handleTerminalInput(&context, "\x1b[20", 1, &effects);
+    try server.handleTerminalInput(&context, "0~line 1\n\x01cline 2\x1b[2", 2, &effects);
+    try std.testing.expectEqual(before, server.session.journal.events.items.len);
+    try server.handleTerminalInput(&context, "01~", 3, &effects);
+    const events = server.session.journal.events.items[before..];
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
+    try std.testing.expectEqual("line 1\n\x01cline 2".len + bracketed_paste.frame_bytes, events[0].detail.bytes);
+    try std.testing.expect(!effects.layout_changed);
+
+    try server.handleTerminalInput(&context, "\x1b[200~line 1\n", 4, &effects);
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.disable.ptr, bracketed_paste.disable.len);
+    try server.render(options);
+    try std.testing.expect(!server.presentation.bracketed_paste_enabled);
+    try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, bracketed_paste.disable) != null);
+    try server.handleTerminalInput(&context, "line 2\n\x1b[201~", 5, &effects);
+    try std.testing.expectEqual(before + 1, server.session.journal.events.items.len);
+    try std.testing.expect(effects.redraw);
 }
 
 test "shrinking the terminal keeps copy mode cursor motions in bounds" {
