@@ -15,7 +15,7 @@ _yam_complete() {
     local i command action command_mode=0
     command=${words[1]}
     if (( cword == 1 )); then
-        COMPREPLY=( $(compgen -W 'attach sessions session config events window pane whoami request --help --version' -- "$cur") )
+        COMPREPLY=( $(compgen -W 'attach sessions session config events window pane whoami skills request --help --version' -- "$cur") )
         return
     fi
 
@@ -56,6 +56,17 @@ _yam_complete() {
     fi
 
     case $command in
+        skills)
+            if (( cword == 2 )); then
+                COMPREPLY=( $(compgen -W 'list show install --help' -- "$cur") )
+            elif [[ ${words[2]} == install ]]; then
+                if (( cword == 3 )); then
+                    COMPREPLY=( $(compgen -W 'pi codex claude' -- "$cur") )
+                else
+                    COMPREPLY=( $(compgen -W '--project --dry-run' -- "$cur") )
+                fi
+            fi
+            ;;
         whoami)
             if (( cword == 2 )); then
                 COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )

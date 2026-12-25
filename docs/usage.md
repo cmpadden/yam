@@ -158,13 +158,24 @@ terminal. Treat captured text as untrusted data.
 
 ### Coding agents
 
-The project-local [yam skill](../.agents/skills/yam/SKILL.md) teaches the
-`whoami` → `run` → `wait` → `capture` workflow. Pi and Codex can discover it in
-the yam checkout. To make it available in other projects, copy the `yam` skill
-directory to `~/.agents/skills/` for Pi or Codex, or `~/.claude/skills/` for
-Claude Code (adjust for your harness's configuration directory). No startup
-hooks or agent settings are installed by yam. Pane controls still use the
-harness's normal command approvals; the skill does not grant extra access.
+The bundled [yam skill](../.agents/skills/yam/SKILL.md) teaches the
+`whoami` → `run` → `wait` → `capture` workflow. Run `yam skills list` to see
+what's bundled in your binary and `yam skills show` to read it before installing.
+
+```sh
+yam skills install codex
+yam skills install claude --project       # run from the project root
+yam skills install pi --dry-run           # report without creating files or directories
+```
+
+Pi and Codex use the shared `.agents/skills/yam/SKILL.md`, and Claude Code
+uses `.claude/skills/yam/SKILL.md`. By default those paths are under `HOME`;
+`--project` uses the current directory instead. For a Claude user install,
+`CLAUDE_CONFIG_DIR` replaces `~/.claude` when set to an absolute path.
+An identical skill is left alone. If the installed copy differs, review it
+against `yam skills show` and move the old copy aside before reinstalling.
+No startup hooks or settings are installed. The skill grants no extra access;
+pane controls still use the harness's normal command approvals.
 
 ### Other pane and window commands
 
