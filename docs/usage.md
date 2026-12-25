@@ -16,6 +16,11 @@ You can't create or attach a session from inside a yam pane. Detach first or
 use another terminal. Control commands such as `yam sessions list` and
 `yam pane list` still work from inside a pane.
 
+Closing your terminal detaches its client; yam keeps the session and its pane
+processes running. Use `yam attach` from the next terminal. If you set
+`XDG_RUNTIME_DIR`, keep it the same across terminals so they can find the same
+live sessions. Changes to `TMPDIR` do not affect live session discovery.
+
 If you see a version notice on attach, the running session daemon has a
 different build (or does not report a version). Installing a new binary does
 not upgrade an already-running daemon. See [recovery](../ARCHITECTURE.md#durability-and-recovery)
