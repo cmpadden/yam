@@ -26,6 +26,33 @@ different build (or does not report a version). Installing a new binary does
 not upgrade an already-running daemon. See [recovery](../ARCHITECTURE.md#durability-and-recovery)
 for what happens when the daemon itself stops.
 
+### Upgrading from 0.2.0
+
+0.3.0 cannot attach to a running 0.2.0 daemon. Before installing, keep a
+copy of the 0.2.0 binary (for example, as `yam-0.2.0`). To keep existing
+pane processes running, use that binary with the original `XDG_RUNTIME_DIR`
+(or `TMPDIR` if `XDG_RUNTIME_DIR` was unset) to reattach. You can start new
+0.3.0 sessions without stopping the old ones.
+
+To move a workspace to 0.3.0:
+
+1. With the old binary, note the session ID from `yam-0.2.0 sessions list`.
+   Save work in the panes, save the layout (`Ctrl-a` then `Shift-s` by
+   default), and detach. Detaching alone does not stop the daemon.
+2. Stop that session's old daemon when you no longer need its running
+   processes. If stopping it manually, send `SIGTERM` only to the verified
+   daemon PID. The `pid=` field is in `<session-id>.meta` under
+   `$XDG_RUNTIME_DIR/yam` or `${TMPDIR:-/tmp}/yam-$(id -u)` for 0.2.0.
+   Don't use `yam session delete`: it also deletes the saved workspace.
+3. With the same home directory, run `yam attach <session-id>` using 0.3.0.
+   This recovers the saved layout with fresh shells, not the old processes
+   or scrollback. Keep using your existing config; no config migration is
+   required.
+
+If a custom `TMPDIR` hid the old daemon from 0.3.0, attach may say the session
+is already live instead of reporting that it rejected the attach request.
+Use the old binary with the original environment until the daemon is stopped.
+
 ## Default bindings
 
 The default prefix is `Ctrl-a`. Press it, release it, then press the key below.

@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Added
+
+- Run commands in a visible split without stealing focus. Use `yam whoami --json` to identify the calling pane, `yam pane run` to launch, `yam pane wait` to get the exit status, and `yam pane capture` to read recent terminal text. Install the bundled workflow with `yam skills install <pi|codex|claude>`.
+- Zoom the focused pane with `Ctrl-a z`. The sidebar and window picker now show activity reported by pane programs, including when a program needs input.
+- Display experimental inline Kitty images, enabled automatically on Kitty and Ghostty when the terminal reports pixel dimensions. Animation and file or shared-memory transfers are not supported.
+- Inherit the attached terminal's default foreground and background and follow light/dark changes. Pane-local overrides still take precedence; the ANSI palette is not inherited.
+- Install the latest release from the README on Apple Silicon macOS and x86-64 Linux.
+
+### Changed
+
+- **Upgrading from 0.2.0:** The interactive attach protocol changed. Keep the 0.2.0 binary to reconnect to its live sessions. Once an old daemon has stopped, use 0.3.0 to attach to its saved workspace with fresh shells. See the [upgrade guide](docs/usage.md#upgrading-from-020) before replacing your binary.
+- Temporary pane labels are reverse-video keycaps. Set `pane-label-position` to center them or move them to a corner.
+
+### Fixed
+
+- Find live sessions after a terminal restart even if `TMPDIR` changes. An explicit `XDG_RUNTIME_DIR` still needs to match across terminals.
+- Redraw idle clients on terminal resize. Fix whole-line yanks, copy cursor placement after resize, and slow clipboard transfers. Paste from yam's buffer now follows the focused application's bracketed paste mode.
+- Keep pane program activity tied to the root report and clear it when the pane closes.
+
 ## [0.2.0] - 2026-12-23
 
 `v0.1.0` was tagged but not published. If you're upgrading from `v0.0.6`, see the [0.1.0 notes](https://github.com/cmpadden/yam/blob/v0.2.0/CHANGELOG.md#010---2026-12-14) as well.
