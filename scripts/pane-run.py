@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
 """Exercise launch, wait, and capture against an isolated live yam daemon."""
 import fcntl
 import json
 import os
-from pathlib import Path
 import pty
 import re
 import select
@@ -16,6 +14,7 @@ import sys
 import tempfile
 import termios
 import time
+from pathlib import Path
 
 
 def session_ids(output):
@@ -44,7 +43,7 @@ def exercise(binary, root):
 
     def yam(*args, context=env, data=None, check=True):
         result = subprocess.run([binary, *args], env=context, cwd=root,
-                                input=data, capture_output=True, timeout=10)
+                                input=data, capture_output=True, timeout=10, check=False)
         if check and result.returncode:
             raise AssertionError((args, result.stdout, result.stderr))
         return result

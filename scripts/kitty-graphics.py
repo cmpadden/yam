@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
 """PTY/daemon round-trip of a Kitty upload larger than an output frame."""
 import base64
 import fcntl
 import os
-from pathlib import Path
 import re
 import select
 import signal
@@ -13,7 +11,7 @@ import sys
 import tempfile
 import termios
 import time
-
+from pathlib import Path
 
 yam = str(Path(sys.argv[1]).resolve())
 color = b"\x12\x34\x56\xff"

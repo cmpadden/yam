@@ -1,16 +1,15 @@
-#!/usr/bin/env python3
 """Real process death at torn/flushed/published boundaries and live PTY retry."""
-import os
 import fcntl
-import struct
-import termios
-from pathlib import Path
+import os
 import select
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
+from pathlib import Path
 
 fixture, yam = (str(Path(value).resolve()) for value in sys.argv[1:3])
 
@@ -49,7 +48,7 @@ def wait_stopped(process):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)],
-                               capture_output=True, text=True, timeout=5).stdout
+                               capture_output=True, text=True, timeout=5, check=False).stdout
         if "T" in state:
             return
         if process.poll() is not None:
@@ -60,7 +59,7 @@ def wait_stopped(process):
 
 def command(env, *arguments):
     result = subprocess.run([yam, *arguments], env=env, capture_output=True,
-                            text=True, timeout=15)
+                            text=True, timeout=15, check=False)
     if result.returncode:
         raise subprocess.CalledProcessError(result.returncode, result.args,
                                             output=result.stdout, stderr=result.stderr)
@@ -186,7 +185,7 @@ def expect_terminal_error(env, message, *arguments):
     master, slave = os.openpty()
     try:
         result = subprocess.run([yam, *arguments], env=env, stdin=slave,
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=5, check=False)
         assert result.returncode == 1 and message in result.stderr, (arguments, result.stderr)
     finally:
         os.close(slave)
@@ -236,7 +235,7 @@ with tempfile.TemporaryDirectory(prefix="yam-live-", dir="/tmp") as directory:
         original_metadata = metadata.read_bytes()
         metadata.unlink()
         rejected = subprocess.run([yam, "session", "delete", session_id], env=env,
-                                  capture_output=True, text=True, timeout=15)
+                                  capture_output=True, text=True, timeout=15, check=False)
         assert rejected.returncode != 0 and "already live" in rejected.stderr
         assert (Path(directory) / ".yam" / "sessions" / session_id / "events.log").exists()
         metadata.write_bytes(original_metadata)
@@ -339,4 +338,4 @@ with tempfile.TemporaryDirectory(prefix="yam-quit-", dir="/tmp") as directory:
         print("session CLI: reattach to live daemon after terminal hangup and TMPDIR change passed")
     finally:
         subprocess.run([yam, "session", "delete", session], env=old_env,
-                       capture_output=True, timeout=15)
+                       capture_output=True, timeout=15, check=False)

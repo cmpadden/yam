@@ -2,6 +2,29 @@ const std = @import("std");
 const translate_c = @import("translate_c");
 const package_version = @import("build.zig.zon").version;
 
+fn wuffsDeclarations(b: *std.Build, ghostty: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) !*std.Build.Module {
+    const wuffs = ghostty.import_table.get("wuffs") orelse return error.MissingGhosttyWuffs;
+    const translated = wuffs.import_table.get("wuffs_c") orelse return error.MissingGhosttyWuffs;
+    // Use the same Zig wrapper and generated declarations. Only libghostty's
+    // archive supplies the C implementation; importing its build module as-is
+    // would also compile that C implementation into the executable.
+    const declarations = b.createModule(.{
+        .root_source_file = translated.root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    for (translated.import_table.keys(), translated.import_table.values()) |name, dependency| {
+        declarations.addImport(name, dependency);
+    }
+    const wrapper = b.createModule(.{
+        .root_source_file = wuffs.root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    wrapper.addImport("wuffs_c", declarations);
+    return wrapper;
+}
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -14,8 +37,7 @@ pub fn build(b: *std.Build) !void {
         .@"vt-features" = "-glyph_protocol,-color",
     });
     const ghostty_vt = ghostty.artifact("ghostty-vt-static");
-    // Reuse the exact Wuffs module already linked by libghostty-vt.
-    const wuffs = ghostty_vt.root_module.import_table.get("wuffs") orelse return error.MissingGhosttyWuffs;
+    const wuffs = try wuffsDeclarations(b, ghostty_vt.root_module, target, optimize);
 
     const yam_c_source =
         \\#undef _FORTIFY_SOURCE
