@@ -25,6 +25,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn run(init: std.process.Init) !void {
+    try @import("png.zig").install();
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
     const name = args.next() orelse return createSession(init, null);

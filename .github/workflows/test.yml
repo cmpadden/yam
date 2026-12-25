@@ -49,7 +49,7 @@ jobs:
 
       - name: Run complete test suite
         timeout-minutes: 10
-        run: nix develop --command zig build test test-crash --summary all
+        run: nix develop --command zig build test test-crash test-graphics --summary all
 
       - name: Run deterministic simulation suite
         timeout-minutes: 10
@@ -85,4 +85,4 @@ jobs:
 
       - name: Run complete test suite
         timeout-minutes: 10
-        run: nix develop --command zig build test test-crash --summary all
+        run: nix develop --command zig build test test-crash test-graphics --summary all

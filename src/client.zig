@@ -137,7 +137,9 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
 
-    var size = try terminalSize(stdin_fd);
+    const graphics_mode = attachment.graphicsMode();
+    var size = try attachment.terminalSize(stdin_fd, graphics_mode);
+    var graphics_used = size.cell_width != 0;
     var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(std.heap.c_allocator);
     try sendAttach(&outgoing, size);
@@ -153,7 +155,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
-    defer writeAll(stdout_fd, bracketed_paste.disable ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+    defer {
+        if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
+        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+    }
     if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
 
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
@@ -171,18 +176,18 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     while (true) {
         var notifications: [256]u8 = undefined;
         const resize_notified = c.read(resize_fd, &notifications, notifications.len) > 0;
-        if (terminalSize(stdin_fd)) |current_size| {
+        if (attachment.terminalSize(stdin_fd, graphics_mode)) |current_size| {
             // Even if a rapid shrink/grow ends at the original dimensions,
             // the outer terminal may no longer match the daemon's diff base.
             if (resize_notified or !std.meta.eql(current_size, size)) {
                 try sendResize(&outgoing, current_size);
+                graphics_used = graphics_used or current_size.cell_width != 0;
                 size = current_size;
             }
         } else |_| {} // Transient invalid geometry during a drag; retry on notification.
 
-        // A complete frame that cannot fit stays buffered. Stop reading the
-        // socket until stdout makes room; otherwise a slow terminal can cut
-        // an OSC 52 write in half and disconnect the client.
+        // Leave a complete frame buffered until stdout makes room. Reading
+        // ahead could cut a large clipboard or graphics transaction in half.
         const output_blocked = try stageTerminalOutput(std.heap.c_allocator, &received, &pending_output, &output_start);
         var fds: [4]c.pollfd = undefined;
         fds[0] = .{ .fd = resize_fd, .events = c.POLLIN, .revents = 0 };
@@ -317,12 +322,12 @@ fn showAttachNotice(text: []const u8, columns: u16, socket_fd: c_int) !void {
 }
 
 fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
-    var attach = protocol.Attach.init(size.columns, size.rows);
+    var attach = protocol.Attach.fromSize(size);
     try outgoing.enqueue(std.heap.c_allocator, .attach, std.mem.asBytes(&attach));
 }
 
 fn sendResize(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
-    var resize = protocol.Resize{ .columns_le = size.columns, .rows_le = size.rows };
+    var resize = protocol.Resize.fromSize(size);
     try outgoing.enqueue(std.heap.c_allocator, .resize, std.mem.asBytes(&resize));
 }
 
@@ -344,12 +349,6 @@ fn awaitAccepted(connection: *transport.Connection, received: *std.ArrayListUnma
     const message = try protocol.decode(received) orelse return error.IncompleteHandshake;
     if (message.tag != .accepted or message.payload.len != 0) return error.AttachRejected;
     protocol.consume(received, message);
-}
-
-fn terminalSize(fd: c_int) !attachment.Size {
-    var value: c.winsize = undefined;
-    if (c.ioctl(fd, c.TIOCGWINSZ, &value) == -1 or value.ws_col < 3 or value.ws_row < 1) return error.InvalidTerminalSize;
-    return .{ .columns = value.ws_col, .rows = value.ws_row };
 }
 
 fn writeAll(fd: c_int, bytes: []const u8) !void {

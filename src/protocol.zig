@@ -1,9 +1,10 @@
 const std = @import("std");
+const Size = @import("geometry.zig").Size;
 
 /// Wire protocol version for local yam daemon connections. Interactive
 /// connections start with `.attach`; same-UID registry probes may instead send
 /// an empty `.ping` and receive `.accepted` without mutating session state.
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 pub const max_payload_bytes: usize = 64 * 1024;
 
 pub const Tag = enum(u8) {
@@ -44,24 +45,37 @@ pub const Header = struct {
 
 pub const Attach = extern struct {
     protocol_version_le: u16,
-    columns_le: u16,
-    rows_le: u16,
+    geometry: Resize,
 
     pub fn init(columns: u16, rows: u16) Attach {
-        return .{ .protocol_version_le = version, .columns_le = columns, .rows_le = rows };
+        return fromSize(.{ .columns = columns, .rows = rows });
+    }
+
+    pub fn fromSize(size: Size) Attach {
+        return .{ .protocol_version_le = version, .geometry = Resize.fromSize(size) };
     }
 
     pub fn valid(self: Attach) bool {
-        return self.protocol_version_le == version and self.columns_le >= 3 and self.rows_le != 0;
+        return self.protocol_version_le == version and self.geometry.valid();
     }
 };
 
 pub const Resize = extern struct {
     columns_le: u16,
     rows_le: u16,
+    cell_width_le: u16 = 0,
+    cell_height_le: u16 = 0,
+
+    pub fn fromSize(value: Size) Resize {
+        return .{ .columns_le = value.columns, .rows_le = value.rows, .cell_width_le = value.cell_width, .cell_height_le = value.cell_height };
+    }
+
+    pub fn size(self: Resize) Size {
+        return .{ .columns = self.columns_le, .rows = self.rows_le, .cell_width = self.cell_width_le, .cell_height = self.cell_height_le };
+    }
 
     pub fn valid(self: Resize) bool {
-        return self.columns_le >= 3 and self.rows_le != 0;
+        return self.columns_le >= 3 and self.rows_le != 0 and Size.validPixels(self.cell_width_le, self.cell_height_le);
     }
 };
 

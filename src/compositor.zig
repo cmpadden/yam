@@ -6,6 +6,8 @@ const snapshot = @import("snapshot.zig");
 const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 const labelAt = @import("modal_text.zig").draw;
+const graphics = @import("graphics.zig");
+const Size = @import("geometry.zig").Size;
 
 /// Incrementally compose the active window. `damage` initially contains rows
 /// occupied by the previous overlay; terminal extraction adds pane rows. Base
@@ -57,6 +59,29 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         damage.merge(overlay_damage);
         try value.compose(desired, modal_theme);
     }
+}
+
+/// Apply the same overlay ownership rows as the cell compositor. The first
+/// implementation hides a whole intersecting image instead of punching holes.
+pub fn composeImages(window: *window_mod.Window, geometry: Size, overlay: *const frame.Damage, previous: []const ?graphics.Placement, now_ms: u64) !graphics.Scene {
+    var scene: graphics.Scene = .{};
+    if (geometry.cell_width == 0 or geometry.cell_height == 0) return scene;
+    var panes = window.panes.iterator();
+    while (panes.next()) |entry| {
+        const pane = entry.value_ptr;
+        if (!pane.open) continue;
+        const handle = &(pane.handle orelse continue);
+        if (pane.renderDeferred(now_ms)) {
+            // Do not borrow pixels from a terminal in the middle of a hold.
+            for (previous) |old| if (old) |p| {
+                if (p.pane == entry.key_ptr.* and std.meta.eql(p.pane_rect, pane.rect) and !p.overlapsOverlay(geometry, overlay)) scene.add(p, null);
+            };
+            continue;
+        }
+        const cache = handle.renderCache();
+        try graphics.collect(&scene, handle.terminal(), cache.state, cache.images, entry.key_ptr.*, pane.rect, geometry, overlay);
+    }
+    return scene;
 }
 
 const rename_label = "rename-window: ";

@@ -63,7 +63,8 @@ bool yam_pane_take_clipboard(YamPane *pane, uint8_t *out, size_t cap,
 void yam_pane_program_status(const YamPane *pane, YamProgramStatus *out);
 void yam_pane_progress_report(const YamPane *pane, YamProgressReport *out);
 
-bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows);
+bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows,
+                     uint16_t cell_width, uint16_t cell_height);
 
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
 

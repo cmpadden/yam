@@ -22,6 +22,7 @@ const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
 const pane_label_timeout_ms: u64 = 2_000;
 const repeat_time_ms: u64 = 500;
+const kitty_output = @import("kitty_output.zig");
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
 const pane_label_keys = "0123456789abcdefghijklmnopqrstuvwxyz";
 const max_pane_labels = pane_label_keys.len;
@@ -40,9 +41,9 @@ pub const Presentation = struct {
     desired: frame.Frame,
     presented: frame.Frame,
     separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
-    /// Full ANSI transaction retained while socket output is chunked into
-    /// bounded protocol frames. In-process attachments write it directly.
+    /// One ANSI transaction retained while bounded output slices drain.
     render_bytes: ansi.Buffer = .empty,
+    images: kitty_output.State = kitty_output.empty,
     render_start: usize = 0,
     /// OSC 52 is retained separately so its protocol chunks cannot interleave
     /// with a frame transaction in the outer terminal stream.
@@ -451,12 +452,15 @@ pub const Server = struct {
     /// uses `takeRedraw` before presenting any ANSI bytes.
     pub fn attach(self: *Server, client: attachment.Attachment) !void {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
-        const size_changed = client.size.columns != self.size.columns or client.size.rows != self.size.rows;
+        const size_changed = !std.meta.eql(client.size, self.size);
         if (size_changed) _ = try self.transitionGeometry(client.size);
         try self.session.record(.client_attached, .{}, .none);
         self.attachment.attach(client, &self.presentation.output);
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
+        self.presentation.images = kitty_output.empty;
+        self.presentation.clipboard_bytes.clearRetainingCapacity();
+        self.presentation.clipboard_start = 0;
         self.ui.resetForAttach();
         if (!size_changed) {
             // The retained frames and pane geometry already have this size.
@@ -480,6 +484,9 @@ pub const Server = struct {
         self.presentation.bracketed_paste_enabled = false;
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
+        self.presentation.images = kitty_output.empty;
+        self.presentation.clipboard_bytes.clearRetainingCapacity();
+        self.presentation.clipboard_start = 0;
         try self.session.record(.client_detached, .{}, .none);
         _ = self.notifyLifecycle();
     }
@@ -665,7 +672,7 @@ pub const Server = struct {
             owned.deinit();
             return error.IncompatibleProtocol;
         }
-        try self.attachSocket(owned, .{ .columns = hello.columns_le, .rows = hello.rows_le });
+        try self.attachSocket(owned, hello.geometry.size());
         self.queueAccepted() catch |err| {
             try self.detach();
             return err;
@@ -720,7 +727,7 @@ pub const Server = struct {
                     try self.detach();
                     return null;
                 }
-                const geometry_changed = self.resize(.{ .columns = resize_message.columns_le, .rows = resize_message.rows_le }) catch {
+                const geometry_changed = self.resize(resize_message.size()) catch {
                     try self.detach();
                     return null;
                 };
@@ -1068,31 +1075,24 @@ pub const Server = struct {
     }
 
     fn presentationPending(self: *const Server) bool {
-        return self.socket_client != null and (self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len or self.presentation.render_start < self.presentation.render_bytes.items.len);
+        return self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len or self.presentation.render_start < self.presentation.render_bytes.items.len;
     }
 
-    /// Queue one protocol-sized output slice. A clipboard transaction goes
-    /// first and drains completely, so its OSC 52 envelope remains contiguous
-    /// in the outer terminal stream.
+    /// Drain each transaction completely before starting the next; slicing a
+    /// Kitty APC or OSC 52 across writes is fine, splicing them is not.
     fn queueOutputChunk(self: *Server) !void {
-        if (self.socket_client == null or self.presentation.output.pending() != 0) return;
-        if (self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len) {
-            const end = @min(self.presentation.clipboard_bytes.items.len, self.presentation.clipboard_start + protocol.max_payload_bytes);
-            try self.queueProtocol(.output, self.presentation.clipboard_bytes.items[self.presentation.clipboard_start..end]);
-            self.presentation.clipboard_start = end;
-            if (self.presentation.clipboard_start == self.presentation.clipboard_bytes.items.len) {
-                self.presentation.clipboard_bytes.clearRetainingCapacity();
-                self.presentation.clipboard_start = 0;
-            }
-            return;
-        }
-        if (self.presentation.render_start >= self.presentation.render_bytes.items.len) return;
-        const end = @min(self.presentation.render_bytes.items.len, self.presentation.render_start + protocol.max_payload_bytes);
-        try self.queueProtocol(.output, self.presentation.render_bytes.items[self.presentation.render_start..end]);
-        self.presentation.render_start = end;
-        if (self.presentation.render_start == self.presentation.render_bytes.items.len) {
-            self.presentation.render_bytes.clearRetainingCapacity();
-            self.presentation.render_start = 0;
+        if (self.presentation.output.pending() != 0) return;
+        const clipboard = self.presentation.render_start == 0 and self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len;
+        const bytes = if (clipboard) &self.presentation.clipboard_bytes else &self.presentation.render_bytes;
+        const start = if (clipboard) &self.presentation.clipboard_start else &self.presentation.render_start;
+        if (start.* >= bytes.items.len) return;
+        const end = @min(bytes.items.len, start.* + protocol.max_payload_bytes);
+        const slice = bytes.items[start.*..end];
+        if (self.socket_client != null) try self.queueProtocol(.output, slice) else try self.presentation.output.appendBounded(self.allocator, slice);
+        start.* = end;
+        if (end == bytes.items.len) {
+            bytes.clearRetainingCapacity();
+            start.* = 0;
         }
     }
 
@@ -1109,11 +1109,9 @@ pub const Server = struct {
         try ansi.clipboard(self.allocator, text, &transaction);
         self.presentation.clipboard_bytes.deinit(self.allocator);
         self.presentation.clipboard_bytes = transaction;
+        transaction = .empty;
         self.presentation.clipboard_start = 0;
-        if (self.socket_client == null) {
-            try self.presentation.output.append(self.allocator, self.presentation.clipboard_bytes.items);
-            self.presentation.clipboard_bytes.clearRetainingCapacity();
-        }
+        try self.queueOutputChunk();
     }
 
     pub fn consumeSocketInput(self: *Server, input: []const u8) void {
@@ -1125,7 +1123,7 @@ pub const Server = struct {
     /// and the in-process SIGWINCH polling path share this state transition.
     /// Returns whether a layout/render invalidation was required.
     pub fn resize(self: *Server, size: attachment.Size) !bool {
-        if (size.columns == self.size.columns and size.rows == self.size.rows) return false;
+        if (std.meta.eql(size, self.size)) return false;
         _ = try self.transitionGeometry(size);
         self.ui.clearRepeat();
         self.ui.clearLabels();
@@ -1168,10 +1166,12 @@ pub const Server = struct {
     fn transitionGeometry(self: *Server, size: attachment.Size) !bool {
         var prepared: ?Presentation.PreparedResize = try self.prepareResize(size);
         defer if (prepared) |*value| value.deinit(self.allocator);
-        self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
-            try self.rollbackRelayout();
-            return err;
-        };
+        if (size.columns != self.size.columns or size.rows != self.size.rows) {
+            self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
+                try self.rollbackRelayout();
+                return err;
+            };
+        }
         self.presentation.commitResize(self.allocator, &prepared.?);
         prepared = null;
         self.size = size;
@@ -1183,7 +1183,7 @@ pub const Server = struct {
         if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
         var prepared = try Presentation.prepareResize(self.allocator, size);
         errdefer prepared.deinit(self.allocator);
-        try self.prepareRelayout(self.paneBoundsAt(size, self.ui.sidebar_width), &prepared.separators);
+        try self.prepareRelayout(self.paneBoundsAt(size, self.ui.sidebar_width), size, &prepared.separators);
         return prepared;
     }
 
@@ -1193,7 +1193,7 @@ pub const Server = struct {
         if (next.width != self.paneBounds().width) {
             var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
             defer separators.deinit(self.allocator);
-            try self.prepareRelayout(next, &separators);
+            try self.prepareRelayout(next, self.size, &separators);
             std.mem.swap(@TypeOf(separators), &self.presentation.separators, &separators);
             self.ui.clearLabels();
             self.presentation.frame_dirty = true;
@@ -1222,15 +1222,15 @@ pub const Server = struct {
         return self.paneBoundsAt(self.size, self.ui.sidebar_width);
     }
 
-    fn prepareRelayout(self: *Server, bounds: layout.Rect, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
-        self.relayoutAt(bounds, separators) catch |err| {
+    fn prepareRelayout(self: *Server, bounds: layout.Rect, size: attachment.Size, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+        self.relayoutAt(bounds, size, separators) catch |err| {
             try self.rollbackRelayout();
             return err;
         };
     }
 
     fn rollbackRelayout(self: *Server) !void {
-        self.relayoutAt(self.paneBounds(), &self.presentation.separators) catch {
+        self.relayoutAt(self.paneBounds(), self.size, &self.presentation.separators) catch {
             self.stop();
             return error.RelayoutRollbackFailed;
         };
@@ -1239,7 +1239,7 @@ pub const Server = struct {
     /// Applies retained server geometry to all panes. This is server work even
     /// while detached; only ANSI presentation belongs to an attachment.
     pub fn relayout(self: *Server) !void {
-        try self.relayoutAt(self.paneBounds(), &self.presentation.separators);
+        try self.relayoutAt(self.paneBounds(), self.size, &self.presentation.separators);
         self.clampCopyCursorToFocusedPane();
     }
 
@@ -1250,7 +1250,7 @@ pub const Server = struct {
         self.ui.clampCopyCursor(pane.rect);
     }
 
-    fn relayoutAt(self: *Server, bounds: layout.Rect, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+    fn relayoutAt(self: *Server, bounds: layout.Rect, size: attachment.Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         for (&self.session.windows, 0..) |*maybe_window, index| {
             if (maybe_window.*) |*window| {
                 var scratch: std.ArrayListUnmanaged(layout.Separator) = .empty;
@@ -1258,7 +1258,12 @@ pub const Server = struct {
                 const separators = if (index == self.session.active_window) active_separators else &scratch;
                 try window.computeRects(bounds, separators);
                 var iterator = window.panes.valueIterator();
-                while (iterator.next()) |pane| try pane.resizeHandle(pane.rect.width, pane.rect.height);
+                while (iterator.next()) |pane| try pane.resizeHandle(.{
+                    .columns = pane.rect.width,
+                    .rows = pane.rect.height,
+                    .cell_width = size.cell_width,
+                    .cell_height = size.cell_height,
+                });
             }
         }
     }
@@ -1473,7 +1478,10 @@ pub const Server = struct {
         };
         // Window and pane metadata mutations already request a full redraw;
         // on PTY output the rail only needs to be restored on damaged rows.
-        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, monotonicMilliseconds());
+        const now_ms = monotonicMilliseconds();
+        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, now_ms);
+        const previous_images = self.presentation.images;
+        const scene = try compositor.composeImages(self.session.active(), self.size, &self.presentation.overlay_damage, if (full) &.{} else &previous_images, now_ms);
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
         // Wrap outer presentation transactions in DEC synchronized output
@@ -1482,6 +1490,7 @@ pub const Server = struct {
         // private mode 2026 safely ignore it.
         try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026h");
         if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
+        const next_images = try kitty_output.append(self.allocator, &self.presentation.render_bytes, previous_images, &scene, self.size, full);
         const name_bytes = @max(window_mod.NameMax, @sizeOf(@FieldType(journal.Event.Detail.Name, "bytes")));
         var title_text: [text_fmt.Format.maxExpandedBytes(name_bytes)]u8 = undefined;
         const title = ansi.Title.fromText(try options.config.terminal_title_format.expand(.{
@@ -1513,18 +1522,10 @@ pub const Server = struct {
             try self.presentation.render_bytes.append(self.allocator, 0x07);
             self.ui.pending_bell = false;
         }
-        // The in-process terminal attachment receives ANSI directly. Socket
-        // clients receive the same transaction inside one protocol frame so
-        // control messages and presentation bytes never share an ambiguous
-        // stream.
-        if (self.socket_client != null) {
-            try self.queueOutputChunk();
-        } else {
-            try self.presentation.output.append(self.allocator, self.presentation.render_bytes.items);
-            self.presentation.render_bytes.clearRetainingCapacity();
-        }
+        try self.queueOutputChunk();
         self.presentation.bracketed_paste_enabled = enable_paste;
         try self.presentation.presented.copyDamagedFrom(&self.presentation.desired, &self.presentation.damage);
+        self.presentation.images = next_images;
     }
 
     /// Runs all live mux work for an in-process attachment. Terminal setup and
@@ -1654,7 +1655,7 @@ pub const Server = struct {
             // never overwrite the retained client geometry with the daemon's
             // initial fallback size.
             const new_size = if (attachment_slot.value) |client|
-                if (self.socket_client == null) terminalSize(client.resize_fd) catch self.size else self.size
+                if (self.socket_client == null) attachment.terminalSize(client.resize_fd, client.graphics_mode) catch self.size else self.size
             else
                 self.size;
             const geometry_resized = try self.resize(new_size);
@@ -1672,8 +1673,8 @@ pub const Server = struct {
             // render-interval busy loop or a stale output queue.
             const paste_mode_changed = self.presentation.bracketed_paste_enabled != (self.bracketedPasteTarget(now_ms) != null);
             self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or effects.redraw or paste_mode_changed);
-            // A completed socket frame makes room for exactly one following
-            // chunk before considering a newer semantic presentation.
+            // Each completed output slice makes room for one more before
+            // considering a newer semantic presentation.
             try self.queueOutputChunk();
 
             // Present immediately after idle, then coalesce continuous changes into
@@ -2751,9 +2752,7 @@ fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
 }
 
 fn terminalSize(fd: c_int) !attachment.Size {
-    var value: c.winsize = undefined;
-    if (c.ioctl(fd, c.TIOCGWINSZ, &value) == -1 or value.ws_col < 3 or value.ws_row < 1) return error.InvalidTerminalSize;
-    return .{ .columns = value.ws_col, .rows = value.ws_row };
+    return attachment.terminalSize(fd, .disabled);
 }
 
 /// Rejections are terminal: one bounded envelope is attempted and the socket
@@ -2840,8 +2839,11 @@ test "render emits the configured terminal title only when the payload changes" 
     config_mod.parseLine(&config, "terminal-title-format = #{session_name}:#{window_index} #{window_name}");
     const options = Server.RenderOptions.fromConfig(&config, false);
     try server.render(options);
-    try server.render(options);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;work:0 logs\x1b\\"));
+    server.presentation.output.bytes.clearRetainingCapacity();
+    try server.render(options);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;"));
+    server.presentation.output.bytes.clearRetainingCapacity();
 
     try setWindowName(&server.session, "build");
     try server.render(options);
@@ -2929,7 +2931,7 @@ test "attachment polling deduplicates a shared socket descriptor" {
     try std.testing.expectEqual(@as(usize, 2), server.poll_fds.items.len);
 }
 
-test "socket presentation streams output larger than one protocol frame" {
+test "socket presentation streams large output without interleaving a clipboard write" {
     const path = "/tmp/yam-server-output-chunk-test.sock";
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
@@ -2953,13 +2955,19 @@ test "socket presentation streams output larger than one protocol frame" {
     const first = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqual(protocol.Tag.output, first.tag);
     try std.testing.expectEqual(protocol.max_payload_bytes, first.payload.len);
+    try server.queueClipboard("yam");
+    try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     server.presentation.output.bytes.clearRetainingCapacity();
     server.presentation.output.start = 0;
 
     try server.queueOutputChunk();
     const second = (try protocol.decode(&server.presentation.output.bytes)).?;
-    try std.testing.expectEqual(@as(usize, 7), second.payload.len);
+    try std.testing.expectEqualStrings("xxxxxxx", second.payload);
     try std.testing.expectEqual(@as(usize, 0), server.presentation.render_bytes.items.len);
+    server.presentation.output.bytes.clearRetainingCapacity();
+    try server.queueOutputChunk();
+    const clipboard = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqualStrings("\x1b]52;c;eWFt\x07", clipboard.payload);
 }
 
 test "server relayout applies split geometry to both pane PTYs" {
@@ -3382,16 +3390,22 @@ test "server dispatches framed socket resize and detach" {
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
-    // A resize must still work when slow output has filled the queue.
+    // Both grid and pixel-only resizes must work with a full output queue.
     try server.presentation.output.bytes.resize(std.testing.allocator, output_queue.max_pending_bytes);
-    try protocol.encodeFixed(protocol.Resize, .resize, .{ .columns_le = 100, .rows_le = 30 }, &bytes, std.testing.allocator);
-    _ = try client.write(bytes.items);
-    for (0..100) |_| {
-        _ = try server.advanceSocket();
-        if (server.size.columns == 100) break;
+    for ([_]attachment.Size{
+        .{ .columns = 100, .rows = 30 },
+        .{ .columns = 100, .rows = 30, .cell_width = 9, .cell_height = 18 },
+    }) |size| {
+        bytes.clearRetainingCapacity();
+        try protocol.encodeFixed(protocol.Resize, .resize, protocol.Resize.fromSize(size), &bytes, std.testing.allocator);
+        _ = try client.write(bytes.items);
+        for (0..100) |_| {
+            _ = try server.advanceSocket();
+            if (std.meta.eql(server.size, size)) break;
+        }
+        try std.testing.expectEqual(size, server.size);
+        try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     }
-    try std.testing.expectEqual(@as(u16, 100), server.size.columns);
-    try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     bytes.clearRetainingCapacity();
     try protocol.encodeBytes(.detach, "", &bytes, std.testing.allocator);
     _ = try client.write(bytes.items);
@@ -3596,6 +3610,9 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try server.render(options);
     try std.testing.expect(server.presentation.bracketed_paste_enabled);
     try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, bracketed_paste.enable) != null);
+    // The event loop drains the previous presentation before starting another.
+    try std.testing.expect(!server.presentationPending());
+    server.presentation.output.bytes.clearRetainingCapacity();
 
     const before = server.session.journal.events.items.len;
     var effects: Server.InputEffects = .{};
