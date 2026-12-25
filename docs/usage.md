@@ -186,6 +186,39 @@ against `yam skills show` and move the old copy aside before reinstalling.
 No startup hooks or settings are installed. The skill grants no extra access;
 pane controls still use the harness's normal command approvals.
 
+### Remote shells in panes
+
+Keep yam running locally and open a remote shell in a split:
+
+```sh
+yam pane split -v --session work -- ssh devbox
+yam pane split -v --session work -- vercel sandbox connect my-sandbox
+yam pane split -v --session work -- "$HOME/bin/connect-remote" dev
+```
+
+`devbox` can be a host alias in `~/.ssh/config`. The Vercel example assumes
+an authenticated CLI and an existing sandbox. A custom launcher should open
+an interactive terminal and stay attached to it; for a shell script, use
+`exec` to hand off to SSH or the provider CLI. Yam supplies the pane's PTY;
+the launcher handles authentication and the remote connection.
+
+To open the SSH pane with `Ctrl-a e`, add this to your yam config and start a
+new session:
+
+```ini
+bind-spawn-pane = e : vertical : ssh devbox
+```
+
+Detaching from yam leaves the connection running, subject to SSH or provider
+timeouts. Closing the pane ends the local launcher; yam doesn't delete the
+remote environment. If the launcher exits immediately, the split can close
+before you can read the error; run the same command directly to troubleshoot.
+After a daemon crash, yam restores the layout with fresh local shells and does
+not rerun the launcher.
+
+This is different from [attaching to yam over SSH](../ARCHITECTURE.md#attaching-locally-or-over-ssh),
+where yam itself runs on the remote host.
+
 ### Other pane and window commands
 
 For the commands below, omit `--session` when only one live session exists. Pane IDs are scoped to a
