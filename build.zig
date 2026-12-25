@@ -190,6 +190,11 @@ pub fn build(b: *std.Build) !void {
     graphics_run.addArtifactArg(yam);
     b.step("test-graphics", "Verify Kitty graphics through a live PTY and daemon").dependOn(&graphics_run.step);
 
+    const appearance_test = b.addSystemCommand(&.{"python3"});
+    appearance_test.addFileArg(b.path("scripts/terminal-appearance.py"));
+    appearance_test.addArtifactArg(yam);
+    b.step("test-appearance", "Verify terminal appearance through a live PTY and daemon").dependOn(&appearance_test.step);
+
     const pane_run_test = b.addSystemCommand(&.{"python3"});
     pane_run_test.addFileArg(b.path("scripts/pane-run.py"));
     pane_run_test.addArtifactArg(yam);

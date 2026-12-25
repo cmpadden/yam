@@ -39,6 +39,8 @@ struct YamPane {
   uint16_t cell_width;
   uint16_t cell_height;
   bool render_held;
+  bool has_outer_scheme;
+  bool outer_dark;
   bool bell_pending;
   bool notification_pending;
   YamNotification notification;
@@ -190,6 +192,36 @@ static bool terminal_size(GhosttyTerminal terminal, void *userdata,
   out_size->columns = pane->columns;
   out_size->cell_width = pane->cell_width;
   out_size->cell_height = pane->cell_height;
+  return true;
+}
+
+bool yam_pane_color_scheme(const YamPane *pane, bool *dark) {
+  GhosttyColorRgb bg;
+  if (ghostty_terminal_get(pane->terminal, GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND,
+                           &bg) == GHOSTTY_SUCCESS) {
+    // Match Ghostty's perceived-brightness threshold. Its standalone color
+    // utilities are disabled in yam's libghostty build.
+    *dark = 299 * bg.r + 587 * bg.g + 114 * bg.b < 127500;
+    return true;
+  }
+  if (!pane->has_outer_scheme)
+    return false;
+  *dark = pane->outer_dark;
+  return true;
+}
+
+void yam_pane_set_outer_scheme(YamPane *pane, bool known, bool dark) {
+  pane->has_outer_scheme = known;
+  pane->outer_dark = dark;
+}
+
+static bool terminal_color_scheme(GhosttyTerminal terminal, void *userdata,
+                                  GhosttyColorScheme *out_scheme) {
+  (void)terminal;
+  bool dark;
+  if (!userdata || !yam_pane_color_scheme(userdata, &dark))
+    return false;
+  *out_scheme = dark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT;
   return true;
 }
 
@@ -515,6 +547,8 @@ YamPane *yam_pane_create(const char *shell, const char *command,
                             (const void *)terminal_xtversion);
   (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_SIZE,
                             (const void *)terminal_size);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                            (const void *)terminal_color_scheme);
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
                             (const void *)terminal_device_attributes);

@@ -628,6 +628,23 @@ pub const Handle = struct {
         };
     }
 
+    pub fn setAppearance(self: Handle, appearance: @import("terminal_appearance.zig").Appearance) void {
+        const terminal_handle: c.GhosttyTerminal = @ptrCast(self.terminal());
+        const fg: ?c.GhosttyColorRgb = if (appearance.foreground) |rgb| .{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else null;
+        const bg: ?c.GhosttyColorRgb = if (appearance.background) |rgb| .{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else null;
+        _ = c.ghostty_terminal_set(terminal_handle, c.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, if (fg) |*rgb| rgb else null);
+        _ = c.ghostty_terminal_set(terminal_handle, c.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, if (bg) |*rgb| rgb else null);
+        c.yam_pane_set_outer_scheme(self.raw, appearance.scheme != null, appearance.scheme == .dark);
+    }
+
+    pub fn colorSchemeReport(self: Handle, buffer: []u8) !?[]const u8 {
+        var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_REPORT_COLOR_SCHEME, .value = false };
+        _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
+        var dark: bool = undefined;
+        if (!mode.value or !c.yam_pane_color_scheme(self.raw, &dark)) return null;
+        return try @import("vt_encode.zig").encodeColorScheme(dark, buffer);
+    }
+
     pub fn bracketedPaste(self: Handle) bool {
         var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_BRACKETED_PASTE, .value = false };
         _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);

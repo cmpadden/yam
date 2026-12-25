@@ -16,6 +16,7 @@ const journal = @import("journal.zig");
 const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 
+const terminal_appearance = @import("terminal_appearance.zig");
 const c = @import("c");
 
 const handshake_timeout_ms: u64 = 5_000;
@@ -360,6 +361,11 @@ pub const Server = struct {
     lifecycle_retry_callback: ?*const fn (*anyopaque, *const Server) void = null,
     presentation: Presentation,
     terminal_input: bracketed_paste.Decoder = .{},
+    appearance_input: terminal_appearance.Decoder = .{},
+    appearance_probe: terminal_appearance.Probe = .{},
+    // Keep the last applied defaults while detached, until the next client
+    // has had a chance to report its own colors. This is never journaled.
+    appearance: terminal_appearance.Appearance = .{},
     paste_target: ?PollTarget = null,
     ui: UiState = .{},
     /// The daemon loop's lifecycle and render cadence survive attachment
@@ -480,6 +486,8 @@ pub const Server = struct {
         self.active_received.clearRetainingCapacity();
         self.attachment.detach(&self.presentation.output);
         self.terminal_input.reset();
+        self.appearance_input = .{};
+        self.appearance_probe = .{};
         self.paste_target = null;
         self.presentation.bracketed_paste_enabled = false;
         self.presentation.render_bytes.clearRetainingCapacity();
@@ -530,6 +538,7 @@ pub const Server = struct {
             .size = size,
         });
         self.socket_client = owned;
+        self.appearance_probe.queued = .initial;
     }
 
     /// Accepts at most one prospective socket client. The server, rather than
@@ -1065,6 +1074,8 @@ pub const Server = struct {
         if (self.ui.notification_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
         if (self.terminal_input.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
+        if (self.appearance_input.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
+        if (self.appearance_probe.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
         if (self.session.windows[self.session.active_window]) |*window| {
             var panes = window.panes.valueIterator();
             while (panes.next()) |pane| {
@@ -1159,6 +1170,14 @@ pub const Server = struct {
     /// Kitty APC or OSC 52 across writes is fine, splicing them is not.
     fn queueOutputChunk(self: *Server) !void {
         if (self.presentation.output.pending() != 0) return;
+        if (self.presentation.render_start == 0 and self.presentation.clipboard_start == 0) {
+            if (self.appearance_probe.queued) |probe| {
+                const bytes = if (probe == .initial) terminal_appearance.subscribe ++ terminal_appearance.query_colors else terminal_appearance.query_colors;
+                try self.queueProtocol(.output, bytes);
+                self.appearance_probe.sent(monotonicMilliseconds());
+                return;
+            }
+        }
         const clipboard = self.presentation.render_start == 0 and self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len;
         const bytes = if (clipboard) &self.presentation.clipboard_bytes else &self.presentation.render_bytes;
         const start = if (clipboard) &self.presentation.clipboard_start else &self.presentation.render_start;
@@ -1722,7 +1741,14 @@ pub const Server = struct {
                 }
             }
 
-            if (self.terminal_input.expireKeys(now_ms)) |keys| try self.handleInput(&context, keys, &effects);
+            if (self.terminal_input.expireKeys(now_ms)) |keys| {
+                try self.handleInput(&context, self.appearance_input.flush(), &effects);
+                if (attachment_slot.attached()) try self.handleInput(&context, keys, &effects);
+            }
+            if (self.appearance_input.deadline) |deadline| {
+                if (now_ms >= deadline) try self.handleInput(&context, self.appearance_input.flush(), &effects);
+            }
+            if (self.appearance_probe.take(now_ms)) |appearance| self.applyAppearance(appearance);
 
             // Input can detach the client, so output readiness from the same
             // poll snapshot is handled afterward and only for a still-current
@@ -2102,7 +2128,9 @@ pub const Server = struct {
             .split => |split| if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed,
             .window_create => |name| {
                 const bounds = self.paneBounds();
-                _ = try createWindow(&self.session, shell, command, .{ .columns = bounds.width, .rows = bounds.height }, name, self.sessionId());
+                const id = try createWindow(&self.session, shell, command, .{ .columns = bounds.width, .rows = bounds.height }, name, self.sessionId());
+                var panes = self.session.windows[id].?.panes.valueIterator();
+                while (panes.next()) |pane| if (pane.handle) |handle| handle.setAppearance(self.appearance);
             },
             .window_select => |id| try self.session.selectWindow(id),
             .window_rename => |name| try setWindowName(&self.session, name),
@@ -2146,8 +2174,9 @@ pub const Server = struct {
         const max_paste_bytes = window_mod.Pane.max_input_bytes - bracketed_paste.frame_bytes;
         while (try self.terminal_input.next(self.allocator, max_paste_bytes, &input, now_ms)) |event| {
             switch (event) {
-                .keys => |keys| try self.handleInput(context, keys, effects),
+                .keys => |keys| try self.handleTerminalKeys(context, keys, now_ms, effects),
                 .begin => {
+                    try self.handleInput(context, self.appearance_input.flush(), effects);
                     self.paste_target = self.bracketedPasteTarget(now_ms);
                     self.ui.prefix_pending = false;
                 },
@@ -2170,6 +2199,36 @@ pub const Server = struct {
             }
             if (self.shouldStop() or !self.attachment.attached()) break;
         }
+    }
+
+    fn handleTerminalKeys(self: *Server, context: *const InputContext, keys: []const u8, now_ms: u64, effects: *InputEffects) !void {
+        if (self.socket_client == null) return self.handleInput(context, keys, effects);
+        var input = keys;
+        while (self.appearance_input.next(&input, now_ms)) |event| {
+            switch (event) {
+                .keys => |ordinary| try self.handleInput(context, ordinary, effects),
+                .report => |report| self.appearance_probe.receive(report),
+            }
+            if (self.shouldStop() or !self.attachment.attached()) break;
+        }
+    }
+
+    fn applyAppearance(self: *Server, appearance: terminal_appearance.Appearance) void {
+        if (std.meta.eql(self.appearance, appearance)) return;
+        self.appearance = appearance;
+        for (&self.session.windows) |*maybe_window| if (maybe_window.*) |*window| {
+            var panes = window.panes.valueIterator();
+            while (panes.next()) |pane| {
+                const handle = pane.handle orelse continue;
+                handle.setAppearance(appearance);
+                var buffer: [32]u8 = undefined;
+                const report = handle.colorSchemeReport(&buffer) catch |err| {
+                    self.diagnostics.pane_input.record(err);
+                    continue;
+                };
+                if (report) |bytes| pane.queueInput(bytes) catch |err| self.diagnostics.pane_input.record(err);
+            }
+        };
     }
 
     fn pasteFocused(self: *Server, text: []const u8, now_ms: u64, effects: *InputEffects) !void {
@@ -2791,6 +2850,7 @@ pub const Server = struct {
             .direct => |execution| .{ .argv = execution.argv },
         }, effective_cwd, 1, 1, self.sessionId());
         errdefer handle.deinit();
+        handle.setAppearance(self.appearance);
         // Replay of a split selects its new pane. Restore the former focus
         // in the same transaction for direct runs, without changing live focus.
         const facts = [_]journal.Log.Fact{
@@ -2852,6 +2912,7 @@ pub const Server = struct {
                 // Even a configured default command may have external effects.
                 // Recovery starts shells only; commands are for new panes.
                 const handle = try pane_mod.Handle.spawnInSession(shell, null, null, 1, 1, self.sessionId());
+                handle.setAppearance(self.appearance);
                 entry.value_ptr.handle = handle;
             }
         };
@@ -3139,7 +3200,7 @@ test "attachment polling deduplicates a shared socket descriptor" {
     try std.testing.expectEqual(@as(usize, 2), server.poll_fds.items.len);
 }
 
-test "socket presentation streams large output without interleaving a clipboard write" {
+test "socket presentation streams large output without interleaving clipboard or color probes" {
     const path = "/tmp/yam-server-output-chunk-test.sock";
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
@@ -3153,6 +3214,10 @@ test "socket presentation streams large output without interleaving a clipboard 
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
+    try server.queueOutputChunk();
+    const startup = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqualStrings(terminal_appearance.subscribe ++ terminal_appearance.query_colors, startup.payload);
+    server.presentation.output.bytes.clearRetainingCapacity();
     const payload = try std.testing.allocator.alloc(u8, protocol.max_payload_bytes + 7);
     defer std.testing.allocator.free(payload);
     @memset(payload, 'x');
@@ -3164,6 +3229,7 @@ test "socket presentation streams large output without interleaving a clipboard 
     try std.testing.expectEqual(protocol.Tag.output, first.tag);
     try std.testing.expectEqual(protocol.max_payload_bytes, first.payload.len);
     try server.queueClipboard("yam");
+    server.appearance_probe.queued = .refresh;
     try std.testing.expectEqual(output_queue.max_pending_bytes, server.presentation.output.pending());
     server.presentation.output.bytes.clearRetainingCapacity();
     server.presentation.output.start = 0;
@@ -3172,6 +3238,10 @@ test "socket presentation streams large output without interleaving a clipboard 
     const second = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqualStrings("xxxxxxx", second.payload);
     try std.testing.expectEqual(@as(usize, 0), server.presentation.render_bytes.items.len);
+    server.presentation.output.bytes.clearRetainingCapacity();
+    try server.queueOutputChunk();
+    const probe = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqualStrings(terminal_appearance.query_colors, probe.payload);
     server.presentation.output.bytes.clearRetainingCapacity();
     try server.queueOutputChunk();
     const clipboard = (try protocol.decode(&server.presentation.output.bytes)).?;

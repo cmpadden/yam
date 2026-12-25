@@ -170,7 +170,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
     defer {
         if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
-        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ @import("terminal_appearance.zig").unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     }
     if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
 
