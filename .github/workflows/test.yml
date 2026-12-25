@@ -4,8 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: "0 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -59,7 +57,8 @@ jobs:
 
   macos:
     name: Zig macos-latest
-    if: github.event_name != 'pull_request'
+    # Keep native macOS tests available without paying for them on every merge.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - name: Check out source
