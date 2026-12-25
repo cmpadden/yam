@@ -314,26 +314,12 @@ fn hintRow(desired: *frame.Frame, start: usize, y: usize, end: usize, bindings: 
 }
 
 fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame, theme: ModalTheme) !void {
+    const surface = frame.Style{ .foreground = theme.foreground, .background = theme.background, .inverse = true };
     for (view.items) |label| {
         const rect = pane_label.badgeRect(label.rect, view.position) orelse continue;
-        const framed = rect.height > 1;
-        const key_style = frame.Style{
-            .foreground = if (label.focused) theme.accent else theme.foreground,
-            .background = theme.background,
-            .bold = true,
-            .inverse = label.focused or !framed,
-            .underline = if (label.focused and !framed) .single else .none,
-        };
-        if (framed) {
-            const border_style = frame.Style{
-                .foreground = if (label.focused) theme.accent else theme.border,
-                .background = theme.background,
-                .inverse = label.focused,
-            };
-            try drawBorder(rect, desired, border_style);
-            const padding_style = frame.Style{ .background = theme.background, .inverse = label.focused, .foreground = key_style.foreground };
-            for (rect.x + 1..rect.x + rect.width - 1) |x| desired.setBlank(x, rect.y + 1, padding_style);
-        }
+        for (rect.y..rect.y + rect.height) |y| for (rect.x..rect.x + rect.width) |x| desired.setBlank(x, y, surface);
+        var key_style = surface;
+        key_style.bold = label.focused;
         try desired.set(rect.x + rect.width / 2, rect.y + rect.height / 2, &.{label.key}, .text, key_style);
     }
 }
@@ -556,7 +542,7 @@ test "overlay contract reports damage and cursor policy" {
     try std.testing.expect(!rename.hidesCursor());
 }
 
-test "centered pane keycaps cover and restore three rows" {
+test "top right pane keycaps invert the whole tile and restore three rows" {
     var desired = try frame.Frame.init(std.testing.allocator, 10, 5);
     defer desired.deinit();
     var damage = try frame.Damage.init(std.testing.allocator, 5);
@@ -569,28 +555,37 @@ test "centered pane keycaps cover and restore three rows" {
     const pane = window.panes.getPtr(pane_id).?;
     pane.rect = .{ .x = 0, .y = 0, .width = 10, .height = 5 };
     pane.render_frame = try frame.Frame.init(std.testing.allocator, 10, 5);
-    for (1..4) |y| for (1..8) |x| try pane.render_frame.?.set(x, y, "x", .text, .{});
+    for (0..4) |y| for (4..10) |x| try pane.render_frame.?.set(x, y, "x", .text, .{});
     const labels = [_]PaneLabel{.{ .key = '0', .rect = pane.rect, .focused = true }};
+    const theme: ModalTheme = .{ .foreground = .{ .indexed = 7 }, .background = .{ .indexed = 0 } };
 
-    try compose(&window, &.{}, 238, .{}, null, .{ .pane_labels = .{ .items = &labels } }, &desired, &damage, &overlay_damage, true, 0);
-    try std.testing.expectEqualStrings("┌", desired.grapheme(desired.cell(1, 1).*, 1));
-    try std.testing.expectEqualStrings("0", desired.grapheme(desired.cell(4, 2).*, 2));
-    try std.testing.expectEqualStrings("┘", desired.grapheme(desired.cell(7, 3).*, 3));
-    try std.testing.expectEqualStrings("", desired.grapheme(desired.cell(3, 2).*, 2));
-    try std.testing.expect(desired.cell(4, 2).style.inverse);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 1, 1, 0 }, overlay_damage.rows);
+    try compose(&window, &.{}, 238, theme, null, .{ .pane_labels = .{ .items = &labels, .position = .@"top-right" } }, &desired, &damage, &overlay_damage, true, 0);
+    for (0..3) |y| for (5..10) |x| {
+        const cell = desired.cell(x, y).*;
+        const is_key = x == 7 and y == 1;
+        try std.testing.expectEqualStrings(if (is_key) "0" else "", desired.grapheme(cell, y));
+        try std.testing.expectEqual(frame.Style{
+            .foreground = theme.foreground,
+            .background = theme.background,
+            .inverse = true,
+            .bold = is_key,
+        }, cell.style);
+    };
+    try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(4, 0).*, 0));
+    try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(9, 3).*, 3));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 0, 0 }, overlay_damage.rows);
 
     damage.clear();
     damage.merge(&overlay_damage);
     overlay_damage.clear();
     try compose(&window, &.{}, 238, .{}, null, null, &desired, &damage, &overlay_damage, false, 0);
-    for (1..4) |y| for (1..8) |x| {
+    for (0..3) |y| for (5..10) |x| {
         try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(x, y).*, y));
         try std.testing.expect(!desired.cell(x, y).style.inverse);
     };
 }
 
-test "small pane labels use a highlighted key and mark only its row" {
+test "short pane keycaps keep horizontal padding and mark only one row" {
     var desired = try frame.Frame.init(std.testing.allocator, 10, 5);
     defer desired.deinit();
     var damage = try frame.Damage.init(std.testing.allocator, 5);
@@ -602,8 +597,9 @@ test "small pane labels use a highlighted key and mark only its row" {
     const overlay = Overlay{ .pane_labels = .{ .items = &items, .position = .@"bottom-right" } };
     overlay.markDamage(&desired, &damage);
     try overlay.compose(&desired, .{});
-    try std.testing.expectEqualStrings("a", desired.grapheme(desired.cell(8, 4).*, 4));
-    try std.testing.expect(desired.cell(8, 4).style.inverse);
+    try std.testing.expectEqualStrings("a", desired.grapheme(desired.cell(7, 4).*, 4));
+    for (5..10) |x| try std.testing.expect(desired.cell(x, 4).style.inverse);
+    try std.testing.expect(!desired.cell(7, 4).style.bold);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 1 }, damage.rows);
 }
 
