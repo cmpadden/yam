@@ -952,7 +952,7 @@ pub const Server = struct {
         // Dismiss instead of rebinding keys while the client may still see
         // the old overlay. The next activation uses the new layout.
         if (self.session.active_window != original_active_window or
-            (targeted_window == original_active_window and (operation == .split or operation == .pane_close or operation == .window_close)))
+            (targeted_window == original_active_window and (operation == .split or operation == .pane_focus or operation == .pane_close or operation == .window_close)))
         {
             self.ui.clearLabels();
         }
@@ -1043,9 +1043,14 @@ pub const Server = struct {
 
     fn activatePaneLabels(self: *Server, now_ms: u64) void {
         var ids: [max_pane_labels]layout.PaneId = undefined;
-        const panes = self.session.active().tree.panesInLayoutOrder(&ids);
-        for (panes, 0..) |id, index| self.ui.pane_labels[index] = .{ .key = pane_label_keys[index], .pane = id };
-        self.ui.pane_label_count = panes.len;
+        const window = self.session.active();
+        const panes = window.tree.panesInLayoutOrder(&ids);
+        self.ui.pane_label_count = 0;
+        for (panes, 0..) |id, index| {
+            if (window.zoomed and id != window.focused_pane) continue;
+            self.ui.pane_labels[self.ui.pane_label_count] = .{ .key = pane_label_keys[index], .pane = id };
+            self.ui.pane_label_count += 1;
+        }
         self.ui.pane_labels_until_ms = now_ms + pane_label_timeout_ms;
     }
 
@@ -1202,6 +1207,25 @@ pub const Server = struct {
         self.ui.sidebar_width = width;
     }
 
+    fn togglePaneZoom(self: *Server) !void {
+        const window = self.session.active();
+        if (window.paneCount() < 2 or window.focused_pane == null) return;
+        var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
+        defer separators.deinit(self.allocator);
+        const previous = window.zoomed;
+        window.zoomed = !previous;
+        self.relayoutAt(self.paneBounds(), self.size, &separators) catch |err| {
+            window.zoomed = previous;
+            try self.rollbackRelayout();
+            return err;
+        };
+        std.mem.swap(@TypeOf(separators), &self.presentation.separators, &separators);
+        self.ui.clearLabels();
+        self.clampCopyCursorToFocusedPane();
+        self.presentation.full_redraw_pending = true;
+        self.presentation.frame_dirty = true;
+    }
+
     /// Outer frame dimensions are retained separately. A rail is optional
     /// chrome, so it must never make any of the session's windows unlayoutable.
     fn paneBoundsAt(self: *const Server, size: attachment.Size, sidebar_width: ?u16) layout.Rect {
@@ -1245,9 +1269,8 @@ pub const Server = struct {
 
     fn clampCopyCursorToFocusedPane(self: *Server) void {
         if (!self.ui.scrolling or self.session.openCount() == 0) return;
-        const window = self.session.active();
-        const pane = window.panes.get(window.focused_pane orelse return) orelse return;
-        self.ui.clampCopyCursor(pane.rect);
+        const rect = self.session.active().focusedRect() orelse return;
+        self.ui.clampCopyCursor(rect);
     }
 
     fn relayoutAt(self: *Server, bounds: layout.Rect, size: attachment.Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
@@ -1257,13 +1280,18 @@ pub const Server = struct {
                 defer scratch.deinit(self.allocator);
                 const separators = if (index == self.session.active_window) active_separators else &scratch;
                 try window.computeRects(bounds, separators);
-                var iterator = window.panes.valueIterator();
-                while (iterator.next()) |pane| try pane.resizeHandle(.{
-                    .columns = pane.rect.width,
-                    .rows = pane.rect.height,
-                    .cell_width = size.cell_width,
-                    .cell_height = size.cell_height,
-                });
+                window.viewport = .{ .x = 0, .y = 0, .width = size.columns, .height = size.rows };
+                var iterator = window.panes.iterator();
+                while (iterator.next()) |entry| {
+                    const pane = entry.value_ptr;
+                    const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse pane.rect;
+                    try pane.resizeHandle(.{
+                        .columns = rect.width,
+                        .rows = rect.height,
+                        .cell_width = size.cell_width,
+                        .cell_height = size.cell_height,
+                    });
+                }
             }
         }
     }
@@ -1437,7 +1465,8 @@ pub const Server = struct {
             var label_count: usize = 0;
             for (self.ui.pane_labels[0..self.ui.pane_label_count]) |label| {
                 const pane = window.panes.get(label.pane) orelse continue;
-                label_items[label_count] = .{ .key = label.key, .rect = pane.rect, .focused = label.pane == window.focused_pane };
+                const rect = window.visibleRect(label.pane, pane.rect) orelse continue;
+                label_items[label_count] = .{ .key = label.key, .rect = rect, .focused = label.pane == window.focused_pane };
                 label_count += 1;
             }
             overlay = .{ .pane_labels = .{
@@ -1456,7 +1485,7 @@ pub const Server = struct {
         self.presentation.overlay_damage.clear();
         const bounds = self.paneBounds();
         var sidebar_items: [session_mod.MaxWindows]compositor.SidebarItem = undefined;
-        const sidebar: ?compositor.SidebarView = if (bounds.x == 0) null else view: {
+        const sidebar: ?compositor.SidebarView = if (bounds.x == 0 or active_window.zoomed) null else view: {
             var count: usize = 0;
             while (self.session.orderedId(count)) |id| : (count += 1) {
                 const window = &self.session.windows[id].?;
@@ -2180,8 +2209,9 @@ pub const Server = struct {
         const pane = window.panes.get(window.focused_pane orelse return) orelse return;
         const handle = pane.handle orelse return;
         const previous_offset = ui.scroll_offset;
-        const height = pane.rect.height;
-        const width = pane.rect.width;
+        const rect = window.focusedRect() orelse return;
+        const height = rect.height;
+        const width = rect.width;
 
         if (ui.copy_search_editing) {
             if (byte == 0x1b or byte == '\r' or byte == '\n') {
@@ -2517,6 +2547,8 @@ pub const Server = struct {
             effects.redraw = true;
         } else if (config.matches(.toggle_sidebar, byte)) {
             try self.setSidebar(if (ui.sidebar_width == null) config.sidebar_width else null);
+        } else if (config.matches(.toggle_zoom, byte)) {
+            try self.togglePaneZoom();
         } else if (config.matches(.session_details, byte)) {
             ui.session_details = true;
             effects.redraw = true;
@@ -2529,14 +2561,15 @@ pub const Server = struct {
             const window = session.active();
             const pane = window.panes.get(window.focused_pane orelse return) orelse return;
             const handle = pane.handle orelse return;
+            const rect = window.focusedRect() orelse return;
             ui.clearCopyMode();
             ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
             if (handle.cursor()) |cursor| {
-                ui.copy_cursor_x = @intCast(@min(cursor.x, pane.rect.width -| 1));
-                ui.copy_cursor_y = @intCast(@min(cursor.y, pane.rect.height -| 1));
+                ui.copy_cursor_x = @intCast(@min(cursor.x, rect.width -| 1));
+                ui.copy_cursor_y = @intCast(@min(cursor.y, rect.height -| 1));
             } else {
                 ui.copy_cursor_x = 0;
-                ui.copy_cursor_y = @intCast(pane.rect.height -| 1);
+                ui.copy_cursor_y = @intCast(rect.height -| 1);
             }
             handle.clearSelection();
             ui.scrolling = true;
@@ -2635,6 +2668,7 @@ pub const Server = struct {
         std.mem.swap(layout.Tree, &window.tree, &candidate);
         window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle });
         window.focused_pane = pane;
+        window.zoomed = false;
         return true;
     }
 
@@ -2704,10 +2738,9 @@ fn windowPosition(session: *const session_mod.Session, id: session_mod.WindowId)
 }
 
 fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.CopyCursor {
-    const window = session.active();
-    const pane = window.panes.get(window.focused_pane orelse return null) orelse return null;
-    if (ui.copy_cursor_x >= pane.rect.width or ui.copy_cursor_y >= pane.rect.height) return null;
-    return .{ .x = @intCast(pane.rect.x + ui.copy_cursor_x), .y = @intCast(pane.rect.y + ui.copy_cursor_y) };
+    const rect = session.active().focusedRect() orelse return null;
+    if (ui.copy_cursor_x >= rect.width or ui.copy_cursor_y >= rect.height) return null;
+    return .{ .x = @intCast(rect.x + ui.copy_cursor_x), .y = @intCast(rect.y + ui.copy_cursor_y) };
 }
 
 fn resizeDirection(config: *const config_mod.Config, byte: u8) ?window_mod.Direction {
@@ -2792,12 +2825,13 @@ fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, outp
     const pane = window.panes.get(window.focused_pane orelse return) orelse return;
     const handle = pane.handle orelse return;
     const cursor = handle.cursor() orelse return;
-    if (!cursor.visible or pane.rect.width == 0 or pane.rect.height == 0) {
+    const rect = window.focusedRect() orelse return;
+    if (!cursor.visible or rect.width == 0 or rect.height == 0) {
         try output.appendSlice(allocator, "\x1b[?25l");
         return;
     }
-    const x = pane.rect.x + @min(cursor.x, pane.rect.width - 1);
-    const y = pane.rect.y + @min(cursor.y, pane.rect.height - 1);
+    const x = rect.x + @min(cursor.x, rect.width - 1);
+    const y = rect.y + @min(cursor.y, rect.height - 1);
     var sequence: [64]u8 = undefined;
     const bytes = try std.fmt.bufPrint(&sequence, "\x1b[{d} q\x1b[?25h\x1b[{d};{d}H", .{ decscusrCode(cursor), y + 1, x + 1 });
     try output.appendSlice(allocator, bytes);
@@ -2990,6 +3024,60 @@ test "server relayout applies split geometry to both pane PTYs" {
     const added = window.panes.get(new_pane) orelse unreachable;
     try std.testing.expectEqual(@as(u16, 80), added.rect.width);
     try std.testing.expect(added.rect.height > 1);
+}
+
+test "prefix zoom fills the terminal and restores the split view" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell);
+    defer server.deinit();
+    const config: config_mod.Config = .{};
+    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null, .disconnect_policy = .retain_session };
+    const toggle = &.{ config.prefix, 'z' };
+    var effects: Server.InputEffects = .{};
+    const window = server.session.active();
+    try server.handleInput(&context, toggle, &effects);
+    try std.testing.expect(!window.zoomed);
+
+    try std.testing.expect(try server.splitFocusedPaneWithLaunch(shell, .horizontal, null, null));
+    try server.setSidebar(24);
+    const focused = window.focused_pane.?;
+    const left = window.panes.get(0).?;
+    const right = window.panes.get(focused).?;
+    const ratios = try @import("mux_geometry.zig").capture(&window.tree);
+    const journal_count = server.session.journal.events.items.len;
+    c.ghostty_terminal_vt_write(@ptrCast(left.handle.?.terminal()), "L", 1);
+    c.ghostty_terminal_vt_write(@ptrCast(right.handle.?.terminal()), "R", 1);
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+
+    server.presentation.full_redraw_pending = false;
+    try server.handleInput(&context, toggle, &effects);
+    try std.testing.expect(window.zoomed);
+    try std.testing.expect(server.presentation.full_redraw_pending);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expectEqual(journal_count, server.session.journal.events.items.len);
+    try std.testing.expectEqual(server.size, try terminalSize(right.handle.?.fd()));
+    try std.testing.expectEqual(left.rect.width, (try terminalSize(left.handle.?.fd())).columns);
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+    const target = &server.presentation.desired;
+    try std.testing.expectEqualStrings("R", target.grapheme(target.cell(0, 0).*, 0));
+    for ([_]u16{ 23, left.rect.x, left.rect.right(), right.rect.x }) |x| {
+        try std.testing.expectEqualStrings("", target.grapheme(target.cell(x, 0).*, 0));
+    }
+
+    try std.testing.expect(try server.resize(.{ .columns = 100, .rows = 30 }));
+    try std.testing.expectEqual(server.size, try terminalSize(right.handle.?.fd()));
+    try server.handleInput(&context, toggle, &effects);
+    try std.testing.expect(!window.zoomed);
+    try std.testing.expectEqual(focused, window.focused_pane.?);
+    try std.testing.expectEqualDeep(ratios, try @import("mux_geometry.zig").capture(&window.tree));
+    const restored_left = window.panes.get(0).?.rect;
+    const restored_right = window.panes.get(focused).?.rect;
+    try std.testing.expectEqual(restored_right.width, (try terminalSize(right.handle.?.fd())).columns);
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+    try std.testing.expectEqualStrings("L", target.grapheme(target.cell(restored_left.x, 0).*, 0));
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(restored_left.right(), 0).*, 0));
+    try std.testing.expectEqualStrings("R", target.grapheme(target.cell(restored_right.x, 0).*, 0));
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(23, 0).*, 0));
 }
 
 test "sidebar toggle resizes PTYs without changing split ratios or journaling" {

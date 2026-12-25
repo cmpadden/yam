@@ -40,6 +40,7 @@ pub const Action = enum(u8) {
     paste,
     split_vertical,
     split_horizontal,
+    toggle_zoom,
     focus_next,
     focus_left,
     focus_down,
@@ -89,7 +90,7 @@ pub const Action = enum(u8) {
     pub const count: usize = @backingInt(Action._count);
     /// Actions displayed by the session-details modal. Their names and current
     /// bindings come from this registry, never a separately maintained help string.
-    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .detach, .scroll_mode, .new_window, .session_snapshot };
+    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .toggle_zoom, .detach, .scroll_mode, .new_window, .session_snapshot };
 
     const config_names = [_][]const u8{
         "detach",
@@ -106,6 +107,7 @@ pub const Action = enum(u8) {
         "paste",
         "split-vertical",
         "split-horizontal",
+        "toggle-zoom",
         "focus-next",
         "focus-left",
         "focus-down",
@@ -169,6 +171,7 @@ pub const Action = enum(u8) {
             .session_snapshot => "save session snapshot",
             .picker => "window picker",
             .toggle_sidebar => "toggle window sidebar",
+            .toggle_zoom => "toggle pane zoom",
             .pane_labels => "pane labels",
             .detach => "detach",
             .scroll_mode => "copy mode",
@@ -193,6 +196,7 @@ pub const Action = enum(u8) {
             .paste => Binding.init(&.{']'}),
             .split_vertical => Binding.init(&.{'v'}),
             .split_horizontal => Binding.init(&.{'s'}),
+            .toggle_zoom => Binding.init(&.{'z'}),
             .focus_next => Binding.init(&.{'o'}),
             .focus_left => Binding.init(&.{'h'}),
             .focus_down => Binding.init(&.{'j'}),
@@ -486,6 +490,7 @@ pub const DefaultFile =
     \\bind-paste = ]
     \\bind-split-vertical = v
     \\bind-split-horizontal = s
+    \\bind-toggle-zoom = z
     \\bind-focus-next = o
     \\bind-focus-left = h
     \\bind-focus-down = j
