@@ -2,6 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const pane_label = @import("pane_label.zig");
+const Activity = @import("pane.zig").Activity;
 const snapshot = @import("snapshot.zig");
 const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
@@ -14,7 +15,7 @@ const Size = @import("geometry.zig").Size;
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
 pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, sidebar: ?SidebarView, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
-    if (full) damage.markAll();
+    if (full) damage.markAll() else if (sidebar) |view| view.markActivityDamage(desired, damage);
 
     var iterator = window.panes.iterator();
     while (iterator.next()) |entry| {
@@ -116,23 +117,44 @@ pub const ModalTheme = struct {
     accent: frame.Color = .default,
 };
 
-pub const SidebarItem = struct { values: text_fmt.Values, selected: bool };
+fn activityGlyph(activity: Activity) []const u8 {
+    return switch (activity) {
+        .none => "",
+        .working => "~",
+        .done => "+",
+        .failed => "x",
+        .blocked => "!",
+    };
+}
+
+pub const SidebarItem = struct { values: text_fmt.Values, selected: bool, activity: Activity = .none };
 pub const SidebarView = struct {
     rect: layout.Rect,
     items: []const SidebarItem,
     format: *const text_fmt.Format = &text_fmt.default_sidebar,
+
+    fn firstVisible(self: SidebarView) usize {
+        for (self.items, 0..) |item, index| {
+            if (item.selected) return index + 1 -| self.rect.height;
+        }
+        return 0;
+    }
+
+    fn markActivityDamage(self: SidebarView, target: *const frame.Frame, damage: *frame.Damage) void {
+        if (self.rect.width <= 1) return;
+        const x = self.rect.x;
+        // OSC reports need not damage any terminal cells. Compare against the
+        // existing projection rather than retaining another activity cache.
+        for (self.items[self.firstVisible()..], self.rect.y..) |item, y| {
+            if (y == self.rect.bottom()) break;
+            if (damage.rows[y] == 0 and !std.mem.eql(u8, activityGlyph(item.activity), target.grapheme(target.cell(x, y).*, y))) damage.mark(y);
+        }
+    }
 };
 
 fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, damage: *const frame.Damage) !void {
     const rect = view.rect;
-    const capacity = rect.height;
-    var start: usize = 0;
-    for (view.items, 0..) |item, index| {
-        if (item.selected) {
-            start = index + 1 -| capacity;
-            break;
-        }
-    }
+    const start = view.firstVisible();
     const divider = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
     const edge = rect.right() - 1;
     for (rect.y..rect.bottom(), 0..) |y, row| {
@@ -142,7 +164,8 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, da
         const selected = if (item) |entry| entry.selected else false;
         const style = frame.Style{ .foreground = theme.foreground, .background = theme.background, .inverse = selected };
         try target.set(edge, y, "│", .text, divider);
-        for (rect.x..edge) |x| try target.set(x, y, "", .text, style);
+        if (rect.x < edge) try target.set(rect.x, y, activityGlyph(if (item) |entry| entry.activity else .none), .text, style);
+        for (@min(rect.x + 1, edge)..edge) |x| try target.set(x, y, "", .text, style);
         if (item) |entry| {
             // A window name is longer than any numeric field can be.
             // Expand before clipping so even Unicode spanning substitutions
@@ -153,7 +176,7 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, da
     }
 }
 
-pub const WindowListItem = struct { id: u16, name: []const u8, selected: bool };
+pub const WindowListItem = struct { id: u16, name: []const u8, selected: bool, activity: Activity = .none };
 pub const PickerView = struct { query: []const u8, items: []const WindowListItem, bindings: []const BindingHint = &.{} };
 pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
 pub const PaneLabelView = struct {
@@ -474,6 +497,7 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
             for (x - 1..end + 1) |column| desired.setBlank(column, y, style);
             try textAt(desired, x, y, "›", style);
         }
+        try textAt(desired, x + 1, y, activityGlyph(item.activity), style);
         var line: [window_mod.NameMax + 8]u8 = undefined;
         const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ item.id, item.name });
         try labelAt(desired, x + 2, y, end, value, style);
@@ -650,9 +674,11 @@ test "picker follows selection, clips long queries and shows configured hints" {
     var items: [10]WindowListItem = @splat(.{ .id = 2, .name = "build", .selected = false });
     const query: [512]u8 = @splat('x');
     items[9].selected = true;
+    items[9].activity = .blocked;
     const view = PickerView{ .items = &items, .query = &query, .bindings = &.{.{ .keys = "z", .label = "select" }} };
     try composePicker(view, &target, .{});
     try std.testing.expectEqualStrings("›", target.grapheme(target.cell(3, 3).*, 3));
+    try std.testing.expectEqualStrings("!", target.grapheme(target.cell(4, 3).*, 3));
     try std.testing.expect(target.cell(37, 3).style.inverse);
     try std.testing.expect(!target.cell(37, 2).style.inverse);
     try std.testing.expectEqualStrings("z", target.grapheme(target.cell(3, 4).*, 4));

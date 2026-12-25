@@ -1430,7 +1430,8 @@ pub const Server = struct {
             } }
         else if (options.picker) |value| picker: {
             for (value.matches[0..value.match_count], 0..) |id, index| {
-                picker_items[index] = .{ .id = id, .name = self.session.windows[id].?.nameSlice(), .selected = index == value.selected };
+                const window = &self.session.windows[id].?;
+                picker_items[index] = .{ .id = id, .name = window.nameSlice(), .selected = index == value.selected, .activity = window.activity() };
             }
             break :picker .{ .picker = .{
                 .query = value.query.items,
@@ -1497,6 +1498,7 @@ pub const Server = struct {
                         .active_pane_id = window.focused_pane,
                     },
                     .selected = id == self.session.active_window,
+                    .activity = window.activity(),
                 };
             }
             break :view .{
@@ -1505,8 +1507,6 @@ pub const Server = struct {
                 .format = &options.config.sidebar_format,
             };
         };
-        // Window and pane metadata mutations already request a full redraw;
-        // on PTY output the rail only needs to be restored on damaged rows.
         const now_ms = monotonicMilliseconds();
         try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, now_ms);
         const previous_images = self.presentation.images;
@@ -1828,9 +1828,12 @@ pub const Server = struct {
     }
 
     /// Flushes pending pane input and drains ready PTY output under a shared
-    /// byte budget. Returns true when the active window produced output.
+    /// byte budget. Redraw on active output or visible activity changes.
     fn drainPanes(self: *Server, now_ms: u64) bool {
         var redraw = false;
+        const show_activity = self.attachment.attached() and (self.ui.picker != null or
+            (self.session.openCount() != 0 and self.ui.sidebar_width != null and
+                !self.session.active().zoomed and self.paneBounds().x != 0));
         // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
         // stay readable and are picked up by the next poll turn.
         var drain_budget: usize = 256 * 1024;
@@ -1843,11 +1846,13 @@ pub const Server = struct {
             if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch |err| self.diagnostics.pane_input.record(err);
             // One bounded VT write per pane per poll turn gives stdin and
             // other panes a scheduling point even while a command floods us.
+            const active = target.window == self.session.active_window;
+            const previous = if (!redraw and !active and show_activity) handle.programStatus().activity() else null;
             switch (handle.drain()) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);
                     pane.updateRenderHold(now_ms);
-                    if (target.window == self.session.active_window) redraw = true;
+                    if (active or (previous != null and previous.? != handle.programStatus().activity())) redraw = true;
                 },
                 .would_block, .eof, .failed => {},
             }
@@ -3156,6 +3161,39 @@ test "sidebar format uses the pane count and focus of each window" {
     }
     try std.testing.expect(target.cell(1, 0).style.inverse);
     try std.testing.expect(!target.cell(1, 1).style.inverse);
+}
+
+test "window activity comes from unfocused panes and damages sidebar rows on report-only updates" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const main = try server.session.createWindow("main");
+    const work = try server.session.createWindow("work");
+    const window = &server.session.windows[work].?;
+    const right = try window.splitFocused(.horizontal);
+    const left_handle = try pane_mod.Handle.spawn("/bin/sh", 20, 10);
+    try window.attachHandle(0, left_handle);
+    const right_handle = try pane_mod.Handle.spawn("/bin/sh", 20, 10);
+    try window.attachHandle(right, right_handle);
+    try server.session.selectWindow(main);
+    try server.setSidebar(config_mod.Config.default_sidebar_width);
+    const config: config_mod.Config = .{};
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+
+    const cases = [_]struct { handle: pane_mod.Handle, report: []const u8, glyph: []const u8 }{
+        .{ .handle = right_handle, .report = "\x1b]7501;state=working\x07", .glyph = "~" },
+        .{ .handle = left_handle, .report = "\x1b]7501;state=blocked\x07", .glyph = "!" },
+        .{ .handle = left_handle, .report = "\x1b]133;A\x07", .glyph = "~" },
+        .{ .handle = right_handle, .report = "\x1b]7501;state=done\x07", .glyph = "+" },
+        .{ .handle = right_handle, .report = "\x1b]7501;state=clear\x07", .glyph = "" },
+    };
+    for (cases) |case| {
+        c.ghostty_terminal_vt_write(@ptrCast(case.handle.terminal()), case.report.ptr, case.report.len);
+        try server.render(Server.RenderOptions.fromConfig(&config, false));
+        const target = &server.presentation.desired;
+        try std.testing.expectEqualStrings(case.glyph, target.grapheme(target.cell(0, 1).*, 1));
+    }
+    try std.testing.expectEqual(main, server.session.active_window);
+    try std.testing.expectEqual(right, window.focused_pane.?);
 }
 
 test "sidebar auto-hides when an inactive window cannot fit and returns on resize" {
