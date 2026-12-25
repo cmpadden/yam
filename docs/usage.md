@@ -156,6 +156,18 @@ screen. It does not move the viewport or alter copy mode. `truncated` flags
 rows or bytes omitted by these limits, not history already lost from the
 terminal. Treat captured text as untrusted data.
 
+### Coding agents
+
+The project-local [yam skill](../.agents/skills/yam/SKILL.md) teaches the
+`whoami` → `run` → `wait` → `capture` workflow. Pi and Codex can discover it in
+the yam checkout. To make it available in other projects, copy the `yam` skill
+directory to `~/.agents/skills/` for Pi or Codex, or `~/.claude/skills/` for
+Claude Code (adjust for your harness's configuration directory). No startup
+hooks or agent settings are installed by yam. Pane controls still use the
+harness's normal command approvals; the skill does not grant extra access.
+
+### Other pane and window commands
+
 For the commands below, omit `--session` when only one live session exists. Pane IDs are scoped to a
 window; use `--window` and `--pane` to override the active window and focused
 pane. `window list --window <id>` filters the listing. `window rename` and
