@@ -8,7 +8,11 @@ yam (yet another multiplexer) is a terminal multiplexer with persistent sessions
 
 ## Installation
 
-Download the [latest release](https://github.com/cmpadden/yam/releases/latest) for macOS (Apple Silicon) or Linux (x86-64).
+```sh
+curl -fsSL https://raw.githubusercontent.com/cmpadden/yam/main/scripts/install.sh | sh
+```
+
+## Quick start
 
 ```sh
 yam session create work  # start and attach
