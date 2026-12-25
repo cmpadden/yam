@@ -235,6 +235,15 @@ pub const LiveRef = struct {
     }
 };
 
+/// JSON projection used by discovery and launch. The referenced bytes live
+/// only until the synchronous response has been serialized.
+pub const Address = struct {
+    session_id: []const u8,
+    window_id: u16,
+    pane_id: u32,
+    pane_ref: []const u8,
+};
+
 pub const Handle = struct {
     raw: *c.YamPane,
     render_cache: snapshot_mod.RenderCache,
@@ -245,11 +254,36 @@ pub const Handle = struct {
     }
 
     pub fn spawnInSession(shell: [*:0]const u8, command: ?[*:0]const u8, cwd: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
+        return spawnWith(.{ .shell = .{ .path = shell, .command = command } }, cwd, columns, rows, session_id);
+    }
+
+    pub const Launch = union(enum) {
+        shell: struct { path: [*:0]const u8, command: ?[*:0]const u8 },
+        argv: [:null]const ?[*:0]const u8,
+    };
+
+    pub fn spawnWith(launch: Launch, cwd: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
         const live_ref = if (session_id != null) try LiveRef.generate() else null;
-        const raw = c.yam_pane_create(shell, command, cwd, columns, rows, session_id, if (live_ref) |*ref| &ref.bytes else null) orelse return error.SpawnFailed;
+        const ref_ptr: ?[*:0]const u8 = if (live_ref) |*ref| &ref.bytes else null;
+        const raw = switch (launch) {
+            .shell => |shell| c.yam_pane_create(shell.path, shell.command, cwd, columns, rows, session_id, ref_ptr, null),
+            .argv => |argv| c.yam_pane_create(null, null, cwd, columns, rows, session_id, ref_ptr, @ptrCast(argv.ptr)),
+        } orelse return error.SpawnFailed;
         errdefer c.yam_pane_destroy(raw);
         const cache = try snapshot_mod.RenderCache.init();
         return .{ .raw = raw, .render_cache = cache, .live_ref = live_ref };
+    }
+
+    pub fn start(self: Handle) !void {
+        if (!c.yam_pane_start(self.raw, true)) return error.SpawnFailed;
+    }
+
+    pub fn cancelStart(self: Handle) void {
+        _ = c.yam_pane_start(self.raw, false);
+    }
+
+    pub fn closePty(self: Handle) void {
+        c.yam_pane_close_pty(self.raw);
     }
 
     pub fn deinit(self: *Handle) void {
@@ -620,7 +654,17 @@ pub const Handle = struct {
     }
 
     pub fn exited(self: Handle) bool {
-        return c.yam_pane_exited(self.raw);
+        return self.reap() != null;
+    }
+
+    pub const Exit = union(enum) { exited: u8, signaled: u32, unavailable };
+
+    pub fn reap(self: Handle) ?Exit {
+        var result: c.YamProcessExit = undefined;
+        if (!c.yam_pane_reap(self.raw, &result)) return null;
+        if (result.code >= 0) return .{ .exited = @intCast(result.code) };
+        if (result.signal > 0) return .{ .signaled = @intCast(result.signal) };
+        return .unavailable;
     }
 
     fn viewportGridRef(self: Handle, point: Point) !c.GhosttyGridRef {
@@ -746,6 +790,29 @@ test "pane child receives its yam session ID and live reference" {
     var expected: [LiveRef.Uuid.length + 2]u8 = undefined;
     const tag = try std.fmt.bufPrint(&expected, "<{s}>", .{&handle.live_ref.?.bytes});
     try std.testing.expect(std.mem.indexOf(u8, text.items, tag) != null);
+}
+
+test "direct pane commands wait for release and report the actual exit" {
+    const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", "test \"$#\" = 2 && test -z \"$1\" && test \"$2\" = 'a b;*' && exit 7; exit 9", "fixture", "", "a b;*" };
+    var canceled = try Handle.spawnWith(.{ .argv = &argv }, null, 80, 24, null);
+    defer canceled.deinit();
+    canceled.cancelStart();
+    var started = try Handle.spawnWith(.{ .argv = &argv }, null, 80, 24, null);
+    defer started.deinit();
+    try std.testing.expectEqual(null, started.reap());
+    try started.start();
+    const cases = [_]struct { handle: Handle, code: u8 }{
+        .{ .handle = canceled, .code = 126 },
+        .{ .handle = started, .code = 7 },
+    };
+    for (cases) |case| {
+        const result = for (0..200) |_| {
+            if (case.handle.reap()) |exit| break exit;
+            _ = c.usleep(5_000);
+        } else return error.TestChildDidNotExit;
+        try std.testing.expectEqual(Handle.Exit{ .exited = case.code }, result);
+        try std.testing.expectEqual(null, case.handle.reap());
+    }
 }
 
 test "pane runs a configured shell command" {

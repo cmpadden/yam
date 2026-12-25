@@ -125,7 +125,13 @@ _yam_complete() {
         pane)
             action=${words[2]}
             if (( cword == 2 )); then
-                COMPREPLY=( $(compgen -W 'list split focus close resize send-keys' -- "$cur") )
+                COMPREPLY=( $(compgen -W 'list split run focus close resize send-keys' -- "$cur") )
+                return
+            fi
+            if [[ $action == run ]]; then
+                if (( !command_mode )) && [[ $prev != --beside && $prev != --cwd && $prev != --session ]]; then
+                    COMPREPLY=( $(compgen -W '-v -h --cwd --session --beside --' -- "$cur") )
+                fi
                 return
             fi
             case $prev in

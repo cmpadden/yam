@@ -803,6 +803,10 @@ pub const Server = struct {
     fn handleControl(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !void {
         const output = &control.output;
         const operation = request.operationValue() orelse return error.InvalidControl;
+        if (operation == .pane_run) {
+            if (retry != null) return error.RequestUnsupported;
+            return self.launchPaneRun(control, request, payload);
+        }
         if (operation == .pane_resolve) {
             if (retry != null) return error.RequestUnsupported;
             if (request.window_id != std.math.maxInt(u16) or request.pane_id != std.math.maxInt(u32)) return error.InvalidControl;
@@ -945,7 +949,7 @@ pub const Server = struct {
             },
             .pane_close => if (payload.len != 0) return error.InvalidControl else .{ .pane_close = if (request.pane_id == std.math.maxInt(u32)) target_window.focused_pane orelse return error.PaneNotFound else request.pane_id },
             .session_detach => if (payload.len != 0) return error.InvalidControl else .session_detach,
-            .window_list, .pane_list, .session_inspect, .session_delete, .pane_resolve => unreachable,
+            .window_list, .pane_list, .session_inspect, .session_delete, .pane_resolve, .pane_run => unreachable,
         };
         const retry_outcome = if (retry != null) try self.retryOutcome(request, intent, targeted_window) else null;
         if (retry) |key| try self.session.journal.beginRequest(.{ .request = key, .digest = digest, .outcome = retry_outcome.? });
@@ -987,6 +991,38 @@ pub const Server = struct {
         const result = protocol.ControlResult{ .operation = request.operation, .window_id = if (retry_outcome) |value| value.window_id else result_value.window_id, .pane_id = if (retry_outcome) |value| value.pane_id else result_value.pane_id };
         try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
         if (self.session.openCount() == 0) self.stop();
+    }
+
+    fn launchPaneRun(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8) !void {
+        if (request.window_id != std.math.maxInt(u16) or request.pane_id != std.math.maxInt(u32)) return error.InvalidControl;
+        const direction: layout.SplitDirection = switch (request.directionValue() orelse return error.InvalidControl) {
+            .horizontal => .horizontal,
+            .vertical => .vertical,
+        };
+        const launch = @import("pane_run.zig").Request.decode(payload) catch return error.InvalidControl;
+        const source = self.resolveLivePane(launch.beside) orelse return error.PaneNotFound;
+        if (self.sessionId() == null) return error.InvalidControl;
+        const pane = try self.splitPaneWithLaunch(source.window, source.pane, direction, .{ .argv = launch.argv() }, if (launch.cwd) |cwd| cwd.ptr else null);
+        const handle = self.session.windows[source.window].?.panes.get(pane).?.handle.?;
+        // Until this control turn finishes, a gated child cannot execute the
+        // command. In particular journal failure never runs submitted argv.
+        errdefer handle.cancelStart();
+        const ref = handle.live_ref.?;
+        const address: pane_mod.Address = .{ .session_id = self.sessionIdSlice(), .window_id = source.window, .pane_id = pane, .pane_ref = &ref.bytes };
+        var bytes: [192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        try std.json.Stringify.value(address, .{}, &writer);
+        try writer.writeByte('\n');
+        try self.relayout();
+        try control.response.appendSlice(self.allocator, writer.buffered());
+        self.ui.clearLabels();
+        self.presentation.frame_dirty = self.attachment.attached();
+        self.presentation.full_redraw_pending = self.attachment.attached();
+        _ = self.notifyLifecycle();
+        // Once committed, the returned reference is useful even if the child
+        // died before release. Its actual waitpid outcome remains observable.
+        handle.start() catch |err| self.diagnostics.spawn.record(err);
+        control.text_response = true;
     }
 
     fn requestDelete(self: *Server) !void {
@@ -1690,7 +1726,7 @@ pub const Server = struct {
             }
 
             if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
-            if (try self.reapExitedPanes()) effects.layout_changed = true;
+            try self.reapExitedPanes(&effects);
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
@@ -1794,6 +1830,7 @@ pub const Server = struct {
                 var iterator = window.panes.iterator();
                 while (iterator.next()) |entry| {
                     const handle = entry.value_ptr.handle orelse continue;
+                    if (handle.fd() < 0) continue;
                     const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
                     try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = events, .revents = 0 });
                     try targets.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
@@ -1866,18 +1903,25 @@ pub const Server = struct {
             const window = &(self.session.windows[target.window] orelse continue);
             const pane = window.panes.getPtr(target.pane) orelse continue;
             const handle = pane.handle orelse continue;
+            if (handle.fd() != poll_fd.fd) continue;
             if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch |err| self.diagnostics.pane_input.record(err);
             // One bounded VT write per pane per poll turn gives stdin and
             // other panes a scheduling point even while a command floods us.
             const active = target.window == self.session.active_window;
             const previous = if (!redraw and !active and show_activity) handle.programStatus().activity() else null;
-            switch (handle.drain()) {
+            const drained = handle.drain();
+            switch (drained) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);
                     pane.updateRenderHold(now_ms);
                     if (active or (previous != null and previous.? != handle.programStatus().activity())) redraw = true;
                 },
-                .would_block, .eof, .failed => {},
+                .eof, .failed => if (pane.run) |*execution| {
+                    execution.output = if (drained == .eof) .eof else .failed;
+                    pane.discardInput();
+                    handle.closePty();
+                },
+                .would_block => {},
             }
         }
         return redraw;
@@ -1932,20 +1976,24 @@ pub const Server = struct {
         }
     }
 
-    /// Removes panes whose process exited and closes windows left empty.
-    /// Returns true when the tree changed.
-    fn reapExitedPanes(self: *Server) !bool {
+    /// Ordinary shells close on exit. Direct runs retain the terminal and
+    /// waitpid result independently of the remaining PTY output.
+    fn reapExitedPanes(self: *Server, effects: *InputEffects) !void {
         const session = &self.session;
-        var layout_changed = false;
         self.resetClosedPanes();
         const closed = &self.closed_panes;
         for (&session.windows, 0..) |*maybe_window, window_index| {
             if (maybe_window.*) |*window| {
                 var iterator = window.panes.iterator();
                 while (iterator.next()) |entry| {
-                    if (entry.value_ptr.handle) |handle| {
-                        if (handle.exited()) try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
-                    }
+                    const pane = entry.value_ptr;
+                    const handle = pane.handle orelse continue;
+                    const outcome = handle.reap() orelse continue;
+                    if (pane.run) |*execution| {
+                        execution.exit = outcome;
+                        pane.discardInput();
+                        effects.redraw = true;
+                    } else try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
                 }
             }
         }
@@ -1954,9 +2002,8 @@ pub const Server = struct {
             const clear_scroll = self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane;
             try session.closePane(target.window, target.pane, true);
             if (clear_scroll) self.ui.clearCopyMode();
-            layout_changed = true;
+            effects.layout_changed = true;
         }
-        return layout_changed;
     }
 
     // ------------------------------------------------------------------
@@ -2110,6 +2157,14 @@ pub const Server = struct {
         writeFocused(&self.session, encoded) catch |err| switch (err) {
             // Don't send a partial paste or terminate the session for a full queue.
             error.PaneInputBackpressure => self.pasteNotice("Paste exceeds available pane input space", now_ms, effects),
+            error.RunInputClosed => self.pasteNotice("This pane no longer accepts input", now_ms, effects),
+            else => return err,
+        };
+    }
+
+    fn writeInteractive(self: *Server, bytes: []const u8, now_ms: u64, effects: *InputEffects) !void {
+        writeFocused(&self.session, bytes) catch |err| switch (err) {
+            error.RunInputClosed => self.pasteNotice("This pane no longer accepts input", now_ms, effects),
             else => return err,
         };
     }
@@ -2152,7 +2207,7 @@ pub const Server = struct {
                     // journal entries.
                     const start = byte_index - 1;
                     byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
-                    try writeFocused(&self.session, input[start..byte_index]);
+                    try self.writeInteractive(input[start..byte_index], now_ms, effects);
                 }
             } else {
                 self.ui.prefix_pending = false;
@@ -2176,7 +2231,7 @@ pub const Server = struct {
                 window.focused_pane = pane_id;
             }
         } else if (!config.matches(.pane_label_cancel, byte)) {
-            try writeFocused(session, &.{byte});
+            try self.writeInteractive(&.{byte}, monotonicMilliseconds(), effects);
         }
         effects.redraw = true;
     }
@@ -2549,7 +2604,7 @@ pub const Server = struct {
         const session = &self.session;
         const ui = &self.ui;
         if (byte == config.prefix) {
-            try writeFocused(session, &.{byte});
+            try self.writeInteractive(&.{byte}, now_ms, effects);
         } else if (config.matches(.detach, byte)) {
             try self.clientDisconnected(context.disconnect_policy == .retain_session);
         } else if (config.matches(.new_window, byte)) {
@@ -2663,16 +2718,31 @@ pub const Server = struct {
     }
 
     fn splitFocusedPaneWithLaunch(self: *Server, shell: [*:0]const u8, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
-        const session = &self.session;
-        const window = session.active();
+        const window = self.session.active();
         const split_source = window.focused_pane orelse {
             self.diagnostics.spawn.record(error.NoFocusedPane);
             return false;
         };
+        _ = self.splitPaneWithLaunch(self.session.active_window, split_source, direction, .{ .shell = .{ .path = shell, .command = command } }, cwd) catch |err| switch (err) {
+            error.SpawnFailed, error.RandomFailed => {
+                self.diagnostics.spawn.record(err);
+                return false;
+            },
+            else => return err,
+        };
+        return true;
+    }
+
+    fn splitPaneWithLaunch(self: *Server, window_id: u16, split_source: layout.PaneId, direction: layout.SplitDirection, launch: pane_mod.Handle.Launch, cwd: ?[*:0]const u8) !layout.PaneId {
+        const session = &self.session;
+        const window = &session.windows[window_id].?;
+        const focus = window.focused_pane orelse return error.PaneNotFound;
         var candidate = try window.tree.cloneLive(session.allocator);
         defer candidate.deinit();
         const pane = try candidate.splitPane(split_source, direction);
         _ = try @import("mux_geometry.zig").capture(&candidate);
+        const direct = launch == .argv;
+        if (direct and !candidate.fits(self.paneBoundsAt(self.size, null))) return error.InvalidResize;
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
         try window.panes.ensureUnusedCapacity(session.allocator, 1);
@@ -2687,17 +2757,22 @@ pub const Server = struct {
             const reported = source_handle.pwd(&inherited_cwd_buf) orelse break :inherited null;
             break :inherited if (c.access(reported.ptr, c.X_OK) == 0) reported.ptr else null;
         };
-        var handle = pane_mod.Handle.spawnInSession(shell, command, effective_cwd, 1, 1, self.sessionId()) catch |err| {
-            self.diagnostics.spawn.record(err);
-            return false;
-        };
+        var handle = try pane_mod.Handle.spawnWith(launch, effective_cwd, 1, 1, self.sessionId());
         errdefer handle.deinit();
-        _ = try session.journal.appendBatch(&.{.{ .kind = .pane_split, .target = .{ .window = session.active_window, .pane = pane }, .detail = .{ .split = if (direction == .vertical) .vertical else .horizontal }, .split_source = split_source }});
+        // Replay of a split selects its new pane. Restore the former focus
+        // in the same transaction for direct runs, without changing live focus.
+        const facts = [_]journal.Log.Fact{
+            .{ .kind = .pane_split, .target = .{ .window = window_id, .pane = pane }, .detail = .{ .split = if (direction == .vertical) .vertical else .horizontal }, .split_source = split_source },
+            .{ .kind = .pane_focused, .target = .{ .window = window_id, .pane = focus } },
+        };
+        _ = try session.journal.appendBatch(facts[0..if (direct) @as(usize, 2) else 1]);
         std.mem.swap(layout.Tree, &window.tree, &candidate);
-        window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle });
-        window.focused_pane = pane;
-        window.zoomed = false;
-        return true;
+        window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle, .run = if (direct) .{} else null });
+        if (!direct) {
+            window.focused_pane = pane;
+            window.zoomed = false;
+        }
+        return pane;
     }
 
     fn spawnMissingPanes(self: *Server, shell: [*:0]const u8) !void {
@@ -2748,8 +2823,8 @@ fn controlErrorCode(err: anyerror) ?protocol.ControlError.Code {
         error.WindowNotFound => .window_not_found,
         error.PaneNotFound => .pane_not_found,
         error.InvalidResize => .invalid_resize,
-        error.SpawnFailed, error.ControlFailed => .spawn_failed,
-        error.TooManyWindows, error.TooManyNodes, error.PaneIdentityExhausted, error.PaneInputBackpressure, error.InvalidMuxGeometry => .operation_failed,
+        error.SpawnFailed, error.RandomFailed, error.ControlFailed => .spawn_failed,
+        error.TooManyWindows, error.TooManyNodes, error.PaneIdentityExhausted, error.PaneInputBackpressure, error.RunInputClosed, error.InvalidMuxGeometry => .operation_failed,
         error.RequestConflict => .request_conflict,
         error.RequestExpired => .request_expired,
         error.RequestUnsupported => .request_unsupported,

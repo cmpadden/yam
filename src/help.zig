@@ -37,15 +37,17 @@ pub const Command = enum {
             \\
             \\All commands accept --session <name-or-id>.
             },
-            .pane => .{ .summary = "Split, focus, resize or send input to panes", .usage =
+            .pane => .{ .summary = "Run commands or manage panes", .usage =
             \\list
             \\split -v|-h [--pane <id>] [--cwd <dir>] [-- <command>]
+            \\run [-v|-h] [--session <id> --beside <ref>] [--cwd <dir>] -- /absolute/program [args...]
             \\focus <id>
             \\close [<id>]
             \\resize <direction> [amount] [--pane <id>]
             \\send-keys [--pane <id>] < bytes
             \\
-            \\All commands accept --session <name-or-id> and --window <id>.
+            \\Except for run, commands accept --session <name-or-id> and --window <id>.
+            \\Run targets the inherited pane unless both --session and --beside are given.
             \\Split: -v, --vertical or -h, --horizontal. Resize: left, right, up, down.
             },
             .whoami => .{ .summary = "Identify the pane this process inherited", .usage = "--json" },

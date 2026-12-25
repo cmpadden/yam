@@ -10,6 +10,8 @@ const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const table_mod = @import("table.zig");
 const help = @import("help.zig");
+const pane_mod = @import("pane.zig");
+const pane_run = @import("pane_run.zig");
 
 const c = @import("c");
 
@@ -52,7 +54,7 @@ fn run(init: std.process.Init) !void {
         .attach => return attachCommand(init, &args),
         .config => return configCommand(&args),
         .events => return eventsCommand(&args, reportMode(init)),
-        .pane => return paneCommand(&args, null),
+        .pane => return paneCommand(&args, init.minimal.environ, null),
         .whoami => {
             if (!equal(args.next(), "--json") or args.next() != null) return error.InvalidCommand;
             return whoami(init.minimal.environ);
@@ -67,7 +69,7 @@ fn run(init: std.process.Init) !void {
             const retry: @import("request_receipt.zig").Request = .{ .id = id, .base_sequence = base };
             const target = args.next() orelse return error.InvalidCommand;
             if (std.mem.eql(u8, target, "window")) return windowCommand(&args, retry);
-            if (std.mem.eql(u8, target, "pane")) return paneCommand(&args, retry);
+            if (std.mem.eql(u8, target, "pane")) return paneCommand(&args, init.minimal.environ, retry);
             return error.InvalidCommand;
         },
     }
@@ -134,6 +136,8 @@ fn errorMessage(err: anyerror) []const u8 {
         error.NotATerminal => "this command requires a terminal",
         error.NoPaneContext => "no live yam pane identity in this environment",
         error.InvalidPaneContext => "inherited yam pane identity is invalid",
+        error.InvalidPaneRef => "invalid live pane reference",
+        error.InvalidRun => "invalid pane run; use an absolute executable and cwd, at most 128 arguments and 16 KiB",
         error.StalePaneContext => "inherited yam pane no longer exists; select a target explicitly",
         error.ConnectFailed => "session is not reachable",
         error.ForeignSession => "refusing to connect to a session owned by another user",
@@ -160,20 +164,33 @@ fn errorMessage(err: anyerror) []const u8 {
     };
 }
 
+const PaneContext = struct {
+    session: transport.SessionId,
+    pane: pane_mod.LiveRef,
+
+    fn inherited(environ: std.process.Environ) !PaneContext {
+        const session = std.process.Environ.getPosix(environ, "YAM_SESSION") orelse return error.NoPaneContext;
+        const pane = std.process.Environ.getPosix(environ, "YAM_PANE") orelse return error.NoPaneContext;
+        return explicit(session, pane) catch return error.InvalidPaneContext;
+    }
+
+    fn explicit(session: []const u8, pane: []const u8) !PaneContext {
+        return .{ .session = try transport.SessionId.parse(session), .pane = try pane_mod.LiveRef.parse(pane) };
+    }
+};
+
 fn whoami(environ: std.process.Environ) !void {
-    const session = std.process.Environ.getPosix(environ, "YAM_SESSION") orelse return error.NoPaneContext;
-    const pane = std.process.Environ.getPosix(environ, "YAM_PANE") orelse return error.NoPaneContext;
-    const id = transport.SessionId.parse(session) catch return error.InvalidPaneContext;
-    const ref = @import("pane.zig").LiveRef.parse(pane) catch return error.InvalidPaneContext;
-    const paths = try registry.Paths.init(id);
+    const context = try PaneContext.inherited(environ);
+    const paths = try registry.Paths.init(context.session);
     const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_resolve), .direction = 0 };
-    const target = client.requestControl(paths.socketPath().ptr, request, &ref.bytes) catch |err| switch (err) {
+    const target = client.requestControl(paths.socketPath().ptr, request, &context.pane.bytes) catch |err| switch (err) {
         error.ControlPaneNotFound, error.ConnectFailed => return error.StalePaneContext,
         else => return err,
     };
     var bytes: [192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
-    try std.json.Stringify.value(.{ .session_id = id.slice(), .window_id = target.window_id, .pane_id = target.pane_id, .pane_ref = @as([]const u8, &ref.bytes) }, .{}, &writer);
+    const address: pane_mod.Address = .{ .session_id = context.session.slice(), .window_id = target.window_id, .pane_id = target.pane_id, .pane_ref = &context.pane.bytes };
+    try std.json.Stringify.value(address, .{}, &writer);
     try writer.writeByte('\n');
     try writeStdout(writer.buffered());
 }
@@ -306,8 +323,50 @@ fn windowCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) 
     try writeStdout(try std.fmt.bufPrint(&bytes, "window_id={d}\npane_id={d}\n", .{ result.window_id, result.pane_id }));
 }
 
-fn paneCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !void {
+fn launchPaneRun(args: anytype, environ: std.process.Environ) !void {
+    var session: ?[]const u8 = null;
+    var beside: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var direction: ?protocol.Control.Direction = null;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--session") and session == null) {
+            session = args.next() orelse return error.InvalidCommand;
+        } else if (std.mem.eql(u8, arg, "--beside") and beside == null) {
+            beside = args.next() orelse return error.InvalidCommand;
+        } else if (std.mem.eql(u8, arg, "--cwd") and cwd == null) {
+            cwd = args.next() orelse return error.InvalidCommand;
+            if (cwd.?.len == 0) return error.InvalidRun;
+        } else if (direction == null and (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "-h"))) {
+            direction = if (arg[1] == 'v') .vertical else .horizontal;
+        } else return error.InvalidCommand;
+    }
+    const executable = args.next() orelse return error.InvalidRun;
+    const context = if (session) |id| try PaneContext.explicit(id, beside orelse return error.InvalidCommand) else if (beside == null) try PaneContext.inherited(environ) else return error.InvalidCommand;
+    const allocator = std.heap.c_allocator;
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(allocator);
+    try pane_run.appendField(&payload, allocator, &context.pane.bytes);
+    try pane_run.appendField(&payload, allocator, cwd orelse "");
+    try pane_run.appendField(&payload, allocator, executable);
+    while (args.next()) |arg| try pane_run.appendField(&payload, allocator, arg);
+    _ = try pane_run.Request.decode(payload.items);
+    const paths = try registry.Paths.init(context.session);
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_run), .direction = @backingInt(direction orelse .vertical) };
+    const output = client.requestText(paths.socketPath().ptr, request, payload.items, allocator) catch |err| switch (err) {
+        error.ControlPaneNotFound, error.ConnectFailed => return error.StalePaneContext,
+        else => return err,
+    };
+    defer allocator.free(output);
+    try writeStdout(output);
+}
+
+fn paneCommand(args: anytype, environ: std.process.Environ, retry: ?@import("request_receipt.zig").Request) !void {
     const action = args.next() orelse return error.InvalidCommand;
+    if (std.mem.eql(u8, action, "run")) {
+        if (retry != null) return error.RequestUnsupported;
+        return launchPaneRun(args, environ);
+    }
     if (std.mem.eql(u8, action, "list")) {
         if (retry != null) return error.RequestUnsupported;
         var session_name: ?[]const u8 = null;
