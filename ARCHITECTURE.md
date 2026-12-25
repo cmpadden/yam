@@ -1,9 +1,26 @@
 # yam architecture
 
+## Live session
+
+<p align="center">
+  <img src="assets/yam-live-session.svg" width="720" alt="The client sends input over a Unix socket to the daemon, which writes it to the pane's PTY. The daemon emulates pane output with libghostty and sends the composed display back to the client.">
+</p>
+
 A session daemon owns the window and pane layout, the PTYs, and the live terminal
 state. Each pane is emulated by libghostty. An attached client sends input and
 terminal dimensions and receives the composed terminal display. Local control
 commands talk to the daemon without replacing the attached client.
+
+## Attaching locally or over SSH
+
+<p align="center">
+  <img src="assets/yam-connections.svg" width="640" alt="Locally, the yam client and daemon share your computer. Remotely, your computer connects over SSH and both yam processes run on the remote host. Their Unix socket stays on that host.">
+</p>
+
+The client and daemon always run on the same host; the Unix socket never crosses
+machines. To attach to a session on another computer, connect to that host with
+SSH and run `yam attach` there. SSH carries the terminal input and output, not
+the yam socket protocol.
 
 ## Kitty image presentation
 
