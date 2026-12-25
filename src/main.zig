@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent_skills = @import("agent_skills.zig");
 const build_options = @import("build_options");
 const checkpoint = @import("checkpoint.zig");
 const config_mod = @import("config.zig");
@@ -53,6 +54,7 @@ fn run(init: std.process.Init) !void {
         .session => return sessionCommand(init, &args),
         .attach => return attachCommand(init, &args),
         .config => return configCommand(&args),
+        .skills => return skillsCommand(init, &args),
         .events => return eventsCommand(&args, reportMode(init)),
         .pane => return paneCommand(&args, init.minimal.environ, null),
         .whoami => {
@@ -109,6 +111,8 @@ fn errorMessage(err: anyerror) []const u8 {
         error.InvalidSessionName => "invalid session name",
         error.ConfigAlreadyExists => "config file already exists",
         error.ConfigNotFound => "config file not found; use `yam config init`",
+        error.SkillConflict => "different skill already exists; move it aside before installing",
+        error.SkillHomeUnavailable => "skill installation requires an absolute HOME or CLAUDE_CONFIG_DIR",
         error.SessionNotFound => "session not found; use `yam sessions list`",
         error.AmbiguousSessionName => "session name is ambiguous; use its generated ID from `yam sessions list`",
         error.InvalidSessionId => "invalid internal session ID",
@@ -263,6 +267,58 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
     const paths = try registry.Paths.init(record.id);
     if (std.mem.eql(u8, action, "delete")) return client.requestDelete(paths.socketPath().ptr);
     return error.InvalidCommand;
+}
+
+fn skillsCommand(init: std.process.Init, args: anytype) !void {
+    const action = std.meta.stringToEnum(enum { list, show, install }, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
+    switch (action) {
+        .list, .show => {
+            if (args.next() != null) return error.InvalidCommand;
+            return writeStdout(if (action == .list) agent_skills.name ++ "\n" else agent_skills.markdown);
+        },
+        .install => {
+            const target = std.meta.stringToEnum(agent_skills.Target, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
+            var project = false;
+            var mode: agent_skills.Mode = .install;
+            while (args.next()) |arg| {
+                if (std.mem.eql(u8, arg, "--project") and !project) {
+                    project = true;
+                } else if (std.mem.eql(u8, arg, "--dry-run") and mode == .install) {
+                    mode = .preview;
+                } else return error.InvalidCommand;
+            }
+            var cwd: [std.posix.PATH_MAX]u8 = undefined;
+            const destination = try skillDestination(init, target, project, &cwd);
+            const allocator = std.heap.c_allocator;
+            const path = try destination.path(allocator);
+            defer allocator.free(path);
+            const result = try destination.apply(init.io, mode);
+            try writeStdout(@tagName(result));
+            try writeStdout(": ");
+            try writeStdout(path);
+            try writeStdout("\n");
+            if (result == .conflict) return error.SkillConflict;
+        },
+    }
+}
+
+fn skillDestination(init: std.process.Init, target: agent_skills.Target, project: bool, cwd: []u8) !agent_skills.Destination {
+    if (project) {
+        const len = try std.Io.Dir.cwd().realPath(init.io, cwd);
+        return .{ .root = cwd[0..len], .platform = target.platformDir() };
+    }
+    const env = init.minimal.environ;
+    if (target == .claude) {
+        if (std.process.Environ.getPosix(env, "CLAUDE_CONFIG_DIR")) |root| {
+            if (root.len != 0) {
+                if (!std.Io.Dir.path.isAbsolute(root)) return error.SkillHomeUnavailable;
+                return .{ .root = root, .platform = null };
+            }
+        }
+    }
+    const home = std.process.Environ.getPosix(env, "HOME") orelse return error.SkillHomeUnavailable;
+    if (!std.Io.Dir.path.isAbsolute(home)) return error.SkillHomeUnavailable;
+    return .{ .root = home, .platform = target.platformDir() };
 }
 
 fn configCommand(args: anytype) !void {

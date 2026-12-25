@@ -7,6 +7,7 @@ pub const Command = enum {
     window,
     pane,
     whoami,
+    skills,
     config,
     events,
     request,
@@ -55,6 +56,14 @@ pub const Command = enum {
             \\Split: -v, --vertical or -h, --horizontal. Resize: left, right, up, down.
             },
             .whoami => .{ .summary = "Identify the pane this process inherited", .usage = "--json" },
+            .skills => .{ .summary = "List, show or install the bundled agent skill", .usage =
+            \\list
+            \\show
+            \\install pi|codex|claude [--project] [--dry-run]
+            \\
+            \\Install in your home directory, or in the current directory with --project.
+            \\Existing files are not replaced. No hooks or settings are installed.
+            },
             .config => .{ .summary = "Create or print the configuration file", .usage =
             \\init                          Create the default config file
             \\list                          Print the current config file

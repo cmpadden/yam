@@ -22,6 +22,23 @@ yam attach work          # reconnect after detaching
 
 Use `yam --help` or `yam <command> --help` for CLI usage.
 
+## Agent skills
+
+yam ships a skill for running commands in a visible split without stealing
+focus, waiting for the real exit result, and reading pane output.
+
+```sh
+yam skills list
+yam skills show
+yam skills install pi            # also: codex or claude
+yam skills install claude --project --dry-run
+```
+
+Pi and Codex share `~/.agents/skills/`; Claude Code uses `~/.claude/skills/`
+(or `$CLAUDE_CONFIG_DIR/skills/`). `--project` installs under the current
+directory instead. The installer doesn't overwrite existing skills, install
+hooks, or change harness settings. See [the workflow](docs/usage.md#coding-agents).
+
 ## Architecture
 
 <p align="center">

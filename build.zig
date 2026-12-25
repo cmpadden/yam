@@ -61,7 +61,9 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }),
     });
+    const agent_skill = b.createModule(.{ .root_source_file = b.path(".agents/skills/yam/SKILL.md") });
     const yam_version_macro = b.fmt("\"{s}\"", .{version});
+    yam.root_module.addImport("yam_agent_skill", agent_skill);
     yam.root_module.addOptions("build_options", build_options);
     yam.root_module.addImport("c", c_mod);
     yam.root_module.addImport("wuffs", wuffs);
@@ -116,6 +118,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }),
     });
+    frame_tests.root_module.addImport("yam_agent_skill", agent_skill);
     frame_tests.root_module.addOptions("build_options", build_options);
     frame_tests.root_module.addImport("c", c_mod);
     frame_tests.root_module.addImport("wuffs", wuffs);
