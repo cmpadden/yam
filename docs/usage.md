@@ -63,6 +63,10 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 64 KiB input queue, yam shows a notice and keeps the yank without sending a
 partial paste.
 
+Pasting from the terminal clipboard (for example, `Cmd-V` in Ghostty) uses
+bracketed paste when the focused pane application enables it. When it doesn't,
+your terminal's normal paste warnings still apply.
+
 ### Window picker
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the
