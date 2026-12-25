@@ -20,11 +20,13 @@ pub const RenderCache = struct {
     state: c.GhosttyRenderState,
     iterator: c.GhosttyRenderStateRowIterator,
     cells: c.GhosttyRenderStateRowCells,
+    images: c.GhosttyRenderStateImageIterator,
 
     pub fn init() !RenderCache {
         var state: c.GhosttyRenderState = null;
         var iterator: c.GhosttyRenderStateRowIterator = null;
         var cells: c.GhosttyRenderStateRowCells = null;
+        var images: c.GhosttyRenderStateImageIterator = null;
         errdefer {
             if (cells != null) c.ghostty_render_state_row_cells_free(cells);
             if (iterator != null) c.ghostty_render_state_row_iterator_free(iterator);
@@ -33,10 +35,12 @@ pub const RenderCache = struct {
         if (c.ghostty_render_state_new(null, &state) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
         if (c.ghostty_render_state_row_iterator_new(null, &iterator) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
         if (c.ghostty_render_state_row_cells_new(null, &cells) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
-        return .{ .state = state, .iterator = iterator, .cells = cells };
+        if (c.ghostty_render_state_image_iterator_new(null, &images) != c.GHOSTTY_SUCCESS) return error.RenderCacheInitFailed;
+        return .{ .state = state, .iterator = iterator, .cells = cells, .images = images };
     }
 
     pub fn deinit(self: *RenderCache) void {
+        c.ghostty_render_state_image_iterator_free(self.images);
         c.ghostty_render_state_row_cells_free(self.cells);
         c.ghostty_render_state_row_iterator_free(self.iterator);
         c.ghostty_render_state_free(self.state);

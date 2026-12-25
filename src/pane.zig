@@ -309,7 +309,11 @@ pub const Handle = struct {
     }
 
     pub fn resize(self: Handle, columns: u16, rows: u16) !void {
-        if (!c.yam_pane_resize(self.raw, columns, rows)) return error.ResizeFailed;
+        return self.resizePixels(columns, rows, 0, 0);
+    }
+
+    pub fn resizePixels(self: Handle, columns: u16, rows: u16, cell_width: u16, cell_height: u16) !void {
+        if (!c.yam_pane_resize(self.raw, columns, rows, cell_width, cell_height)) return error.ResizeFailed;
         try self.render_cache.markFullDirty();
     }
 

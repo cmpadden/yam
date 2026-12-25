@@ -10,6 +10,7 @@ test {
     _ = @import("verify_render.zig");
     _ = @import("verify_dst.zig");
     _ = @import("compositor.zig");
+    _ = @import("graphics_test.zig");
     _ = @import("pane.zig");
     _ = @import("ansi.zig");
     _ = @import("config.zig");
