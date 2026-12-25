@@ -29,7 +29,7 @@ pub fn requestControlRetry(socket_path: [*:0]const u8, request: protocol.Control
 }
 
 fn sendControl(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !protocol.ControlResult {
-    const bytes = try requestControlBytes(socket_path, request, payload, retry, false, std.heap.c_allocator);
+    const bytes = try requestControlBytes(socket_path, request, payload, retry, false, null, std.heap.c_allocator);
     defer std.heap.c_allocator.free(bytes);
     if (bytes.len != @sizeOf(protocol.ControlResult)) return error.ControlRejected;
     const result = std.mem.bytesAsValue(protocol.ControlResult, bytes).*;
@@ -55,11 +55,15 @@ fn requestList(socket_path: [*:0]const u8, operation: protocol.Control.Operation
 }
 
 pub fn requestText(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    return requestControlBytes(socket_path, request, payload, null, true, allocator);
+    return requestControlBytes(socket_path, request, payload, null, true, null, allocator);
 }
 
-fn requestControlBytes(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request, text_response: bool, allocator: std.mem.Allocator) ![]u8 {
-    var connection = try transport.Connection.connect(socket_path);
+pub fn requestTextUntil(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, deadline: u64, allocator: std.mem.Allocator) ![]u8 {
+    return requestControlBytes(socket_path, request, payload, null, true, deadline, allocator);
+}
+
+fn requestControlBytes(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request, text_response: bool, deadline: ?u64, allocator: std.mem.Allocator) ![]u8 {
+    var connection = if (deadline != null) try transport.Connection.connectNonblocking(socket_path) else try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
     var outgoing: transport.FrameQueue = .{};
@@ -72,16 +76,23 @@ fn requestControlBytes(socket_path: [*:0]const u8, request: protocol.Control, pa
     } else try body.appendSlice(allocator, std.mem.asBytes(&request));
     try body.appendSlice(allocator, payload);
     try outgoing.enqueue(allocator, if (retry != null) .control_retry else .control, body.items);
-    try flushBlocking(&outgoing, &connection);
-    return receiveControlResponse(&connection, allocator, text_response);
+    if (deadline) |until| {
+        while (!(try outgoing.flush(&connection, allocator))) try pollControl(connection.fd(), c.POLLOUT, until);
+    } else try flushBlocking(&outgoing, &connection);
+    return receiveControlResponse(&connection, allocator, text_response, deadline orelse monotonicMilliseconds() + 5_000);
 }
 
-fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.Allocator, text_response: bool) ![]u8 {
+fn pollControl(fd: c_int, flags: c_short, deadline: u64) !void {
+    var poll_fd = [_]c.pollfd{.{ .fd = fd, .events = flags, .revents = 0 }};
+    const remaining = deadline -| monotonicMilliseconds();
+    if (remaining == 0 or c.poll(&poll_fd, 1, @intCast(@min(remaining, std.math.maxInt(c_int)))) <= 0) return error.ControlTimeout;
+}
+
+fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.Allocator, text_response: bool, deadline: u64) ![]u8 {
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(allocator);
     var response: std.ArrayListUnmanaged(u8) = .empty;
     defer response.deinit(allocator);
-    const deadline = monotonicMilliseconds() + 5_000;
     while (true) {
         if (try protocol.decode(&received)) |message| {
             if (message.tag == .control_error) {
@@ -99,6 +110,8 @@ fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.
                     .request_unsupported => error.RequestUnsupported,
                     .journal_full => error.JournalLimitReached,
                     .needs_recovery => error.JournalNeedsRecovery,
+                    .not_a_run => error.NotARun,
+                    .capture_failed => error.CaptureFailed,
                 };
             }
             if (message.tag == .control_end) {
@@ -112,16 +125,13 @@ fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.
             protocol.consume(&received, message);
             continue;
         }
-        const remaining = deadline -| monotonicMilliseconds();
-        if (remaining == 0) return error.ControlTimeout;
-        var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
-        if (c.poll(&poll_fd, 1, @intCast(remaining)) <= 0) return error.ControlTimeout;
+        try pollControl(connection.fd(), c.POLLIN, deadline);
         _ = try connection.readInto(&received, allocator);
         if (received.items.len > protocol.max_payload_bytes + protocol.Header.bytes_len) return error.ControlResponseTooLarge;
     }
 }
 
-fn monotonicMilliseconds() u64 {
+pub fn monotonicMilliseconds() u64 {
     var value: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &value) != 0) return 0;
     return @as(u64, @intCast(value.sec)) * 1000 + @as(u64, @intCast(value.nsec)) / 1_000_000;

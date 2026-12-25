@@ -560,6 +560,8 @@ void yam_pane_close_pty(YamPane *pane) {
   if (!pane || pane->pty_master < 0) return;
   close(pane->pty_master);
   pane->pty_master = -1;
+  // Remaining output may have arrived after waitpid observed the exit.
+  clear_transient_status(pane);
 }
 
 void yam_pane_destroy(YamPane *pane) {

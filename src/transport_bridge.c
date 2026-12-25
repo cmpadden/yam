@@ -708,7 +708,7 @@ YamConnection *yam_listener_accept(YamListener *listener) {
   return connection;
 }
 
-YamConnection *yam_connection_connect(const char *path) {
+YamConnection *yam_connection_connect(const char *path, bool nonblocking_connect) {
   struct sockaddr_un address;
   socklen_t length;
   if (!address_for_path(path, &address, &length))
@@ -716,8 +716,9 @@ YamConnection *yam_connection_connect(const char *path) {
   const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
     return NULL;
-  if (connect(fd, (const struct sockaddr *)&address, length) != 0 ||
-      !set_nonblocking(fd) || !set_no_sigpipe(fd)) {
+  if ((nonblocking_connect && !set_nonblocking(fd)) ||
+      connect(fd, (const struct sockaddr *)&address, length) != 0 ||
+      (!nonblocking_connect && !set_nonblocking(fd)) || !set_no_sigpipe(fd)) {
     (void)close(fd);
     return NULL;
   }

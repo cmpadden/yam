@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Exercise launch, wait, and capture against an isolated live yam daemon."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+def session_ids(output):
+    return re.findall(rb"(?m)^([0-9a-f-]{36})\s", output)
+
+
+def read_until(fd, needle):
+    deadline = time.monotonic() + 8
+    tail = b""
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.05)[0]:
+            tail = (tail + os.read(fd, 8192))[-16384:]
+            if needle in tail:
+                return
+    raise AssertionError(f"missing {needle!r} in {tail[-500:]!r}")
+
+
+def exercise(binary, root):
+    runtime = root / "run"
+    runtime.mkdir(mode=0o700)
+    env = dict(os.environ, HOME=str(root), XDG_RUNTIME_DIR=str(runtime),
+               XDG_CONFIG_HOME=str(root / "config"), SHELL="/bin/sh",
+               TERM="xterm-256color", PS1="YAM_RUN_TEST> ")
+    for key in ("YAM_SESSION", "YAM_PANE", "BASH_ENV", "ENV"):
+        env.pop(key, None)
+
+    def yam(*args, context=env, data=None, check=True):
+        result = subprocess.run([binary, *args], env=context, cwd=root,
+                                input=data, capture_output=True, timeout=10)
+        if check and result.returncode:
+            raise AssertionError((args, result.stdout, result.stderr))
+        return result
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(root)
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+        os.execve(binary, [binary], env)
+
+    try:
+        read_until(fd, b"YAM_RUN_TEST>")
+        loc = root / "location.json"
+        os.write(fd, f"{shlex.quote(binary)} whoami --json > {shlex.quote(str(loc))}\r".encode())
+        deadline = time.monotonic() + 8
+        while not (loc.exists() and loc.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        source = json.loads(loc.read_bytes())
+        session = source["session_id"]
+        inherited = dict(env, YAM_SESSION=session, YAM_PANE=source["pane_ref"])
+        yam("window", "create", "foreground", "--session", session)
+
+        def launch(*argv):
+            return json.loads(yam("pane", "run", "--cwd", str(root), "--", *argv,
+                                  context=inherited).stdout)
+
+        def wait(run, delay="4000", check=True):
+            result = yam("pane", "wait", run["pane_ref"], "--session", session,
+                         "--timeout-ms", delay, check=check)
+            return result.returncode, json.loads(result.stdout)
+
+        def capture(run):
+            return json.loads(yam("pane", "capture", run["pane_ref"],
+                                  "--session", session).stdout)
+
+        # Launch beside an inherited pane in an inactive window. Use a space,
+        # an empty argument, and shell punctuation to catch accidental joining.
+        run = launch("/bin/sh", "-c",
+                     'test "$PWD" = "$3" && test -z "$1" || exit 9; '
+                     'printf "first\\n\\033[31mfinal %s\\033[0m\\n" "$2"; exit 7',
+                     "test", "", "a ; * b", str(root))
+        assert run["window_id"] == source["window_id"], run
+        assert run["pane_id"] != source["pane_id"], run
+        assert wait(run) == (0, {"timed_out": False, "status": {"exit": {"exited": 7}, "output": "eof"}})
+        assert capture(run) == {"text": "first\nfinal a ; * b", "truncated": False}
+        windows = yam("window", "list", "--session", session).stdout
+        assert b"name=foreground\tpanes=1\tfocused=1" in windows, windows
+        panes = yam("pane", "list", "--session", session, "--window", str(run["window_id"])).stdout
+        assert f"pane_id={run['pane_id']}\twindow_id={run['window_id']}\tfocused=0".encode() in panes, panes
+
+        blocked = launch("/bin/sh", "-c", "IFS= read -r line; printf '%s\\n' \"$line\"")
+        code, timed = wait(blocked, "150", check=False)
+        assert code and timed["timed_out"], timed
+        yam("session", "detach", "--session", session)
+        yam("pane", "send-keys", "--session", session, "--window", str(blocked["window_id"]),
+            "--pane", str(blocked["pane_id"]), data=b"after timeout\n")
+        assert wait(blocked) == (0, {"timed_out": False, "status": {"exit": {"exited": 0}, "output": "eof"}})
+        assert "after timeout" in capture(blocked)["text"]
+        # Release the pane's layout space and prove its old reference cannot
+        # be used for capture while the same daemon is still available.
+        yam("pane", "close", str(blocked["pane_id"]), "--session", session, "--window", str(blocked["window_id"]))
+        stale = yam("pane", "capture", blocked["pane_ref"], "--session", session, check=False)
+        assert stale.returncode and not stale.stdout, stale
+
+        killed = launch("/bin/sh", "-c", "kill -TERM $$")
+        assert wait(killed) == (0, {"timed_out": False, "status": {"exit": {"signaled": signal.SIGTERM}, "output": "eof"}})
+        print("PASS: direct argv, focus preservation, exit and signal, timeout, detached capture, stale reference")
+    finally:
+        for entry in session_ids(yam("sessions", "list", check=False).stdout):
+            yam("session", "delete", entry.decode(), check=False)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(fd)
+
+
+with tempfile.TemporaryDirectory(prefix="yam-run-", dir="/tmp") as path:
+    exercise(str(Path(sys.argv[1]).resolve()), Path(path).resolve())

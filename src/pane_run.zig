@@ -36,6 +36,28 @@ pub const Request = struct {
     }
 };
 
+pub const CaptureRequest = struct {
+    ref: pane.LiveRef,
+    lines: u16,
+
+    const size = pane.LiveRef.length + 2;
+
+    pub fn encode(self: CaptureRequest) [size]u8 {
+        var bytes: [size]u8 = undefined;
+        @memcpy(bytes[0..pane.LiveRef.length], &self.ref.bytes);
+        std.mem.writeInt(u16, bytes[pane.LiveRef.length..], self.lines, .little);
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8) !CaptureRequest {
+        if (bytes.len != size) return error.InvalidControl;
+        const lines = std.mem.readInt(u16, bytes[pane.LiveRef.length..][0..2], .little);
+        if (lines == 0 or lines > pane.Handle.max_capture_rows) return error.InvalidControl;
+        const ref = pane.LiveRef.parse(bytes[0..pane.LiveRef.length]) catch return error.InvalidControl;
+        return .{ .ref = ref, .lines = lines };
+    }
+};
+
 const Fields = struct {
     rest: []const u8,
 

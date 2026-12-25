@@ -44,6 +44,10 @@ pub const Pane = struct {
     pub const Run = struct {
         exit: ?pane_bridge.Handle.Exit = null,
         output: enum { open, eof, failed } = .open,
+
+        pub fn settled(self: Run) bool {
+            return self.exit != null and self.output != .open;
+        }
     };
 
     pub fn deinit(self: *Pane) void {

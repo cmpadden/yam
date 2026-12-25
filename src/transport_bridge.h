@@ -87,7 +87,8 @@ void yam_resize_watch_stop(void);
 YamListener *yam_listener_create(const char *path);
 YamConnection *yam_listener_accept(YamListener *listener);
 int yam_listener_fd(const YamListener *listener);
-YamConnection *yam_connection_connect(const char *path);
+// With a deadline, a full listen queue must fail instead of blocking connect.
+YamConnection *yam_connection_connect(const char *path, bool nonblocking_connect);
 int yam_connection_fd(const YamConnection *connection);
 /// Verify the AF_UNIX peer is the same effective Unix user as this process.
 bool yam_connection_is_same_user(const YamConnection *connection);

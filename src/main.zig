@@ -138,6 +138,11 @@ fn errorMessage(err: anyerror) []const u8 {
         error.InvalidPaneContext => "inherited yam pane identity is invalid",
         error.InvalidPaneRef => "invalid live pane reference",
         error.InvalidRun => "invalid pane run; use an absolute executable and cwd, at most 128 arguments and 16 KiB",
+        error.WaitTimedOut => "pane wait deadline elapsed; the command was not canceled",
+        error.NotARun => "this pane was not launched with `yam pane run`",
+        error.RunExitUnavailable => "the launched command's exit status is unavailable",
+        error.CaptureFailed => "could not capture pane text",
+        error.RunOutputFailed => "the pane's PTY output could not be drained completely",
         error.StalePaneContext => "inherited yam pane no longer exists; select a target explicitly",
         error.ConnectFailed => "session is not reachable",
         error.ForeignSession => "refusing to connect to a session owned by another user",
@@ -361,11 +366,77 @@ fn launchPaneRun(args: anytype, environ: std.process.Environ) !void {
     try writeStdout(output);
 }
 
+const PaneObservation = enum { wait, capture };
+
+fn observePane(args: anytype, environ: std.process.Environ, operation: PaneObservation) !void {
+    const ref = try pane_mod.LiveRef.parse(args.next() orelse return error.InvalidCommand);
+    var session: ?[]const u8 = null;
+    var timeout: ?u64 = null;
+    var lines: ?u16 = null;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--session") and session == null) {
+            session = args.next() orelse return error.InvalidCommand;
+        } else if (operation == .wait and std.mem.eql(u8, arg, "--timeout-ms") and timeout == null) {
+            timeout = try std.fmt.parseUnsigned(u64, args.next() orelse return error.InvalidCommand, 10);
+            if (timeout.? == 0 or timeout.? > 300_000) return error.InvalidCommand;
+        } else if (operation == .capture and std.mem.eql(u8, arg, "--lines") and lines == null) {
+            lines = try std.fmt.parseUnsigned(u16, args.next() orelse return error.InvalidCommand, 10);
+            if (lines.? == 0 or lines.? > pane_mod.Handle.max_capture_rows) return error.InvalidCommand;
+        } else return error.InvalidCommand;
+    }
+    const id = try transport.SessionId.parse(session orelse std.process.Environ.getPosix(environ, "YAM_SESSION") orelse return error.NoPaneContext);
+    const paths = try registry.Paths.init(id);
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(switch (operation) {
+        .wait => protocol.Control.Operation.pane_run_status,
+        .capture => protocol.Control.Operation.pane_capture,
+    }), .direction = 0 };
+    if (operation == .wait) return waitPane(paths.socketPath().ptr, request, ref, timeout orelse 30_000);
+    const capture: pane_run.CaptureRequest = .{ .ref = ref, .lines = lines orelse pane_mod.Handle.max_capture_rows };
+    const output = try client.requestText(paths.socketPath().ptr, request, &capture.encode(), std.heap.c_allocator);
+    defer std.heap.c_allocator.free(output);
+    try writeStdout(output);
+}
+
+fn waitPane(path: [*:0]const u8, request: protocol.Control, ref: pane_mod.LiveRef, timeout_ms: u64) !void {
+    const Run = @import("window.zig").Pane.Run;
+    const allocator = std.heap.c_allocator;
+    const deadline = client.monotonicMilliseconds() + timeout_ms;
+    var status: ?Run = null;
+    // Poll with short, read-only requests instead of monopolizing the
+    // daemon's single control-reply slot for the duration of a command.
+    while (client.monotonicMilliseconds() < deadline) {
+        const bytes = client.requestTextUntil(path, request, &ref.bytes, deadline, allocator) catch |err| switch (err) {
+            error.ControlTimeout => break,
+            else => return err,
+        };
+        defer allocator.free(bytes);
+        const parsed = try std.json.parseFromSlice(Run, allocator, bytes, .{});
+        defer parsed.deinit();
+        status = parsed.value;
+        if (status.?.settled()) break;
+        const delay = @min(@as(u64, 100), deadline -| client.monotonicMilliseconds());
+        if (delay > 0) _ = c.usleep(@as(c_uint, delay) * 1_000);
+    }
+    const timed_out = if (status) |value| !value.settled() else true;
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(.{ .timed_out = timed_out, .status = status }, .{}, &writer);
+    try writer.writeByte('\n');
+    try writeStdout(writer.buffered());
+    if (timed_out) return error.WaitTimedOut;
+    if (status.?.exit.? == .unavailable) return error.RunExitUnavailable;
+    if (status.?.output == .failed) return error.RunOutputFailed;
+}
+
 fn paneCommand(args: anytype, environ: std.process.Environ, retry: ?@import("request_receipt.zig").Request) !void {
     const action = args.next() orelse return error.InvalidCommand;
     if (std.mem.eql(u8, action, "run")) {
         if (retry != null) return error.RequestUnsupported;
         return launchPaneRun(args, environ);
+    }
+    if (std.meta.stringToEnum(PaneObservation, action)) |operation| {
+        if (retry != null) return error.RequestUnsupported;
+        return observePane(args, environ, operation);
     }
     if (std.mem.eql(u8, action, "list")) {
         if (retry != null) return error.RequestUnsupported;

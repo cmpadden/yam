@@ -218,7 +218,8 @@ pub const Search = struct {
 /// This is a routing hint, not a credential. Never snapshot or journal it.
 pub const LiveRef = struct {
     const Uuid = @import("transport.zig").SessionId;
-    bytes: [Uuid.length:0]u8,
+    pub const length = Uuid.length;
+    bytes: [length:0]u8,
 
     fn fromUuid(id: Uuid) LiveRef {
         var ref: LiveRef = .{ .bytes = @splat(0) };
@@ -538,21 +539,8 @@ pub const Handle = struct {
         if (c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_SELECTION, &selection) != c.GHOSTTY_SUCCESS) {
             return error.SelectionCopyFailed;
         }
-        var formatter: c.GhosttyFormatter = null;
-        if (c.ghostty_formatter_terminal_new(null, &formatter, term) != c.GHOSTTY_SUCCESS or formatter == null) {
-            return error.SelectionCopyFailed;
-        }
+        const formatter = try plainFormatter(term, &selection);
         defer c.ghostty_formatter_free(formatter);
-        var emit: c.GhosttyFormatterFormat = c.GHOSTTY_FORMATTER_FORMAT_PLAIN;
-        var unwrap: bool = true;
-        var trim: bool = true;
-        if (c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_EMIT, &emit) != c.GHOSTTY_SUCCESS or
-            c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap) != c.GHOSTTY_SUCCESS or
-            c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_TRIM, &trim) != c.GHOSTTY_SUCCESS or
-            c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-        {
-            return error.SelectionCopyFailed;
-        }
         var bytes: ?[*]u8 = null;
         var length: usize = 0;
         if (c.ghostty_formatter_format_alloc(formatter, null, @ptrCast(&bytes), &length) != c.GHOSTTY_SUCCESS) {
@@ -565,6 +553,44 @@ pub const Handle = struct {
         if (length != 0) @memcpy(out[0..length], bytes.?[0..length]);
         if (append_newline) out[length] = '\n';
         return out;
+    }
+
+    pub const max_capture_rows = 200;
+    pub const max_capture_bytes = 32 * 1024;
+    pub const Capture = struct { text: []const u8, truncated: bool };
+
+    /// Plain text from the newest retained rows, independent of the UI's
+    /// viewport and selection. Stop at the primary cursor row to avoid
+    /// returning an empty tail of unused screen rows for a short command.
+    pub fn captureTail(self: Handle, rows: u16, buf: []u8) !Capture {
+        if (rows == 0 or rows > max_capture_rows or buf.len > max_capture_bytes) return error.CaptureFailed;
+        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
+        const scroll_info = self.scrollbar() orelse return error.CaptureFailed;
+        if (scroll_info.total == 0) return .{ .text = "", .truncated = false };
+        var cols: u16 = 0;
+        var cursor_y: u16 = undefined;
+        var screen: c.GhosttyTerminalScreen = undefined;
+        if (c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_COLS, &cols) != c.GHOSTTY_SUCCESS or cols == 0 or
+            c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cursor_y) != c.GHOSTTY_SUCCESS or
+            c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) != c.GHOSTTY_SUCCESS) return error.CaptureFailed;
+        const last = if (screen == c.GHOSTTY_TERMINAL_SCREEN_PRIMARY)
+            @min(scroll_info.total -| scroll_info.visible_rows + cursor_y, scroll_info.total - 1)
+        else
+            scroll_info.total - 1;
+        // Also bound work when a very wide terminal contains only blanks.
+        const first = last + 1 -| @min(rows, @as(u32, 64 * 1024) / cols);
+        var selection: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        const first_point = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_SCREEN, .value = .{ .coordinate = .{ .x = 0, .y = @intCast(first) } } };
+        const last_point = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_SCREEN, .value = .{ .coordinate = .{ .x = cols - 1, .y = @intCast(last) } } };
+        if (c.ghostty_terminal_grid_ref(term, first_point, &selection.start) != c.GHOSTTY_SUCCESS or
+            c.ghostty_terminal_grid_ref(term, last_point, &selection.end) != c.GHOSTTY_SUCCESS) return error.CaptureFailed;
+        const formatter = plainFormatter(term, &selection) catch return error.CaptureFailed;
+        defer c.ghostty_formatter_free(formatter);
+        var sink: CaptureSink = .{ .buffer = buf };
+        const result = c.ghostty_formatter_format(formatter, .{ .write = CaptureSink.write, .userdata = &sink });
+        if (result != c.GHOSTTY_SUCCESS and !(result == c.GHOSTTY_IO_ERROR and sink.full)) return error.CaptureFailed;
+        const text = if (sink.full) utf8Prefix(buf[0..sink.len]) else buf[0..sink.len];
+        return .{ .text = std.mem.trimEnd(u8, text, "\n"), .truncated = first != 0 or sink.full };
     }
 
     pub fn scrollbar(self: Handle) ?Scrollbar {
@@ -765,6 +791,66 @@ pub const DrainResult = union(enum) {
     eof,
     failed,
 };
+
+fn plainFormatter(term: c.GhosttyTerminal, selection: *const c.GhosttySelection) !c.GhosttyFormatter {
+    var formatter: c.GhosttyFormatter = null;
+    if (c.ghostty_formatter_terminal_new(null, &formatter, term) != c.GHOSTTY_SUCCESS or formatter == null) return error.SelectionCopyFailed;
+    errdefer c.ghostty_formatter_free(formatter);
+    const emit: c.GhosttyFormatterFormat = c.GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    const enabled = true;
+    if (c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_EMIT, &emit) != c.GHOSTTY_SUCCESS or
+        c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_UNWRAP, &enabled) != c.GHOSTTY_SUCCESS or
+        c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_TRIM, &enabled) != c.GHOSTTY_SUCCESS or
+        c.ghostty_formatter_set(formatter, c.GHOSTTY_FORMATTER_OPT_SELECTION, selection) != c.GHOSTTY_SUCCESS) return error.SelectionCopyFailed;
+    return formatter;
+}
+
+const CaptureSink = struct {
+    buffer: []u8,
+    len: usize = 0,
+    full: bool = false,
+
+    fn write(userdata: ?*anyopaque, bytes: [*c]const u8, length: usize) callconv(.c) bool {
+        const self: *CaptureSink = @ptrCast(@alignCast(userdata.?));
+        const count = @min(length, self.buffer.len - self.len);
+        @memcpy(self.buffer[self.len..][0..count], bytes[0..count]);
+        self.len += count;
+        self.full = count != length;
+        return !self.full;
+    }
+};
+
+fn utf8Prefix(bytes: []const u8) []const u8 {
+    if (bytes.len == 0) return bytes;
+    var last = bytes.len - 1;
+    while (last > 0 and bytes[last] & 0xc0 == 0x80) last -= 1;
+    const width = std.unicode.utf8ByteSequenceLength(bytes[last]) catch return bytes[0..last];
+    return if (width > bytes.len - last) bytes[0..last] else bytes;
+}
+
+test "plain pane capture is bounded and does not replace the user's selection or viewport" {
+    var handle = try Handle.spawn("/bin/sh", 16, 3);
+    defer handle.deinit();
+    const term: c.GhosttyTerminal = @ptrCast(handle.terminal());
+    const text = "early\r\nsecond\r\nthird\r\na界z";
+    c.ghostty_terminal_vt_write(term, text.ptr, text.len);
+    _ = handle.scrollTop();
+    try std.testing.expect(try handle.selectLine(.{ .x = 0, .y = 0 }));
+    const original = try handle.copySelection(std.testing.allocator, false);
+    defer std.testing.allocator.free(original);
+    const offset = handle.scrollbar().?.offset;
+    var buffer: [16]u8 = undefined;
+    const tail = try handle.captureTail(2, &buffer);
+    try std.testing.expectEqualStrings("third\na界z", tail.text);
+    try std.testing.expect(tail.truncated);
+    const limited = try handle.captureTail(1, buffer[0..3]);
+    try std.testing.expectEqualStrings("a", limited.text);
+    try std.testing.expect(limited.truncated);
+    const retained = try handle.copySelection(std.testing.allocator, false);
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings(original, retained);
+    try std.testing.expectEqual(offset, handle.scrollbar().?.offset);
+}
 
 test "pane child receives its yam session ID and live reference" {
     const shell = "/bin/sh";
