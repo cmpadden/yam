@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="202" viewBox="0 0 720 202" role="img" aria-labelledby="title desc">
+  <title id="title">yam persistence and recovery</title>
+  <desc id="desc">The daemon commits journal events and saves a metadata checkpoint to disk. After a crash, a new daemon loads the checkpoint and replays later events.</desc>
+  <style>
+    text {
+      font: 600 15px ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      text-anchor: middle;
+      text-transform: uppercase;
+    }
+    .small { font-size: 12px; font-weight: 500; }
+    .heading { font-size: 12px; font-weight: 700; letter-spacing: 1.4px; text-anchor: start; }
+    .canvas { fill: #fffafb; }
+    .ink { fill: #530128; }
+    .muted { fill: #644c58; }
+    .node { fill: #fff; stroke: #d7acbd; }
+    .daemon { fill: #8d0a3f; }
+    .daemon-ink { fill: #fff; }
+    .lifeline { stroke: #ae8092; }
+    .storage { stroke: #618901; }
+    .disk { fill: #edf3d0; stroke: #618901; }
+    .disk-ink { fill: #3e5b01; }
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #191217; }
+      .ink { fill: #fff0f5; }
+      .muted { fill: #dfbdcb; }
+      .node { fill: #271922; stroke: #875268; }
+      .lifeline { stroke: #9b7485; }
+      .storage { stroke: #a9ca30; }
+      .disk { fill: #2a3617; stroke: #a9ca30; }
+      .disk-ink { fill: #e5f3b3; }
+    }
+  </style>
+  <defs>
+    <path id="right" d="M-5-4 0 0-5 4"/>
+  </defs>
+
+  <rect class="canvas" width="720" height="202" rx="6"/>
+  <path class="lifeline" d="M128 92v57m232-57v91m232-91v91" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="1 5"/>
+
+  <rect class="node" x="40" y="45" width="176" height="47" rx="3"/>
+  <rect class="disk" x="272" y="45" width="176" height="47" rx="3"/>
+  <rect class="daemon" x="504" y="45" width="176" height="47" rx="3"/>
+  <text class="ink" x="128" y="74">Session daemon</text>
+  <text class="disk-ink" x="360" y="65">On disk</text>
+  <text class="small disk-ink" x="360" y="82">Journal · checkpoint</text>
+  <text class="daemon-ink" x="592" y="74">New daemon</text>
+
+  <g class="storage" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 119h232m-232 28h232"/>
+    <path d="M360 175h232" stroke-dasharray="4 4"/>
+    <use href="#right" transform="translate(360 119)"/>
+    <use href="#right" transform="translate(360 147)"/>
+    <use href="#right" transform="translate(592 175)"/>
+  </g>
+
+  <text class="heading ink" x="24" y="29">02  PERSISTENCE &amp; RECOVERY</text>
+  <text class="small muted" x="244" y="112">Commit events</text>
+  <text class="small muted" x="244" y="140">Save metadata checkpoint</text>
+  <text class="small disk-ink" x="476" y="168">Load checkpoint + replay tail</text>
+</svg>

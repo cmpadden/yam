@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="237" viewBox="0 0 720 237" role="img" aria-labelledby="title desc">
+  <title id="title">yam live session</title>
+  <desc id="desc">The attached client sends input to the daemon over a Unix socket. The daemon writes input to the pane's PTY, emulates pane output with libghostty, and sends the composed display to the client.</desc>
+  <style>
+    text {
+      font: 600 15px ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      text-anchor: middle;
+      text-transform: uppercase;
+    }
+    .small { font-size: 12px; font-weight: 500; }
+    .heading { font-size: 12px; font-weight: 700; letter-spacing: 1.4px; text-anchor: start; }
+    .canvas { fill: #fffafb; }
+    .ink { fill: #530128; }
+    .muted { fill: #644c58; }
+    .node { fill: #fff; stroke: #d7acbd; }
+    .daemon { fill: #8d0a3f; }
+    .daemon-ink { fill: #fff; }
+    .daemon-detail { fill: #ffdae7; }
+    .lifeline { stroke: #ae8092; }
+    .socket { color: #c94436; }
+    .pty { color: #8d0a3f; }
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #191217; }
+      .ink { fill: #fff0f5; }
+      .muted { fill: #dfbdcb; }
+      .node { fill: #271922; stroke: #875268; }
+      .lifeline { stroke: #9b7485; }
+      .socket { color: #fd6754; }
+      .pty { color: #e46a9a; }
+    }
+  </style>
+  <defs>
+    <path id="right" d="M-5-4 0 0-5 4" stroke="currentColor"/>
+  </defs>
+
+  <rect class="canvas" width="720" height="237" rx="6"/>
+  <path class="lifeline" d="M128 92v127m232-127v127m232-127v127" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="1 5"/>
+
+  <g>
+    <rect class="node" x="40" y="45" width="176" height="47" rx="3"/>
+    <rect class="daemon" x="272" y="45" width="176" height="47" rx="3"/>
+    <rect class="node" x="504" y="45" width="176" height="47" rx="3"/>
+    <text class="ink" x="128" y="74">Attached client</text>
+    <text class="daemon-ink" x="360" y="65">Session daemon</text>
+    <text class="small daemon-detail" x="360" y="82">Layout · libghostty</text>
+    <text class="ink" x="592" y="74">Pane process</text>
+  </g>
+
+  <g fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <g class="socket">
+      <path d="M128 121h232m0 84H128" stroke="currentColor"/>
+      <use href="#right" transform="translate(360 121)"/>
+      <use href="#right" transform="translate(128 205) rotate(180)"/>
+    </g>
+    <g class="pty">
+      <path d="M360 149h232m0 28H360" stroke="currentColor"/>
+      <use href="#right" transform="translate(592 149)"/>
+      <use href="#right" transform="translate(360 177) rotate(180)"/>
+    </g>
+  </g>
+
+  <text class="heading ink" x="24" y="29">01  LIVE SESSION</text>
+  <text class="small muted" x="244" y="114">Input · Unix socket</text>
+  <text class="small muted" x="476" y="142">PTY input</text>
+  <text class="small muted" x="476" y="170">PTY output</text>
+  <text class="small muted" x="244" y="198">Display · Unix socket</text>
+</svg>

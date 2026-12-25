@@ -4,7 +4,7 @@
 
 # yam
 
-yam (yet another multiplexer) is a terminal multiplexer with persistent sessions. It uses `libghostty` for terminal emulation.
+yam (yet another multiplexer) is a terminal multiplexer with persistent sessions. It uses `libghostty` for terminal emulation and has built-in, experimental support for [Kitty graphics](ARCHITECTURE.md#kitty-image-presentation).
 
 ## Installation
 
@@ -21,6 +21,14 @@ yam attach work          # reconnect after detaching
 ```
 
 Use `yam --help` or `yam <command> --help` for CLI usage.
+
+## Architecture
+
+<p align="center">
+  <img src="assets/yam-live-session.svg" width="720" alt="Input travels from the attached client over a Unix socket to the daemon and through a PTY to the pane process. The daemon emulates pane output with libghostty and sends the composed display back.">
+</p>
+
+Detach and reconnect to the same shells. If the daemon crashes, [recovery](ARCHITECTURE.md#durability-and-recovery) restores the session layout and starts fresh shells.
 
 ## Bindings
 
