@@ -73,21 +73,27 @@ bool yam_socket_remove_stale(const char *path) {
 
 static bool sync_parent_directory(const char *path);
 
-static bool ensure_private_directory(const char *path) {
-  const bool created = mkdir(path, S_IRWXU) == 0;
-  if (!created && errno != EEXIST) return false;
+static int open_private_directory(const char *path) {
+  if (mkdir(path, S_IRWXU) != 0 && errno != EEXIST) return -1;
   // Validate and chmod the opened inode, never a path that can be swapped for
   // a symlink between validation and use.
   const int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-  if (fd < 0) return false;
+  if (fd < 0) return -1;
   struct stat value;
-  const bool ok = fstat(fd, &value) == 0 && S_ISDIR(value.st_mode) &&
-                  value.st_uid == geteuid() && fchmod(fd, S_IRWXU) == 0;
+  if (fstat(fd, &value) == 0 && S_ISDIR(value.st_mode) &&
+      value.st_uid == geteuid() && fchmod(fd, S_IRWXU) == 0) return fd;
+  (void)close(fd);
+  return -1;
+}
+
+static bool ensure_private_directory(const char *path) {
+  const int fd = open_private_directory(path);
+  if (fd < 0) return false;
   // Existing entries are synced too: an earlier failed mkdir publication may
   // have left an inode visible without persisting its parent directory entry.
   const bool synced = fsync(fd) == 0;
   const bool closed = close(fd) == 0;
-  return ok && synced && closed && sync_parent_directory(path);
+  return synced && closed && sync_parent_directory(path);
 }
 
 bool yam_state_root(char *root, unsigned long root_capacity) {
@@ -543,35 +549,29 @@ bool yam_runtime_root(char *destination, unsigned long capacity) {
   if (!destination || capacity == 0)
     return false;
   const char *base = getenv("XDG_RUNTIME_DIR");
-  char fallback[64];
-  if (!base || base[0] == '\0') {
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || tmp[0] == '\0')
-      tmp = "/tmp";
-    const int written = snprintf(fallback, sizeof(fallback), "%s/yam-%lu", tmp,
-                                 (unsigned long)geteuid());
-    if (written < 0 || (size_t)written >= sizeof(fallback))
-      return false;
-    base = fallback;
+  int written;
+  if (base && base[0] != '\0') {
+    written = snprintf(destination, capacity, "%s/yam", base);
   } else {
-    char runtime_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    const int written = snprintf(runtime_path, sizeof(runtime_path), "%s/yam", base);
-    if (written < 0 || (size_t)written >= sizeof(runtime_path))
-      return false;
-    base = runtime_path;
-    if (strlen(base) + 1 > capacity)
-      return false;
-    memcpy(destination, base, strlen(base) + 1);
-    if (mkdir(destination, S_IRWXU) != 0 && errno != EEXIST)
-      return false;
-    return chmod(destination, S_IRWXU) == 0;
+    // TMPDIR may be scoped to a build or shell. Session discovery must use
+    // the same directory in the next terminal, after that shell is gone.
+    base = "/tmp";
+#ifdef __APPLE__
+    // Keep the usual macOS runtime location without depending on its export
+    // as TMPDIR. Returned paths include a trailing slash.
+    char user_temp[64];
+    const size_t length = confstr(_CS_DARWIN_USER_TEMP_DIR, user_temp, sizeof(user_temp));
+    if (length > 1 && length <= sizeof(user_temp)) {
+      if (user_temp[length - 2] == '/') user_temp[length - 2] = '\0';
+      base = user_temp;
+    }
+#endif
+    written = snprintf(destination, capacity, "%s/yam-%lu", base,
+                       (unsigned long)geteuid());
   }
-  if (strlen(base) + 1 > capacity)
-    return false;
-  memcpy(destination, base, strlen(base) + 1);
-  if (mkdir(destination, S_IRWXU) != 0 && errno != EEXIST)
-    return false;
-  return chmod(destination, S_IRWXU) == 0;
+  if (written < 0 || (size_t)written >= capacity) return false;
+  const int fd = open_private_directory(destination);
+  return fd >= 0 && close(fd) == 0;
 }
 
 static int set_nonblocking(int fd) {

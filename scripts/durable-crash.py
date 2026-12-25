@@ -115,7 +115,7 @@ def expect_resize_redraw(master, columns, rows):
     raise AssertionError(f"no complete split redraw at {columns}x{rows} without input")
 
 
-def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1, resize=False):
+def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1, resize=False, hangup=False):
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     original = termios.tcgetattr(slave)
@@ -154,6 +154,16 @@ def detach_regression(env, arguments, session="crash-test", action=None, expecte
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                 os.kill(client.pid, signal.SIGWINCH)
                 expect_resize_redraw(master, columns, rows)
+        if hangup:
+            # This client has no controlling TTY; deliver the hangup a terminal
+            # close would send and wait for the daemon to notice the closed socket.
+            client.send_signal(signal.SIGHUP)
+            assert client.wait(timeout=5) == -signal.SIGHUP
+            while time.monotonic() < deadline:
+                if wait_live(env, session)["attached"] == "0":
+                    return
+                time.sleep(0.01)
+            raise AssertionError("daemon did not detach after terminal hangup")
         os.write(master, b"\x01d")
         while client.poll() is None and time.monotonic() < deadline:
             drain_terminal(master)
@@ -305,3 +315,28 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
         print("session CLI: creation, attach version notices, idle resize, and prefix-d detach passed")
     finally:
         stop(daemon)
+
+with tempfile.TemporaryDirectory(prefix="yam-quit-", dir="/tmp") as directory:
+    old_tmp = Path(directory) / "old"
+    new_tmp = Path(directory) / "new"
+    old_tmp.mkdir()
+    new_tmp.mkdir()
+    old_env = environment(directory, old_tmp)
+    del old_env["XDG_RUNTIME_DIR"]
+    old_env["TMPDIR"] = str(old_tmp)
+    new_env = dict(old_env, TMPDIR=str(new_tmp))
+    # The fallback is shared by this user's terminals, so use a unique name.
+    session = Path(directory).name
+    try:
+        detach_regression(old_env, ["session", "create", session], session=session, hangup=True)
+        original = wait_live(old_env, session)
+        listing = command(new_env, "sessions", "list")
+        assert any(line.startswith(original["session_id"]) and "detached" in line
+                   for line in listing.splitlines()), listing
+        reconnected = wait_live(new_env, session)
+        assert reconnected == original
+        detach_regression(new_env, ["attach", session], session=session)
+        print("session CLI: reattach to live daemon after terminal hangup and TMPDIR change passed")
+    finally:
+        subprocess.run([yam, "session", "delete", session], env=old_env,
+                       capture_output=True, timeout=15)
