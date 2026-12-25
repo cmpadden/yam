@@ -587,10 +587,8 @@ pub const Handle = struct {
         const formatter = plainFormatter(term, &selection) catch return error.CaptureFailed;
         defer c.ghostty_formatter_free(formatter);
         var sink: CaptureSink = .{ .buffer = buf };
-        const result = c.ghostty_formatter_format(formatter, .{ .write = CaptureSink.write, .userdata = &sink });
-        if (result != c.GHOSTTY_SUCCESS and !(result == c.GHOSTTY_IO_ERROR and sink.full)) return error.CaptureFailed;
-        const text = if (sink.full) utf8Prefix(buf[0..sink.len]) else buf[0..sink.len];
-        return .{ .text = std.mem.trimEnd(u8, text, "\n"), .truncated = first != 0 or sink.full };
+        if (c.ghostty_formatter_format(formatter, .{ .write = CaptureSink.write, .userdata = &sink }) != c.GHOSTTY_SUCCESS) return error.CaptureFailed;
+        return .{ .text = std.mem.trimEnd(u8, sink.finish(), "\n"), .truncated = first != 0 or sink.truncated };
     }
 
     pub fn scrollbar(self: Handle) ?Scrollbar {
@@ -808,25 +806,38 @@ fn plainFormatter(term: c.GhosttyTerminal, selection: *const c.GhosttySelection)
 const CaptureSink = struct {
     buffer: []u8,
     len: usize = 0,
-    full: bool = false,
+    next: usize = 0,
+    truncated: bool = false,
 
     fn write(userdata: ?*anyopaque, bytes: [*c]const u8, length: usize) callconv(.c) bool {
         const self: *CaptureSink = @ptrCast(@alignCast(userdata.?));
-        const count = @min(length, self.buffer.len - self.len);
-        @memcpy(self.buffer[self.len..][0..count], bytes[0..count]);
-        self.len += count;
-        self.full = count != length;
-        return !self.full;
+        const cap = self.buffer.len;
+        self.truncated = self.truncated or length > cap - self.len;
+        // Visit the bounded selection, retaining a rolling byte tail. Early
+        // formatter termination would keep the oldest text and lose the result.
+        if (length >= cap) {
+            @memcpy(self.buffer, bytes[length - cap .. length]);
+            self.next = 0;
+            self.len = cap;
+            return true;
+        }
+        const prefix = @min(length, cap - self.next);
+        @memcpy(self.buffer[self.next..][0..prefix], bytes[0..prefix]);
+        @memcpy(self.buffer[0 .. length - prefix], bytes[prefix..length]);
+        self.next = (self.next + length) % cap;
+        self.len = @min(cap, self.len + length);
+        return true;
+    }
+
+    fn finish(self: *CaptureSink) []const u8 {
+        if (self.truncated) std.mem.rotate(u8, self.buffer, self.next);
+        const text = self.buffer[0..self.len];
+        if (!self.truncated) return text;
+        var first: usize = 0;
+        while (first < text.len and text[first] & 0xc0 == 0x80) first += 1;
+        return text[first..];
     }
 };
-
-fn utf8Prefix(bytes: []const u8) []const u8 {
-    if (bytes.len == 0) return bytes;
-    var last = bytes.len - 1;
-    while (last > 0 and bytes[last] & 0xc0 == 0x80) last -= 1;
-    const width = std.unicode.utf8ByteSequenceLength(bytes[last]) catch return bytes[0..last];
-    return if (width > bytes.len - last) bytes[0..last] else bytes;
-}
 
 test "plain pane capture is bounded and does not replace the user's selection or viewport" {
     var handle = try Handle.spawn("/bin/sh", 16, 3);
@@ -844,7 +855,7 @@ test "plain pane capture is bounded and does not replace the user's selection or
     try std.testing.expectEqualStrings("third\na界z", tail.text);
     try std.testing.expect(tail.truncated);
     const limited = try handle.captureTail(1, buffer[0..3]);
-    try std.testing.expectEqualStrings("a", limited.text);
+    try std.testing.expectEqualStrings("z", limited.text);
     try std.testing.expect(limited.truncated);
     const retained = try handle.copySelection(std.testing.allocator, false);
     defer std.testing.allocator.free(retained);
