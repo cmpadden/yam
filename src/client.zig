@@ -125,9 +125,11 @@ fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.
             protocol.consume(&received, message);
             continue;
         }
+        // Decode has bounded the incomplete frame. One read may finish it
+        // and also contain the beginning of the next frame; consume completed
+        // frames before reading again instead of capping the coalesced bytes.
         try pollControl(connection.fd(), c.POLLIN, deadline);
         _ = try connection.readInto(&received, allocator);
-        if (received.items.len > protocol.max_payload_bytes + protocol.Header.bytes_len) return error.ControlResponseTooLarge;
     }
 }
 

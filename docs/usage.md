@@ -150,7 +150,7 @@ the program succeeded: check JSON `status.exit.exited` for its exit code or
 child process can delay draining after the launched program exits.
 
 `capture` returns JSON `text` and `truncated`: up to 200 retained terminal
-rows and 32 KiB of plain text, not a stdout/stderr transcript. It reads recent
+rows and the newest 32 KiB of plain text, not a stdout/stderr transcript. It reads recent
 scrollback through the cursor on the primary screen, or the active alternate
 screen. It does not move the viewport or alter copy mode. `truncated` flags
 rows or bytes omitted by these limits, not history already lost from the

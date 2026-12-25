@@ -51,7 +51,7 @@ def exercise(binary, root):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(root)
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 300, 0, 0))
         os.execve(binary, [binary], env)
 
     try:
@@ -110,7 +110,17 @@ def exercise(binary, root):
 
         killed = launch("/bin/sh", "-c", "kill -TERM $$")
         assert wait(killed) == (0, {"timed_out": False, "status": {"exit": {"signaled": signal.SIGTERM}, "output": "eof"}})
-        print("PASS: direct argv, focus preservation, exit and signal, timeout, detached capture, stale reference")
+        # A full escaped response straddles two frames. The newest line must
+        # survive byte truncation, including when socket reads coalesce frames.
+        noisy = launch(sys.executable, "-c",
+                       'print((chr(34) * 270 + "\\n") * 170, end=""); print("FINAL_OUTPUT_SENTINEL")')
+        assert wait(noisy)[0] == 0
+        for _ in range(6):
+            response = yam("pane", "capture", noisy["pane_ref"], "--session", session).stdout
+            assert len(response) > 65536
+            tail = json.loads(response)
+            assert tail["truncated"] and tail["text"].endswith("FINAL_OUTPUT_SENTINEL")
+        print("PASS: pane launch, wait, focus, detach, stale reference, and multi-frame capture tail")
     finally:
         for entry in session_ids(yam("sessions", "list", check=False).stdout):
             yam("session", "delete", entry.decode(), check=False)
