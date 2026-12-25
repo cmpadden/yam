@@ -4,7 +4,7 @@
 
 # yam
 
-yam (yet another multiplexer) is an experimental terminal multiplexer with persistent sessions, split panes, and a window sidebar leveraging libghostty for terminal emulation.
+yam (yet another multiplexer) is a terminal multiplexer with persistent sessions. It uses `libghostty` for terminal emulation.
 
 ## Installation
 
@@ -16,23 +16,7 @@ yam sessions list        # find your sessions
 yam attach work          # reconnect after detaching
 ```
 
-`Ctrl-a d` detaches and leaves your programs running. Use `yam --help` or `yam <command> --help` for CLI usage.
-
-## Kitty graphics (experimental)
-
-Graphics are enabled automatically when the attaching terminal identifies as
-Kitty or Ghostty and the TTY reports pixel dimensions. Yam sends no startup
-probe. On other compatible terminals, set `YAM_KITTY_GRAPHICS=1` to enable
-images. If the TTY doesn't report pixels, supply the actual cell size (for
-example, `YAM_KITTY_GRAPHICS=8x16`). Set `YAM_KITTY_GRAPHICS=0` to disable images.
-
-Yam supports static PNG and raw RGB/RGBA sent directly in the escape sequence
-(for example, `kitten icat --transfer-mode=stream image.png`). Images are clipped to their pane, and images touching an overlay's rows hide
-until the overlay closes. File and shared-memory uploads and animation aren't
-supported. Images stay with their live pane when you detach; attaching without
-Kitty graphics clears them. Image storage is capped at 1 MiB per pane screen,
-and the outer frame displays at most 32 placements and 262,144 visible image
-pixels across them. Client and daemon must use the same wire protocol version.
+Use `yam --help` or `yam <command> --help` for CLI usage.
 
 ## Bindings
 

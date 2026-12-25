@@ -7,6 +7,13 @@ commands talk to the daemon without replacing the attached client.
 
 ## Kitty image presentation
 
+Experimental Kitty graphics auto-enable on Kitty and Ghostty when the TTY
+reports pixel dimensions, without a startup probe. Set `YAM_KITTY_GRAPHICS=1`
+to opt in on other compatible terminals, `YAM_KITTY_GRAPHICS=8x16` to supply an
+explicit cell size (in pixels), or `YAM_KITTY_GRAPHICS=0` to disable. Only inline
+static PNG and raw RGB/RGBA are supported; file and shared-memory transfers
+and animation are not.
+
 Libghostty owns each live pane's image pixels and placements. Yam projects the
 current viewport's placements into outer-terminal pixel coordinates, clips to
 pane bounds, and uses the same overlay damage rows as the cell compositor to
