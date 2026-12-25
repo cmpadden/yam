@@ -786,10 +786,33 @@ pub const Server = struct {
     /// Executes a bounded daemon control request without acquiring a terminal
     /// attachment. State changes use the same split operation and journal path
     /// as their interactive binding counterparts.
+    fn resolveLivePane(self: *const Server, ref: pane_mod.LiveRef) ?struct { window: u16, pane: layout.PaneId } {
+        for (&self.session.windows, 0..) |*maybe_window, index| {
+            const window = if (maybe_window.*) |*value| value else continue;
+            var panes = window.panes.iterator();
+            while (panes.next()) |entry| {
+                const handle = entry.value_ptr.handle orelse continue;
+                const live_ref = handle.live_ref orelse continue;
+                if (handle.pid() > 0 and std.mem.eql(u8, &ref.bytes, &live_ref.bytes))
+                    return .{ .window = @intCast(index), .pane = entry.key_ptr.* };
+            }
+        }
+        return null;
+    }
+
     fn handleControl(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !void {
         const output = &control.output;
-        const shell = self.controlShell() orelse return error.ControlUnavailable;
         const operation = request.operationValue() orelse return error.InvalidControl;
+        if (operation == .pane_resolve) {
+            if (retry != null) return error.RequestUnsupported;
+            if (request.window_id != std.math.maxInt(u16) or request.pane_id != std.math.maxInt(u32)) return error.InvalidControl;
+            const ref = pane_mod.LiveRef.parse(payload) catch return error.InvalidControl;
+            const target = self.resolveLivePane(ref) orelse return error.PaneNotFound;
+            const result = protocol.ControlResult{ .operation = request.operation, .window_id = target.window, .pane_id = target.pane };
+            try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
+            return;
+        }
+        const shell = self.controlShell() orelse return error.ControlUnavailable;
         const digest = requestDigest(request, payload);
         if (retry) |key| {
             if (!operation.retrySupported()) return error.RequestUnsupported;
@@ -922,7 +945,7 @@ pub const Server = struct {
             },
             .pane_close => if (payload.len != 0) return error.InvalidControl else .{ .pane_close = if (request.pane_id == std.math.maxInt(u32)) target_window.focused_pane orelse return error.PaneNotFound else request.pane_id },
             .session_detach => if (payload.len != 0) return error.InvalidControl else .session_detach,
-            .window_list, .pane_list, .session_inspect, .session_delete => unreachable,
+            .window_list, .pane_list, .session_inspect, .session_delete, .pane_resolve => unreachable,
         };
         const retry_outcome = if (retry != null) try self.retryOutcome(request, intent, targeted_window) else null;
         if (retry) |key| try self.session.journal.beginRequest(.{ .request = key, .digest = digest, .outcome = retry_outcome.? });
@@ -4020,6 +4043,28 @@ test "ordinary input reaches the focused pane as one batch and records one event
     try std.testing.expectEqual(@as(usize, 7), events[0].detail.bytes);
     try std.testing.expect(!effects.redraw);
     try std.testing.expect(!effects.layout_changed);
+}
+
+test "live pane resolution is independent of focus and rejects a reused window slot" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const focused = try server.session.createWindow("focused");
+    const other = try server.session.createWindow("other");
+    const id = "01a058a8-95d5-71eb-8b22-b41075c18284";
+    const before = try pane_mod.Handle.spawnInSession("/bin/sh", null, null, 80, 24, id);
+    try server.session.windows[other].?.attachHandle(0, before);
+    const ref = before.live_ref.?;
+    try std.testing.expectEqual(other, server.resolveLivePane(ref).?.window);
+    try std.testing.expectEqual(@as(u32, 0), server.resolveLivePane(ref).?.pane);
+    try std.testing.expectEqual(focused, server.session.active_window);
+
+    try server.session.closePane(other, 0, false);
+    const replacement = try server.session.createWindow("replacement");
+    try std.testing.expectEqual(other, replacement);
+    const after = try pane_mod.Handle.spawnInSession("/bin/sh", null, null, 80, 24, id);
+    try server.session.windows[replacement].?.attachHandle(0, after);
+    try std.testing.expectEqual(null, server.resolveLivePane(ref));
+    try std.testing.expectEqual(replacement, server.resolveLivePane(after.live_ref.?).?.window);
 }
 
 test "control session_delete does not wait for unread attachment presentation bytes" {

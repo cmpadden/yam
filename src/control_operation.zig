@@ -14,6 +14,7 @@ pub const Operation = enum(u8) {
     pane_resize = 12,
     session_inspect = 13,
     session_delete = 14,
+    pane_resolve = 15,
 
     pub fn retrySupported(self: Operation) bool {
         return switch (self) {

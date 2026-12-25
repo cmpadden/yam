@@ -6,6 +6,7 @@ pub const Command = enum {
     session,
     window,
     pane,
+    whoami,
     config,
     events,
     request,
@@ -47,6 +48,7 @@ pub const Command = enum {
             \\All commands accept --session <name-or-id> and --window <id>.
             \\Split: -v, --vertical or -h, --horizontal. Resize: left, right, up, down.
             },
+            .whoami => .{ .summary = "Identify the pane this process inherited", .usage = "--json" },
             .config => .{ .summary = "Create or print the configuration file", .usage =
             \\init                          Create the default config file
             \\list                          Print the current config file

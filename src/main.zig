@@ -53,6 +53,10 @@ fn run(init: std.process.Init) !void {
         .config => return configCommand(&args),
         .events => return eventsCommand(&args, reportMode(init)),
         .pane => return paneCommand(&args, null),
+        .whoami => {
+            if (!equal(args.next(), "--json") or args.next() != null) return error.InvalidCommand;
+            return whoami(init.minimal.environ);
+        },
         .window => return windowCommand(&args, null),
         .request => {
             const id_text = args.next() orelse return error.InvalidCommand;
@@ -128,6 +132,9 @@ fn errorMessage(err: anyerror) []const u8 {
         error.JournalNeedsRecovery => "journal write outcome is uncertain; restart the daemon before further mutations",
         error.NestedSession => "already inside a yam session; detach first or run this command in another terminal",
         error.NotATerminal => "this command requires a terminal",
+        error.NoPaneContext => "no live yam pane identity in this environment",
+        error.InvalidPaneContext => "inherited yam pane identity is invalid",
+        error.StalePaneContext => "inherited yam pane no longer exists; select a target explicitly",
         error.ConnectFailed => "session is not reachable",
         error.ForeignSession => "refusing to connect to a session owned by another user",
         error.AttachRejected => "session rejected the attach request",
@@ -151,6 +158,24 @@ fn errorMessage(err: anyerror) []const u8 {
         error.TransportBackpressure => "daemon control transport is busy; retry the command",
         else => @errorName(err),
     };
+}
+
+fn whoami(environ: std.process.Environ) !void {
+    const session = std.process.Environ.getPosix(environ, "YAM_SESSION") orelse return error.NoPaneContext;
+    const pane = std.process.Environ.getPosix(environ, "YAM_PANE") orelse return error.NoPaneContext;
+    const id = transport.SessionId.parse(session) catch return error.InvalidPaneContext;
+    const ref = @import("pane.zig").LiveRef.parse(pane) catch return error.InvalidPaneContext;
+    const paths = try registry.Paths.init(id);
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_resolve), .direction = 0 };
+    const target = client.requestControl(paths.socketPath().ptr, request, &ref.bytes) catch |err| switch (err) {
+        error.ControlPaneNotFound, error.ConnectFailed => return error.StalePaneContext,
+        else => return err,
+    };
+    var bytes: [192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.json.Stringify.value(.{ .session_id = id.slice(), .window_id = target.window_id, .pane_id = target.pane_id, .pane_ref = @as([]const u8, &ref.bytes) }, .{}, &writer);
+    try writer.writeByte('\n');
+    try writeStdout(writer.buffered());
 }
 
 fn createSession(init: std.process.Init, name: ?[:0]const u8) !void {

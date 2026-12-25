@@ -50,6 +50,7 @@ struct YamPane {
 typedef struct {
   char **values;
   char *session;
+  char *pane_ref;
 } YamChildEnvironment;
 
 extern char **environ;
@@ -65,37 +66,51 @@ static void copy_bounded(char *dst, size_t dst_cap, size_t *dst_len,
 static void child_environment_free(YamChildEnvironment *environment) {
   if (!environment) return;
   free(environment->session);
+  free(environment->pane_ref);
   free(environment->values);
   *environment = (YamChildEnvironment){0};
+}
+
+static const char session_key[] = "YAM_SESSION=";
+static const char pane_key[] = "YAM_PANE=";
+
+static char *child_env_entry(const char *key, const char *value) {
+  const size_t key_len = strlen(key);
+  const size_t value_size = strlen(value) + 1;
+  char *entry = malloc(key_len + value_size);
+  if (entry) {
+    memcpy(entry, key, key_len);
+    memcpy(entry + key_len, value, value_size);
+  }
+  return entry;
 }
 
 // Build the complete child environment before forkpty. The child can then use
 // only async-signal-safe execve instead of mutating libc environment state
 // between fork and exec.
-static bool child_environment_create(const char *session_id,
+static bool child_environment_create(const char *session_id, const char *pane_ref,
                                      YamChildEnvironment *result) {
-  if (!result) return false;
   *result = (YamChildEnvironment){0};
   size_t inherited = 0;
   while (environ && environ[inherited]) inherited++;
-  result->values = calloc(inherited + (session_id ? 2 : 1), sizeof(char *));
+  result->values = calloc(inherited + (session_id ? 2 : 0) + 1, sizeof(char *));
   if (!result->values) return false;
 
   size_t output = 0;
   for (size_t index = 0; index < inherited; index++) {
-    if (strncmp(environ[index], "YAM_SESSION=", 12) != 0)
+    if (strncmp(environ[index], session_key, sizeof(session_key) - 1) != 0 &&
+        strncmp(environ[index], pane_key, sizeof(pane_key) - 1) != 0)
       result->values[output++] = environ[index];
   }
   if (session_id) {
-    const size_t length = strlen(session_id);
-    result->session = malloc(12 + length + 1);
-    if (!result->session) {
+    result->session = child_env_entry(session_key, session_id);
+    result->pane_ref = child_env_entry(pane_key, pane_ref);
+    if (!result->session || !result->pane_ref) {
       child_environment_free(result);
       return false;
     }
-    memcpy(result->session, "YAM_SESSION=", 12);
-    memcpy(result->session + 12, session_id, length + 1);
     result->values[output++] = result->session;
+    result->values[output++] = result->pane_ref;
   }
   result->values[output] = NULL;
   return true;
@@ -357,11 +372,12 @@ static void terminate_and_reap(YamPane *pane) {
 
 YamPane *yam_pane_create(const char *shell, const char *command,
                          const char *working_directory, uint16_t columns,
-                         uint16_t rows, const char *session_id) {
-  if (!shell || columns == 0 || rows == 0)
+                         uint16_t rows, const char *session_id,
+                         const char *pane_ref) {
+  if (!shell || columns == 0 || rows == 0 || (session_id == NULL) != (pane_ref == NULL))
     return NULL;
   YamChildEnvironment environment = {0};
-  if (!child_environment_create(session_id, &environment))
+  if (!child_environment_create(session_id, pane_ref, &environment))
     return NULL;
   YamPane *pane = calloc(1, sizeof(*pane));
   if (!pane) {

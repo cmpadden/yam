@@ -111,6 +111,14 @@ The default file also shows theme colors, `bind-*` overrides, and sample
 ## Scripting
 
 Local control commands don't need a terminal or replace an attached client.
+From a yam pane, `yam whoami --json` reports `session_id`, `window_id`,
+`pane_id`, and an opaque `pane_ref`. It validates the inherited `YAM_SESSION`
+and `YAM_PANE` against the live daemon, independent of the user's focus. A pane
+reference survives detach but not pane replacement or daemon recovery. An
+outside or stale environment fails rather than selecting a different pane.
+The reference is for discovery, not authorization; existing control commands
+still take explicit session/window/pane selectors.
+
 Omit `--session` when only one live session exists. Pane IDs are scoped to a
 window; use `--window` and `--pane` to override the active window and focused
 pane. `window list --window <id>` filters the listing. `window rename` and

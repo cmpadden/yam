@@ -15,7 +15,7 @@ _yam_complete() {
     local i command action command_mode=0
     command=${words[1]}
     if (( cword == 1 )); then
-        COMPREPLY=( $(compgen -W 'attach sessions session config events window pane request --help --version' -- "$cur") )
+        COMPREPLY=( $(compgen -W 'attach sessions session config events window pane whoami request --help --version' -- "$cur") )
         return
     fi
 
@@ -56,6 +56,11 @@ _yam_complete() {
     fi
 
     case $command in
+        whoami)
+            if (( cword == 2 )); then
+                COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )
+            fi
+            ;;
         attach)
             if (( cword == 2 )); then _yam_complete_sessions "$cur"; fi
             return

@@ -214,19 +214,42 @@ pub const Search = struct {
     }
 };
 
+/// Identifies one live PTY incarnation, not its reusable window/pane slot.
+/// This is a routing hint, not a credential. Never snapshot or journal it.
+pub const LiveRef = struct {
+    const Uuid = @import("transport.zig").SessionId;
+    bytes: [Uuid.length:0]u8,
+
+    fn fromUuid(id: Uuid) LiveRef {
+        var ref: LiveRef = .{ .bytes = @splat(0) };
+        @memcpy(&ref.bytes, id.slice());
+        return ref;
+    }
+
+    fn generate() !LiveRef {
+        return fromUuid(try Uuid.generate());
+    }
+
+    pub fn parse(text: []const u8) !LiveRef {
+        return fromUuid(Uuid.parse(text) catch return error.InvalidPaneRef);
+    }
+};
+
 pub const Handle = struct {
     raw: *c.YamPane,
     render_cache: snapshot_mod.RenderCache,
+    live_ref: ?LiveRef,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
         return spawnInSession(shell, null, null, columns, rows, null);
     }
 
     pub fn spawnInSession(shell: [*:0]const u8, command: ?[*:0]const u8, cwd: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
-        const raw = c.yam_pane_create(shell, command, cwd, columns, rows, session_id) orelse return error.SpawnFailed;
+        const live_ref = if (session_id != null) try LiveRef.generate() else null;
+        const raw = c.yam_pane_create(shell, command, cwd, columns, rows, session_id, if (live_ref) |*ref| &ref.bytes else null) orelse return error.SpawnFailed;
         errdefer c.yam_pane_destroy(raw);
         const cache = try snapshot_mod.RenderCache.init();
-        return .{ .raw = raw, .render_cache = cache };
+        return .{ .raw = raw, .render_cache = cache, .live_ref = live_ref };
     }
 
     pub fn deinit(self: *Handle) void {
@@ -699,12 +722,12 @@ pub const DrainResult = union(enum) {
     failed,
 };
 
-test "pane child receives its yam session ID" {
+test "pane child receives its yam session ID and live reference" {
     const shell = "/bin/sh";
     const session_id = "test-session-id";
     var handle = try Handle.spawnInSession(shell, null, null, 80, 24, session_id);
     defer handle.deinit();
-    const command = "printf '<%s>\\n' \"$YAM_SESSION\"\n";
+    const command = "printf '<%s>\\n' \"$YAM_SESSION\" \"$YAM_PANE\"\n";
     try std.testing.expectEqual(command.len, try handle.write(command));
 
     for (0..100) |_| {
@@ -720,6 +743,9 @@ test "pane child receives its yam session ID" {
     defer text.deinit(std.testing.allocator);
     for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
     try std.testing.expect(std.mem.indexOf(u8, text.items, "<" ++ session_id ++ ">") != null);
+    var expected: [LiveRef.Uuid.length + 2]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&expected, "<{s}>", .{&handle.live_ref.?.bytes});
+    try std.testing.expect(std.mem.indexOf(u8, text.items, tag) != null);
 }
 
 test "pane runs a configured shell command" {
