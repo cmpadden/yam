@@ -228,7 +228,9 @@ static void terminal_program_status(
     const GhosttyTerminalProgramStatus *status) {
   (void)terminal;
   YamPane *pane = userdata;
-  if (!pane || !status)
+  // This pane holds the root record only. Child reports (including clears)
+  // must not replace the interactive program's status.
+  if (!pane || !status || status->id.len != 0)
     return;
   if (status->state == GHOSTTY_PROGRAM_STATUS_STATE_CLEAR) {
     pane->program_status = (YamProgramStatus){0};
@@ -243,6 +245,22 @@ static void terminal_program_status(
   copy_bounded(pane->program_status.message,
                sizeof(pane->program_status.message),
                &pane->program_status.message_len, status->message);
+}
+
+static void terminal_semantic_prompt(
+    GhosttyTerminal terminal, void *userdata,
+    const GhosttyTerminalSemanticPrompt *event) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  // A primary shell prompt ends transient activity even if the program
+  // didn't clear its report. Continuation/right prompts don't end a command.
+  if (!pane || !event || event->kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_START ||
+      event->prompt_kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY)
+    return;
+  if (pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_WORKING ||
+      pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED ||
+      pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_IDLE)
+    pane->program_status = (YamProgramStatus){0};
 }
 
 static bool mime_is_text(GhosttyString mime) {
@@ -445,6 +463,9 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
                             (const void *)terminal_program_status);
+  (void)ghostty_terminal_set(pane->terminal,
+                            GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                            (const void *)terminal_semantic_prompt);
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
                             (const void *)terminal_clipboard_write);
