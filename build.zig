@@ -61,7 +61,8 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }),
     });
-    const agent_skill = b.createModule(.{ .root_source_file = b.path(".agents/skills/yam/SKILL.md") });
+    const skill_path = b.path(".agents/skills/yam/SKILL.md");
+    const agent_skill = b.createModule(.{ .root_source_file = skill_path });
     const yam_version_macro = b.fmt("\"{s}\"", .{version});
     yam.root_module.addImport("yam_agent_skill", agent_skill);
     yam.root_module.addOptions("build_options", build_options);
@@ -171,6 +172,12 @@ pub fn build(b: *std.Build) !void {
     pane_run_test.addFileArg(b.path("scripts/pane-run.py"));
     pane_run_test.addArtifactArg(yam);
     b.step("test-pane-run", "Verify launch, wait, and capture through a live PTY and daemon").dependOn(&pane_run_test.step);
+
+    const skill_test = b.addSystemCommand(&.{"python3"});
+    skill_test.addFileArg(b.path("scripts/agent-skills.py"));
+    skill_test.addArtifactArg(yam);
+    skill_test.addFileArg(skill_path);
+    b.step("test-agent-skills", "Verify embedded skill exports and isolated CLI installs").dependOn(&skill_test.step);
 
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");

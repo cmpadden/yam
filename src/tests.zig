@@ -27,4 +27,5 @@ test {
     _ = @import("runtime.zig");
     _ = @import("client.zig");
     _ = @import("main.zig");
+    _ = @import("agent_skills.zig");
 }
