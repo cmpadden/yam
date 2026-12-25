@@ -25,10 +25,16 @@ Use `yam --help` or `yam <command> --help` for CLI usage.
 ## Architecture
 
 <p align="center">
-  <img src="assets/yam-live-session.svg" width="720" alt="Input travels from the attached client over a Unix socket to the daemon and through a PTY to the pane process. The daemon emulates pane output with libghostty and sends the composed display back.">
+  <img src="assets/yam-pane-fanout.svg" width="720" alt="One terminal attaches to a yam session. Window 1 contains two panes; Window 2 contains one. Today, if yam runs in a sandbox, its pane shells share that sandbox. A possible future design gives each pane its own sandbox while keeping a single session daemon.">
 </p>
 
-Detach and reconnect to the same shells. If the daemon crashes, [recovery](ARCHITECTURE.md#durability-and-recovery) restores the session layout and starts fresh shells.
+Each pane has its own process, but yam doesn’t provision per-pane sandboxes.
+The right side shows a possible future design, not a feature available today.
+
+[Attach locally or over SSH](ARCHITECTURE.md#attaching-locally-or-over-ssh).
+Detaching leaves the shells running. If the daemon crashes,
+[recovery](ARCHITECTURE.md#durability-and-recovery) restores the session layout
+and starts fresh shells.
 
 ## Bindings
 

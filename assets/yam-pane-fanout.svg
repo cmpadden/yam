@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="447" viewBox="0 0 720 447" role="img" aria-labelledby="title desc">
+  <title id="title">One yam session, many panes</title>
+  <desc id="desc">In both setups, the daemon manages two example windows. Window 1 contains two panes; Window 2 contains one. Today, when yam runs inside a sandbox, the daemon and all pane shells share that sandbox. In a possible future design, the daemon keeps the windows and panes on the session host while each pane connects to a shell in its own sandbox.</desc>
+  <style>
+    text { font: 600 16px ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; text-anchor: middle; text-transform: uppercase; }
+    .heading { font-size: 14px; font-weight: 700; letter-spacing: 1px; }
+    .detail { font-size: 13px; font-weight: 500; }
+    .left { text-anchor: start; }
+    .canvas { fill: #fffafb; }
+    .boundary { fill: #f9edf2; stroke: #d7acbd; }
+    .shell { fill: #fff; stroke: #d7acbd; }
+    .daemon { fill: #8d0a3f; }
+    .daemon-name { fill: #fff; }
+    .daemon-detail { fill: #ffdae7; }
+    .ink { fill: #530128; }
+    .muted { fill: #644c58; }
+    .wire { stroke: #8d0a3f; stroke-width: 2; fill: none; }
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #191217; }
+      .boundary { fill: #241720; stroke: #875268; }
+      .shell { fill: #30202a; stroke: #875268; }
+      .ink { fill: #fff0f5; }
+      .muted { fill: #dfbdcb; }
+      .wire { stroke: #ed86ae; }
+    }
+  </style>
+  <defs>
+    <g id="crt" shape-rendering="crispEdges">
+      <path fill="#b77995" d="M34 8h4V6h4v20h-4v2h-4z"/>
+      <path fill="#ffdae7" d="M2 6h6V4h6V2h26v2h-4v2h-4v2H2z"/>
+      <path fill="#daa6bc" d="M0 8h34v22H0zM12 30h10v4h8v4H4v-4h8z"/>
+      <path fill="#530128" d="M4 12h26v14H4z"/>
+      <path fill="#ffdae7" d="M8 15h2v2h2v2h-2v2H8v-2h2v-2H8zM14 19h6v2h-6z"/>
+    </g>
+    <g id="terminal">
+      <use href="#crt" x="-21" y="41"/>
+      <text class="detail muted" y="98">Your terminal</text>
+    </g>
+    <g id="daemon">
+      <path class="wire" d="M0 107v55"/>
+      <rect class="daemon" x="-109" y="162" width="218" height="55" rx="4"/>
+      <text class="daemon-name" y="185">Session daemon</text>
+      <text class="detail daemon-detail" y="204">Layout · terminal display</text>
+    </g>
+    <g id="fanout">
+      <path class="wire" d="M0 217v20M-55 255v-18h165v18M-55 288v15M-110 315v-12H0v12M110 288v27M-110 339v18M0 339v18M110 339v18"/>
+      <rect class="shell" x="-101.5" y="255.5" width="93" height="32" rx="4"/>
+      <rect class="shell" x="63.5" y="255.5" width="93" height="32" rx="4"/>
+      <text class="detail ink" x="-55" y="276">Window 1</text>
+      <text class="detail ink" x="110" y="276">Window 2</text>
+      <text class="detail muted" x="-110" y="333">Pane 1</text>
+      <text class="detail muted" y="333">Pane 2</text>
+      <text class="detail muted" x="110" y="333">Pane 1</text>
+    </g>
+    <g id="local-shell">
+      <rect class="shell" x="-44.5" y="357.5" width="89" height="48" rx="4"/>
+      <text class="detail ink" y="386">Shell</text>
+    </g>
+  </defs>
+
+  <rect class="canvas" width="720" height="447" rx="6"/>
+
+  <text class="heading ink" x="184" y="26">SHARED SANDBOX</text>
+  <use href="#terminal" x="184"/>
+  <rect class="boundary" x="20.5" y="125.5" width="327" height="300" rx="6"/>
+  <text class="detail ink left" x="34" y="148">One sandbox</text>
+  <use href="#daemon" x="184"/>
+  <use href="#fanout" x="184"/>
+  <use href="#local-shell" x="74"/>
+  <use href="#local-shell" x="184"/>
+  <use href="#local-shell" x="294"/>
+
+  <text class="heading ink" x="536" y="26">PER-PANE SANDBOXES</text>
+  <use href="#terminal" x="536"/>
+  <rect class="boundary" x="372.5" y="125.5" width="327" height="220" rx="6"/>
+  <text class="detail ink left" x="386" y="148">Session host</text>
+  <use href="#daemon" x="536"/>
+  <use href="#fanout" x="536"/>
+  <rect class="boundary" x="376.5" y="357.5" width="99" height="68" rx="6"/>
+  <rect class="boundary" x="486.5" y="357.5" width="99" height="68" rx="6"/>
+  <rect class="boundary" x="596.5" y="357.5" width="99" height="68" rx="6"/>
+  <text class="detail ink" x="426" y="384">Sandbox A</text>
+  <text class="detail ink" x="536" y="384">Sandbox B</text>
+  <text class="detail ink" x="646" y="384">Sandbox C</text>
+  <text class="detail muted" x="426" y="405">Shell</text>
+  <text class="detail muted" x="536" y="405">Shell</text>
+  <text class="detail muted" x="646" y="405">Shell</text>
+</svg>

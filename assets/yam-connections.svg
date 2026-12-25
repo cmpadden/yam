@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="436" viewBox="0 0 640 436" role="img" aria-labelledby="title desc">
+  <title id="title">Connecting to a yam session</title>
+  <desc id="desc">Locally, the terminal, yam client, and session daemon run on one computer. Remotely, the workstation runs SSH, and both the yam client and daemon run on the SSH host. In both cases, the client reaches the daemon over a Unix socket on the same machine.</desc>
+  <style>
+    text { font: 600 16px ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; text-anchor: middle; text-transform: uppercase; }
+    .section { font-size: 14px; font-weight: 700; letter-spacing: 1.4px; text-anchor: start; }
+    .detail { font-size: 13px; font-weight: 500; }
+    .socket-label { text-anchor: start; }
+    .canvas { fill: #fffafb; }
+    .machine { fill: #f9edf2; stroke: #d7acbd; }
+    .client { fill: #fff; stroke: #d7acbd; }
+    .session { fill: #8d0a3f; }
+    .session-name { fill: #fff; }
+    .session-detail { fill: #ffdae7; }
+    .ink { fill: #530128; }
+    .muted { fill: #644c58; }
+    .wire { stroke: #8d0a3f; }
+    .network { stroke: #644c58; }
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #191217; }
+      .machine { fill: #241720; stroke: #875268; }
+      .client { fill: #30202a; stroke: #875268; }
+      .ink { fill: #fff0f5; }
+      .muted { fill: #dfbdcb; }
+      .wire { stroke: #ed86ae; }
+      .network { stroke: #dfbdcb; }
+    }
+  </style>
+  <defs>
+    <g id="crt" shape-rendering="crispEdges">
+      <path fill="#b77995" d="M34 8h4V6h4v20h-4v2h-4z"/>
+      <path fill="#ffdae7" d="M2 6h6V4h6V2h26v2h-4v2h-4v2H2z"/>
+      <path fill="#daa6bc" d="M0 8h34v22H0zM12 30h10v4h8v4H4v-4h8z"/>
+      <path fill="#530128" d="M4 12h26v14H4z"/>
+      <path fill="#ffdae7" d="M8 15h2v2h2v2h-2v2H8v-2h2v-2H8zM14 19h6v2h-6z"/>
+    </g>
+    <g id="tower" shape-rendering="crispEdges">
+      <path fill="#b77995" d="M16 6h4V4h4v18h-4v2h-4z"/>
+      <path fill="#ffdae7" d="M2 4h6V2h6V0h10v2h-4v2h-4v2H2z"/>
+      <path fill="#daa6bc" d="M0 6h16v18H0z"/>
+      <path fill="#530128" d="M3 10h10v2H3zm0 4h10v2H3zm8 5h2v2h-2z"/>
+    </g>
+    <g id="session-stack">
+      <rect class="client" x="-102.5" y="241.5" width="205" height="60" rx="4"/>
+      <text class="ink" y="267">yam client</text>
+      <text class="detail muted" y="287">Attaches to “work”</text>
+      <path class="wire" d="M0 302v37" stroke-width="2"/>
+      <text class="detail muted socket-label" x="10" y="325">Unix socket</text>
+      <rect class="session" x="-103" y="339" width="206" height="60" rx="4"/>
+      <text class="session-name" y="365">Session daemon</text>
+      <text class="detail session-detail" y="385">“work” · panes &amp; shells</text>
+    </g>
+  </defs>
+
+  <rect class="canvas" width="640" height="436" rx="6"/>
+
+  <text class="section ink" x="20" y="28">01 / LOCAL SESSION</text>
+  <rect class="machine" x="20.5" y="43.5" width="287" height="372" rx="6"/>
+  <text class="ink" x="164" y="72">Your computer</text>
+  <use href="#crt" x="143" y="105"/>
+  <text class="detail muted" x="164" y="164">Terminal</text>
+  <path class="wire" d="M164 176v65" stroke-width="2"/>
+  <use href="#session-stack" x="164"/>
+
+  <text class="section ink" x="332" y="28">02 / REMOTE SESSION</text>
+  <rect class="machine" x="332.5" y="43.5" width="287" height="104" rx="6"/>
+  <text class="ink" x="476" y="72">Your computer</text>
+  <use href="#crt" x="455" y="86"/>
+  <path class="network" d="M476 136v62" stroke-width="2" stroke-dasharray="4 4"/>
+  <text class="detail muted socket-label" x="486" y="176">SSH to devbox</text>
+
+  <rect class="machine" x="332.5" y="198.5" width="287" height="217" rx="6"/>
+  <use href="#tower" x="365" y="208"/>
+  <text class="ink socket-label" x="399" y="225">Remote host · devbox</text>
+  <use href="#session-stack" x="476"/>
+</svg>
