@@ -119,7 +119,23 @@ outside or stale environment fails rather than selecting a different pane.
 The reference is for discovery, not authorization; existing control commands
 still take explicit session/window/pane selectors.
 
-Omit `--session` when only one live session exists. Pane IDs are scoped to a
+To run one program beside your own pane without changing focus:
+
+```sh
+yam pane run --cwd /src/project -- /usr/bin/make test
+```
+
+`run` returns the new pane's JSON address immediately; it does not wait for
+success. It starts the absolute executable directly, preserving the argument
+list (no shell expansion), and keeps its terminal open after exit until you
+close it. Use `-h` for a split to the right instead of below. To target another
+pane, give both `--session <generated-id>` and `--beside <live-pane-ref>`.
+A stale reference is rejected. An executable or working directory that fails
+at process startup leaves a diagnostic in the pane and an exit status of 126
+or 127. A failed or lost `run` reply is not proof no pane was created; inspect
+before retrying. Daemon recovery starts shells, not the former command.
+
+For the commands below, omit `--session` when only one live session exists. Pane IDs are scoped to a
 window; use `--window` and `--pane` to override the active window and focused
 pane. `window list --window <id>` filters the listing. `window rename` and
 `window close` accept `--window <id>`; `window focus` takes the ID as an argument.

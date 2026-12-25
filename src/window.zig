@@ -20,6 +20,10 @@ pub const idle_compression_delay_ms: u64 = 2_000;
 /// geometry are fully Zig; I/O is delegated to the C VT/PTY bridge.
 pub const Pane = struct {
     handle: ?pane_bridge.Handle = null,
+    /// Only a direct run has retained completion. The child and the PTY can
+    /// end independently (e.g. descendants may still hold the slave open).
+    run: ?Run = null,
+
     /// Cached pane-local semantic image. libghostty updates only dirty rows.
     render_frame: ?frame.Frame = null,
     /// Monotonic timestamp when this pane entered a synchronized-output hold
@@ -36,6 +40,11 @@ pub const Pane = struct {
     applied_size: ?Size = null,
     open: bool = false,
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+
+    pub const Run = struct {
+        exit: ?pane_bridge.Handle.Exit = null,
+        output: enum { open, eof, failed } = .open,
+    };
 
     pub fn deinit(self: *Pane) void {
         if (self.handle) |*handle| handle.deinit();
@@ -114,6 +123,7 @@ pub const Pane = struct {
     pub const max_input_bytes = 64 * 1024;
 
     pub fn prepareInput(self: *Pane, length: usize) !void {
+        if (self.run) |run| if (run.exit != null or run.output != .open) return error.RunInputClosed;
         const pending = self.pending_input.items.len - self.input_start;
         if (length > max_input_bytes -| pending) return error.PaneInputBackpressure;
         if (self.input_start != 0) {
@@ -151,6 +161,11 @@ pub const Pane = struct {
 
     pub fn inputPending(self: *const Pane) bool {
         return self.input_start < self.pending_input.items.len;
+    }
+
+    pub fn discardInput(self: *Pane) void {
+        self.pending_input.clearRetainingCapacity();
+        self.input_start = 0;
     }
 };
 

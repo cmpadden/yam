@@ -38,11 +38,14 @@ ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length);
 
 /// Spawn an interactive shell in a nonblocking PTY and create its libghostty
 /// terminal. Starts an interactive shell when command is NULL; otherwise runs
-/// command through `shell -lc` in the pane's PTY.
+/// command through `shell -lc` in the pane's PTY. Non-null argv instead
+/// prepares a direct exec gated on yam_pane_start; destroy cancels the launch.
 YamPane *yam_pane_create(const char *shell, const char *command,
                          const char *working_directory, uint16_t columns,
                          uint16_t rows, const char *session_id,
-                         const char *pane_ref);
+                         const char *pane_ref, const char *const *argv);
+bool yam_pane_start(YamPane *pane, bool launch);
+void yam_pane_close_pty(YamPane *pane);
 
 /// Terminate the pane's process group, reap it, and release PTY/VT resources.
 void yam_pane_destroy(YamPane *pane);
@@ -73,8 +76,12 @@ ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
 /// count, 0 for EOF, or -1 on error. EAGAIN/EWOULDBLOCK are reported as -2.
 ssize_t yam_pane_drain(YamPane *pane);
 
-/// Nonblocking process-state check. Returns true only for the call that
-/// reaps the child; subsequent calls return false.
-bool yam_pane_exited(YamPane *pane);
+typedef struct {
+  int code;   // -1 if the process didn't exit normally or status is unavailable
+  int signal; // 0 if no terminating signal was observed
+} YamProcessExit;
+
+/// Nonblocking waitpid. Reports completion at most once.
+bool yam_pane_reap(YamPane *pane, YamProcessExit *out);
 
 #endif

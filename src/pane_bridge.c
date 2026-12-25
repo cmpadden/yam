@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,6 +31,7 @@
 
 struct YamPane {
   int pty_master;
+  int start_gate;
   pid_t child;
   GhosttyTerminal terminal;
   uint16_t columns;
@@ -262,6 +264,13 @@ static void terminal_program_status(
                &pane->program_status.message_len, status->message);
 }
 
+static void clear_transient_status(YamPane *pane) {
+  if (pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_WORKING ||
+      pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED ||
+      pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_IDLE)
+    pane->program_status = (YamProgramStatus){0};
+}
+
 static void terminal_semantic_prompt(
     GhosttyTerminal terminal, void *userdata,
     const GhosttyTerminalSemanticPrompt *event) {
@@ -272,10 +281,7 @@ static void terminal_semantic_prompt(
   if (!pane || !event || event->kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_START ||
       event->prompt_kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY)
     return;
-  if (pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_WORKING ||
-      pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED ||
-      pane->program_status.state == GHOSTTY_PROGRAM_STATUS_STATE_IDLE)
-    pane->program_status = (YamProgramStatus){0};
+  clear_transient_status(pane);
 }
 
 static bool mime_is_text(GhosttyString mime) {
@@ -373,8 +379,8 @@ static void terminate_and_reap(YamPane *pane) {
 YamPane *yam_pane_create(const char *shell, const char *command,
                          const char *working_directory, uint16_t columns,
                          uint16_t rows, const char *session_id,
-                         const char *pane_ref) {
-  if (!shell || columns == 0 || rows == 0 || (session_id == NULL) != (pane_ref == NULL))
+                         const char *pane_ref, const char *const *argv) {
+  if ((!shell && !argv) || columns == 0 || rows == 0 || (session_id == NULL) != (pane_ref == NULL))
     return NULL;
   YamChildEnvironment environment = {0};
   if (!child_environment_create(session_id, pane_ref, &environment))
@@ -385,17 +391,58 @@ YamPane *yam_pane_create(const char *shell, const char *command,
     return NULL;
   }
   pane->pty_master = -1;
+  pane->start_gate = -1;
   pane->columns = columns;
   pane->rows = rows;
+
+  // A direct command must not run before the split commits. A socket pair
+  // lets a vanished child fail the release without delivering SIGPIPE.
+  int gate[2] = {-1, -1};
+  if (argv && socketpair(AF_UNIX, SOCK_STREAM, 0, gate) == -1) {
+    child_environment_free(&environment);
+    free(pane);
+    return NULL;
+  }
+  if (argv) {
+    pane->start_gate = gate[0];
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    if (setsockopt(gate[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == -1) {
+      close(gate[1]);
+      child_environment_free(&environment);
+      yam_pane_destroy(pane);
+      return NULL;
+    }
+#endif
+  }
 
   struct winsize size = {.ws_col = columns, .ws_row = rows};
   pane->child = forkpty(&pane->pty_master, NULL, NULL, &size);
   if (pane->child == -1) {
     child_environment_free(&environment);
-    free(pane);
+    if (gate[1] >= 0) close(gate[1]);
+    yam_pane_destroy(pane);
     return NULL;
   }
   if (pane->child == 0) {
+    if (argv) {
+      close(gate[0]);
+      char go;
+      ssize_t count;
+      do { count = read(gate[1], &go, 1); } while (count == -1 && errno == EINTR);
+      close(gate[1]);
+      if (count != 1 || go != '1') _exit(126);
+      if (working_directory && chdir(working_directory) != 0) {
+        static const char message[] = "yam: could not enter the requested directory\n";
+        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        _exit(126);
+      }
+      execve(argv[0], (char *const *)argv, environment.values);
+      const int code = errno == ENOENT ? 127 : 126;
+      static const char message[] = "yam: could not execute the requested program\n";
+      (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+      _exit(code);
+    }
     if (working_directory && chdir(working_directory) != 0)
       _exit(127);
     char *const interactive_arguments[] = {(char *)shell, (char *)"-i", NULL};
@@ -403,6 +450,7 @@ YamPane *yam_pane_create(const char *shell, const char *command,
     execve(shell, command ? command_arguments : interactive_arguments, environment.values);
     _exit(127);
   }
+  if (gate[1] >= 0) close(gate[1]);
   child_environment_free(&environment);
 
   const int flags = fcntl(pane->pty_master, F_GETFL);
@@ -488,9 +536,36 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   return pane;
 }
 
+bool yam_pane_start(YamPane *pane, bool launch) {
+  if (!pane || pane->start_gate < 0) return false;
+  if (!launch) {
+    close(pane->start_gate);
+    pane->start_gate = -1;
+    return true;
+  }
+  ssize_t sent;
+  do {
+#ifdef MSG_NOSIGNAL
+    sent = send(pane->start_gate, "1", 1, MSG_NOSIGNAL);
+#else
+    sent = send(pane->start_gate, "1", 1, 0);
+#endif
+  } while (sent == -1 && errno == EINTR);
+  close(pane->start_gate);
+  pane->start_gate = -1;
+  return sent == 1;
+}
+
+void yam_pane_close_pty(YamPane *pane) {
+  if (!pane || pane->pty_master < 0) return;
+  close(pane->pty_master);
+  pane->pty_master = -1;
+}
+
 void yam_pane_destroy(YamPane *pane) {
   if (!pane)
     return;
+  if (pane->start_gate >= 0) close(pane->start_gate);
   terminate_and_reap(pane);
   if (pane->pty_master >= 0)
     (void)close(pane->pty_master);
@@ -597,8 +672,7 @@ void yam_pane_progress_report(const YamPane *pane, YamProgressReport *out) {
 
 bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows,
                      uint16_t cell_width, uint16_t cell_height) {
-  if (!pane || pane->pty_master < 0 || pane->child <= 0 || columns == 0 ||
-      rows == 0)
+  if (!pane || columns == 0 || rows == 0)
     return false;
   // libghostty normally reflows primary-screen rows on a width change. That
   // moves a shell's already rendered prompt, then SIGWINCH makes the shell
@@ -638,7 +712,7 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows,
   const struct winsize size = {.ws_col = columns, .ws_row = rows,
                                .ws_xpixel = width <= UINT16_MAX ? width : 0,
                                .ws_ypixel = height <= UINT16_MAX ? height : 0};
-  if (ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
+  if (pane->pty_master >= 0 && ioctl(pane->pty_master, TIOCSWINSZ, &size) == -1)
     return false;
   if ((pane->cell_width == 0) != (cell_width == 0)) {
     const uint64_t limit = cell_width == 0 ? 0 : 1024 * 1024;
@@ -686,21 +760,24 @@ ssize_t yam_pane_drain(YamPane *pane) {
     return yam_pane_drain(pane);
   if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
     return -2;
+  // On Linux a closed slave is normally reported as EIO, not a zero read.
+  if (count < 0 && errno == EIO) return 0;
   return count;
 }
 
-bool yam_pane_exited(YamPane *pane) {
-  // Exit is an edge, not state: callers turn this observation into one
-  // durable pane-closed transition. Once waitpid reaps the child, reporting
-  // another exit would repeat that transition on every event-loop turn.
-  if (!pane || pane->child <= 0)
-    return false;
-  const pid_t result = waitpid(pane->child, NULL, WNOHANG);
-  if (result == 0)
-    return false;
-  if (result == pane->child || (result == -1 && errno == ECHILD)) {
-    pane->child = 0;
-    return true;
+bool yam_pane_reap(YamPane *pane, YamProcessExit *out) {
+  if (!pane || pane->child <= 0 || !out) return false;
+  int status;
+  pid_t result;
+  do { result = waitpid(pane->child, &status, WNOHANG); }
+  while (result == -1 && errno == EINTR);
+  if (result != pane->child && !(result == -1 && errno == ECHILD)) return false;
+  *out = (YamProcessExit){.code = -1, .signal = 0};
+  if (result == pane->child) {
+    if (WIFEXITED(status)) out->code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) out->signal = WTERMSIG(status);
   }
-  return false;
+  pane->child = 0;
+  clear_transient_status(pane);
+  return true;
 }

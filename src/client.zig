@@ -29,21 +29,7 @@ pub fn requestControlRetry(socket_path: [*:0]const u8, request: protocol.Control
 }
 
 fn sendControl(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !protocol.ControlResult {
-    var connection = try transport.Connection.connect(socket_path);
-    defer connection.deinit();
-    if (!connection.isSameUser()) return error.ForeignSession;
-    var outgoing = transport.FrameQueue{};
-    defer outgoing.deinit(std.heap.c_allocator);
-    var request_bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer request_bytes.deinit(std.heap.c_allocator);
-    if (retry) |value| {
-        const envelope = protocol.RetryControl{ .control = request, .request = value };
-        try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&envelope));
-    } else try request_bytes.appendSlice(std.heap.c_allocator, std.mem.asBytes(&request));
-    try request_bytes.appendSlice(std.heap.c_allocator, payload);
-    try outgoing.enqueue(std.heap.c_allocator, if (retry != null) .control_retry else .control, request_bytes.items);
-    try flushBlocking(&outgoing, &connection);
-    const bytes = try receiveControlResponse(&connection, std.heap.c_allocator, false);
+    const bytes = try requestControlBytes(socket_path, request, payload, retry, false, std.heap.c_allocator);
     defer std.heap.c_allocator.free(bytes);
     if (bytes.len != @sizeOf(protocol.ControlResult)) return error.ControlRejected;
     const result = std.mem.bytesAsValue(protocol.ControlResult, bytes).*;
@@ -64,15 +50,30 @@ pub fn requestPaneList(socket_path: [*:0]const u8, window_id: ?u16, allocator: s
 }
 
 fn requestList(socket_path: [*:0]const u8, operation: protocol.Control.Operation, window_id: ?u16, allocator: std.mem.Allocator) ![]u8 {
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(operation), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16) };
+    return requestText(socket_path, request, "", allocator);
+}
+
+pub fn requestText(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, allocator: std.mem.Allocator) ![]u8 {
+    return requestControlBytes(socket_path, request, payload, null, true, allocator);
+}
+
+fn requestControlBytes(socket_path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request, text_response: bool, allocator: std.mem.Allocator) ![]u8 {
     var connection = try transport.Connection.connect(socket_path);
     defer connection.deinit();
     if (!connection.isSameUser()) return error.ForeignSession;
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(operation), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16) };
-    var outgoing = transport.FrameQueue{};
+    var outgoing: transport.FrameQueue = .{};
     defer outgoing.deinit(allocator);
-    try outgoing.enqueue(allocator, .control, std.mem.asBytes(&request));
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    defer body.deinit(allocator);
+    if (retry) |value| {
+        const envelope = protocol.RetryControl{ .control = request, .request = value };
+        try body.appendSlice(allocator, std.mem.asBytes(&envelope));
+    } else try body.appendSlice(allocator, std.mem.asBytes(&request));
+    try body.appendSlice(allocator, payload);
+    try outgoing.enqueue(allocator, if (retry != null) .control_retry else .control, body.items);
     try flushBlocking(&outgoing, &connection);
-    return receiveControlResponse(&connection, allocator, true);
+    return receiveControlResponse(&connection, allocator, text_response);
 }
 
 fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.Allocator, text_response: bool) ![]u8 {
