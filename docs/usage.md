@@ -128,8 +128,9 @@ yam pane run --cwd /src/project -- /usr/bin/make test
 `run` returns the new pane's JSON address immediately; it does not wait for
 success. It starts the absolute executable directly, preserving the argument
 list (no shell expansion), and keeps its terminal open after exit until you
-close it. Use `-h` for a split to the right instead of below. To target another
-pane, give both `--session <generated-id>` and `--beside <live-pane-ref>`.
+close it. Use `-h` for a split to the right instead of below. A zoomed target
+window is unzoomed so the split is visible, without changing which pane has
+focus. To target another pane, give both `--session <generated-id>` and `--beside <live-pane-ref>`.
 A stale reference is rejected. An executable or working directory that fails
 at process startup leaves a diagnostic in the pane and an exit status of 126
 or 127. A failed or lost `run` reply is not proof no pane was created; inspect
