@@ -28,11 +28,23 @@ zig build test-crash          # Python 3; isolated SIGKILL recovery tests
 zig build verify -- --seeds 1000 --steps 120
 ```
 
-`just test` runs the unit and crash suites; `just verify` runs the deterministic
-simulation.
+`just test` runs the unit and crash suites. See the [architecture overview](ARCHITECTURE.md)
+and read `.agents/principles.md` before changing production code.
 
-See the [architecture overview](ARCHITECTURE.md) and read
-`.agents/principles.md` in your checkout before changing production code.
+### Deterministic simulations
+
+`just verify` runs the same 1,000 seeds and 120 steps per seed as Linux CI.
+The verifier drives window and pane changes, simulated crashes and recovery,
+retry receipts, and transport fragmentation. It checks that replay recovers
+committed mux state and that pane layouts partition their bounds. These
+simulations complement the live PTY and crash tests rather than replacing them.
+
+On failure, rerun the reported seed with the same step count in the Nix shell
+(for example, to replay seed 42):
+
+```sh
+zig build verify -- --seed 42 --steps 120
+```
 
 ## Release fallback: build macOS locally
 

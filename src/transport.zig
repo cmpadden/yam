@@ -217,7 +217,7 @@ test "a full Unix listen queue is retryable for a nonblocking control client" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const id = try SessionId.generate();
     var path_buffer: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buffer, "/tmp/yam-backlog-{s}.sock", .{id.slice()});
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/yam-backlog-{s}.sock", .{id.slice()}, 0);
     var listener = try Listener.create(path.ptr);
     defer listener.deinit();
     var peers: [32]Connection = undefined;
