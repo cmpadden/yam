@@ -135,6 +135,8 @@ pub const ControlError = extern struct {
         request_unsupported = 9,
         journal_full = 10,
         needs_recovery = 11,
+        not_a_run = 12,
+        capture_failed = 13,
     };
 
     code: u8,

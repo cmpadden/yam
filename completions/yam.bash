@@ -125,7 +125,15 @@ _yam_complete() {
         pane)
             action=${words[2]}
             if (( cword == 2 )); then
-                COMPREPLY=( $(compgen -W 'list split run focus close resize send-keys' -- "$cur") )
+                COMPREPLY=( $(compgen -W 'list split run wait capture focus close resize send-keys' -- "$cur") )
+                return
+            fi
+            if [[ $action == wait || $action == capture ]]; then
+                if [[ $prev != --timeout-ms && $prev != --lines && $prev != --session ]]; then
+                    local option=--lines
+                    [[ $action == wait ]] && option=--timeout-ms
+                    COMPREPLY=( $(compgen -W "--session $option" -- "$cur") )
+                fi
                 return
             fi
             if [[ $action == run ]]; then

@@ -153,7 +153,15 @@ pub const Connection = struct {
     raw: *c.YamConnection,
 
     pub fn connect(path: [*:0]const u8) !Connection {
-        return .{ .raw = c.yam_connection_connect(path) orelse return error.ConnectFailed };
+        return connectAt(path, false);
+    }
+
+    pub fn connectNonblocking(path: [*:0]const u8) !Connection {
+        return connectAt(path, true);
+    }
+
+    fn connectAt(path: [*:0]const u8, nonblocking_connect: bool) !Connection {
+        return .{ .raw = c.yam_connection_connect(path, nonblocking_connect) orelse return error.ConnectFailed };
     }
 
     pub fn fd(self: Connection) c_int {

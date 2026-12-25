@@ -41,13 +41,17 @@ pub const Command = enum {
             \\list
             \\split -v|-h [--pane <id>] [--cwd <dir>] [-- <command>]
             \\run [-v|-h] [--session <id> --beside <ref>] [--cwd <dir>] -- /absolute/program [args...]
+            \\wait <ref> [--session <id>] [--timeout-ms <1..300000>]
+            \\capture <ref> [--session <id>] [--lines <1..200>]
             \\focus <id>
             \\close [<id>]
             \\resize <direction> [amount] [--pane <id>]
             \\send-keys [--pane <id>] < bytes
             \\
-            \\Except for run, commands accept --session <name-or-id> and --window <id>.
+            \\Run, wait and capture return JSON and use live pane references.
             \\Run targets the inherited pane unless both --session and --beside are given.
+            \\Wait/capture use the inherited session ID unless --session is given.
+            \\Other pane commands accept --session <name-or-id> and --window <id>.
             \\Split: -v, --vertical or -h, --horizontal. Resize: left, right, up, down.
             },
             .whoami => .{ .summary = "Identify the pane this process inherited", .usage = "--json" },

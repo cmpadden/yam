@@ -164,6 +164,11 @@ pub fn build(b: *std.Build) !void {
     graphics_run.addArtifactArg(yam);
     b.step("test-graphics", "Verify Kitty graphics through a live PTY and daemon").dependOn(&graphics_run.step);
 
+    const pane_run_test = b.addSystemCommand(&.{"python3"});
+    pane_run_test.addFileArg(b.path("scripts/pane-run.py"));
+    pane_run_test.addArtifactArg(yam);
+    b.step("test-pane-run", "Verify launch, wait, and capture through a live PTY and daemon").dependOn(&pane_run_test.step);
+
     const run_frame_tests = b.addRunArtifact(frame_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_frame_tests.step);
