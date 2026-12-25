@@ -858,6 +858,37 @@ test "decodePwdPath handles file URIs with percent encoding and bare paths" {
     try std.testing.expect(decodePwdPath("", &buf) == null);
 }
 
+test "pane status keeps the root report and clears transient activity at the primary prompt" {
+    var handle = try Handle.spawn("/bin/sh", 80, 24);
+    defer handle.deinit();
+    const terminal: c.GhosttyTerminal = @ptrCast(handle.terminal());
+    const effects = struct {
+        fn write(term: c.GhosttyTerminal, seq: []const u8) void {
+            c.ghostty_terminal_vt_write(term, seq.ptr, seq.len);
+        }
+    };
+    effects.write(terminal, "\x1b]7501;state=blocked:kind=permission:app=pi\x07" ++
+        "\x1b]7501;state=working:id=worker\x07\x1b]7501;state=clear:id=worker\x07" ++
+        "\x1b]133;A;k=r\x07");
+    try std.testing.expectEqual(ProgramStatus.State.blocked, handle.programStatus().state);
+    effects.write(terminal, "\x1b]133;A\x07");
+    try std.testing.expect(!handle.programStatus().active);
+
+    for ([_]struct { wire: []const u8, state: ProgramStatus.State }{
+        .{ .wire = "done", .state = .done }, .{ .wire = "error", .state = .err },
+    }) |entry| {
+        effects.write(terminal, "\x1b]7501;state=");
+        effects.write(terminal, entry.wire);
+        effects.write(terminal, "\x07\x1b]133;A\x07");
+        try std.testing.expect(handle.programStatus().active);
+        try std.testing.expectEqual(entry.state, handle.programStatus().state);
+        effects.write(terminal, "\x1b]7501;state=clear\x07");
+        try std.testing.expect(!handle.programStatus().active);
+    }
+    effects.write(terminal, "\x1b]7501;state=working\x07\x1bc");
+    try std.testing.expect(!handle.programStatus().active);
+}
+
 test "pane captures title, pwd, bell, notification, program status, progress, and OSC 52 clipboard" {
     var handle = try Handle.spawn("/bin/sh", 80, 24);
     defer handle.deinit();
