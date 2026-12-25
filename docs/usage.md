@@ -59,6 +59,10 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 | `y` | Yank to yam's paste buffer and the terminal clipboard; stay in copy mode. |
 | Escape / `q` | Clear the selection / return to the live pane. |
 
+`Ctrl-a ]` pastes the last yank into the pane. If it doesn't fit in the pane's
+64 KiB input queue, yam shows a notice and keeps the yank without sending a
+partial paste.
+
 ### Window picker
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the

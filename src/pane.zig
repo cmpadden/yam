@@ -357,42 +357,28 @@ pub const Handle = struct {
         return @intCast(value);
     }
 
-    pub fn setSelection(self: Handle, anchor: Point, endpoint: Point, rectangle: bool) !void {
-        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
-        var existing = std.mem.zeroes(c.GhosttySelection);
-        const has_existing = c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_SELECTION, &existing) == c.GHOSTTY_SUCCESS;
-        var anchor_ref = std.mem.zeroes(c.GhosttyGridRef);
-        if (!has_existing) {
-            var ap = std.mem.zeroes(c.GhosttyPoint);
-            ap.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
-            ap.value.coordinate = .{ .x = anchor.x, .y = anchor.y };
-            if (c.ghostty_terminal_grid_ref(term, ap, &anchor_ref) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-        }
-        var ep = std.mem.zeroes(c.GhosttyPoint);
-        ep.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
-        ep.value.coordinate = .{ .x = endpoint.x, .y = endpoint.y };
-        var end_ref = std.mem.zeroes(c.GhosttyGridRef);
-        if (c.ghostty_terminal_grid_ref(term, ep, &end_ref) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-        const selection = c.GhosttySelection{
-            .start = if (has_existing) existing.start else anchor_ref,
-            .end = end_ref,
-            .rectangle = rectangle,
-        };
-        if (c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-    }
-
     /// Install a selection anchored at a durable tracked reference and ending
     /// at the given viewport coordinate.
     pub fn setSelectionTracked(self: Handle, anchor: TrackedRef, endpoint: Point, rectangle: bool) !void {
-        const term: c.GhosttyTerminal = @ptrCast(self.terminal());
-        const start_ref = anchor.snapshotRef() orelse return error.SelectionFailed;
-        var ep = std.mem.zeroes(c.GhosttyPoint);
-        ep.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
-        ep.value.coordinate = .{ .x = endpoint.x, .y = endpoint.y };
-        var end_ref = std.mem.zeroes(c.GhosttyGridRef);
-        if (c.ghostty_terminal_grid_ref(term, ep, &end_ref) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-        const selection = c.GhosttySelection{ .start = start_ref, .end = end_ref, .rectangle = rectangle };
-        if (c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        try self.installSelection(.{
+            .start = anchor.snapshotRef() orelse return error.SelectionFailed,
+            .end = try self.viewportGridRef(endpoint),
+            .rectangle = rectangle,
+        });
+    }
+
+    /// Select complete rows regardless of which end the cursor is on. Resolve
+    /// both rows in screen coordinates so the anchor can be offscreen.
+    pub fn setLineSelectionTracked(self: Handle, anchor: TrackedRef, viewport_row: u16, last_column: u16) !void {
+        var coord = std.mem.zeroes(c.GhosttyPointCoordinate);
+        if (c.ghostty_tracked_grid_ref_point(anchor.raw, c.GHOSTTY_POINT_TAG_SCREEN, &coord) != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
+        const viewport = self.scrollbar() orelse return error.SelectionFailed;
+        const cursor_row = std.math.cast(u32, viewport.offset + viewport_row) orelse return error.SelectionFailed;
+        try self.installSelection(.{
+            .start = try self.gridRef(c.GHOSTTY_POINT_TAG_SCREEN, .{ .x = 0, .y = @min(coord.y, cursor_row) }),
+            .end = try self.gridRef(c.GHOSTTY_POINT_TAG_SCREEN, .{ .x = last_column, .y = @max(coord.y, cursor_row) }),
+            .rectangle = false,
+        });
     }
 
     pub fn installSelection(self: Handle, selection: c.GhosttySelection) !void {
@@ -583,9 +569,13 @@ pub const Handle = struct {
     }
 
     fn viewportGridRef(self: Handle, point: Point) !c.GhosttyGridRef {
+        return self.gridRef(c.GHOSTTY_POINT_TAG_VIEWPORT, .{ .x = point.x, .y = point.y });
+    }
+
+    fn gridRef(self: Handle, tag: c.GhosttyPointTag, coord: c.GhosttyPointCoordinate) !c.GhosttyGridRef {
         var gp = std.mem.zeroes(c.GhosttyPoint);
-        gp.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
-        gp.value.coordinate = .{ .x = point.x, .y = point.y };
+        gp.tag = tag;
+        gp.value.coordinate = coord;
         var ref = std.mem.zeroes(c.GhosttyGridRef);
         if (c.ghostty_terminal_grid_ref(@ptrCast(self.terminal()), gp, &ref) != c.GHOSTTY_SUCCESS) {
             return error.SelectionFailed;
@@ -646,23 +636,28 @@ pub fn decodePwdPath(raw: []const u8, buf: []u8) ?[:0]const u8 {
     return buf[0..out_len :0];
 }
 
-test "updating a linewise selection retains its bottom row" {
+test "linewise selection includes both complete rows across the viewport boundary" {
     const shell = "/bin/sh";
-    const command: [:0]const u8 = "printf 'top\\nmiddle\\nbottom\\n'";
-    var handle = try Handle.spawnInSession(shell.ptr, command.ptr, null, 80, 24, null);
+    var handle = try Handle.spawn(shell.ptr, 80, 3);
     defer handle.deinit();
+    const text = "top\r\nsecond\r\nthird\r\nfourth\r\nbottom";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
 
-    for (0..100) |_| {
-        _ = handle.drain();
-        _ = c.usleep(1_000);
-    }
+    var bottom = try TrackedRef.trackViewport(handle, .{ .x = 0, .y = 2 });
+    defer bottom.deinit();
+    _ = handle.scrollTop();
+    var top = try TrackedRef.trackViewport(handle, .{ .x = 0, .y = 0 });
+    defer top.deinit();
+    try handle.setLineSelectionTracked(bottom, 0, 79);
+    const upward = try handle.copySelection(std.testing.allocator, true);
+    defer std.testing.allocator.free(upward);
+    try std.testing.expectEqualStrings("top\nsecond\nthird\nfourth\nbottom\n", upward);
 
-    try handle.setSelection(.{ .x = 0, .y = 0 }, .{ .x = 79, .y = 0 }, false);
-    try handle.setSelection(.{ .x = 0, .y = 1 }, .{ .x = 79, .y = 1 }, false);
-    try handle.setSelection(.{ .x = 0, .y = 2 }, .{ .x = 79, .y = 2 }, false);
-    const copied = try handle.copySelection(std.testing.allocator, true);
-    defer std.testing.allocator.free(copied);
-    try std.testing.expectEqualStrings("top\nmiddle\nbottom\n", copied);
+    handle.scrollBottom();
+    try handle.setLineSelectionTracked(top, 2, 79);
+    const downward = try handle.copySelection(std.testing.allocator, true);
+    defer std.testing.allocator.free(downward);
+    try std.testing.expectEqualStrings(upward, downward);
 }
 
 pub const DrainResult = union(enum) {

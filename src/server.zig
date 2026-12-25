@@ -193,6 +193,11 @@ pub const UiState = struct {
         self.copy_selection = .character;
     }
 
+    fn clampCopyCursor(self: *UiState, rect: layout.Rect) void {
+        self.copy_cursor_x = @min(self.copy_cursor_x, rect.width -| 1);
+        self.copy_cursor_y = @min(self.copy_cursor_y, rect.height -| 1);
+    }
+
     pub fn clearCopySearch(self: *UiState) void {
         if (self.copy_search) |*search| search.deinit();
         self.copy_search = null;
@@ -1160,6 +1165,7 @@ pub const Server = struct {
         self.presentation.commitResize(self.allocator, &prepared.?);
         prepared = null;
         self.size = size;
+        self.clampCopyCursorToFocusedPane();
         return true;
     }
 
@@ -1224,6 +1230,14 @@ pub const Server = struct {
     /// while detached; only ANSI presentation belongs to an attachment.
     pub fn relayout(self: *Server) !void {
         try self.relayoutAt(self.paneBounds(), &self.presentation.separators);
+        self.clampCopyCursorToFocusedPane();
+    }
+
+    fn clampCopyCursorToFocusedPane(self: *Server) void {
+        if (!self.ui.scrolling or self.session.openCount() == 0) return;
+        const window = self.session.active();
+        const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+        self.ui.clampCopyCursor(pane.rect);
     }
 
     fn relayoutAt(self: *Server, bounds: layout.Rect, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
@@ -2157,9 +2171,11 @@ pub const Server = struct {
         } else if (config.matches(.scroll_select_swap, byte)) {
             if (ui.copy_anchor) |anchor| {
                 if (anchor.viewportPoint()) |old_anchor| {
-                    try anchor.setViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
-                    ui.copy_cursor_x = old_anchor.x;
-                    ui.copy_cursor_y = old_anchor.y;
+                    if (old_anchor.x < width and old_anchor.y < height) {
+                        try anchor.setViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
+                        ui.copy_cursor_x = old_anchor.x;
+                        ui.copy_cursor_y = old_anchor.y;
+                    }
                 }
             }
         } else if (config.matches(.scroll_yank, byte)) {
@@ -2219,11 +2235,13 @@ pub const Server = struct {
         }
         if (ui.copy_anchor) |anchor| {
             if (anchor.hasValue()) {
-                const endpoint: pane_mod.Point = switch (ui.copy_selection) {
-                    .line => .{ .x = @intCast(width -| 1), .y = ui.copy_cursor_y },
-                    else => .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y },
-                };
-                try handle.setSelectionTracked(anchor, endpoint, ui.copy_selection == .block);
+                switch (ui.copy_selection) {
+                    .line => try handle.setLineSelectionTracked(anchor, ui.copy_cursor_y, width -| 1),
+                    .character, .block => try handle.setSelectionTracked(anchor, .{
+                        .x = ui.copy_cursor_x,
+                        .y = ui.copy_cursor_y,
+                    }, ui.copy_selection == .block),
+                }
             } else {
                 ui.clearCopyAnchor();
                 handle.clearSelection();
@@ -2445,13 +2463,20 @@ pub const Server = struct {
         } else if (config.matches(.paste, byte)) {
             const window = session.active();
             if (window.panes.get(window.focused_pane orelse return)) |pane| {
-                if (pane.handle) |handle| {
-                    const encoded = try handle.encodePaste(self.allocator, session.paste_buffer.items);
-                    defer self.allocator.free(encoded);
-                    try writeFocused(session, encoded);
-                } else {
-                    try writeFocused(session, session.paste_buffer.items);
-                }
+                const encoded = if (pane.handle) |handle| try handle.encodePaste(self.allocator, session.paste_buffer.items) else null;
+                defer if (encoded) |bytes| self.allocator.free(bytes);
+                writeFocused(session, encoded orelse session.paste_buffer.items) catch |err| switch (err) {
+                    error.PaneInputBackpressure => {
+                        // Never send a partial paste (including its bracketed
+                        // paste markers) or terminate the session for a full queue.
+                        const message = "Paste exceeds available pane input space";
+                        @memcpy(ui.notification_buffer[0..message.len], message);
+                        ui.notification_len = message.len;
+                        ui.notification_until_ms = now_ms + 3_000;
+                        effects.redraw = true;
+                    },
+                    else => return err,
+                };
             }
         } else if (config.spawnBinding(byte)) |binding| {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
@@ -3450,6 +3475,65 @@ test "linewise visual selection moves its endpoint to the line end" {
     try std.testing.expectEqual(@as(u16, 79), server.ui.copy_cursor_x);
     try std.testing.expectEqual(CopySelection.line, server.ui.copy_selection);
     try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.copy_anchor.?.viewportPoint().?);
+}
+
+test "copy mode yanks complete lines in either direction" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const window = server.session.active();
+    const handle = window.panes.get(window.focused_pane.?).?.handle.?;
+    const text = "aaaa\r\nbbbb\r\ncccc";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
+
+    var effects = Server.InputEffects{};
+    server.ui.scrolling = true;
+    server.ui.copy_cursor_y = 2;
+    try server.handleInput(&context, "Vky", &effects);
+    try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_buffer.items);
+
+    try server.handleInput(&context, "Vjy", &effects);
+    try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_buffer.items);
+}
+
+test "oversized paste is rejected without changing the yank buffer or queueing partial input" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const text = try std.testing.allocator.alloc(u8, window_mod.Pane.max_input_bytes + 1);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'A');
+    try server.session.replacePasteBuffer(text);
+
+    var effects = Server.InputEffects{};
+    try server.handleInput(&context, &.{ config.prefix, ']' }, &effects);
+    try std.testing.expect(effects.redraw);
+    try std.testing.expect(server.ui.notification_until_ms != null);
+    try std.testing.expectEqualSlices(u8, text, server.session.paste_buffer.items);
+    const window = server.session.active();
+    try std.testing.expect(!window.panes.get(window.focused_pane.?).?.inputPending());
+}
+
+test "shrinking the terminal keeps copy mode cursor motions in bounds" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    var effects = Server.InputEffects{};
+    server.ui.scrolling = true;
+    try server.handleInput(&context, "$G", &effects);
+    try std.testing.expect(try server.resize(.{ .columns = 40, .rows = 10 }));
+
+    try std.testing.expectEqual(@as(u16, 39), server.ui.copy_cursor_x);
+    try std.testing.expectEqual(@as(u16, 9), server.ui.copy_cursor_y);
+    try server.handleInput(&context, "jv", &effects);
+    try std.testing.expectEqual(@as(u16, 9), server.ui.copy_cursor_y);
+    try std.testing.expect(server.ui.copy_anchor.?.hasValue());
 }
 
 test "visual word motions advance through successive words" {
