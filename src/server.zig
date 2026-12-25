@@ -1006,15 +1006,8 @@ pub const Server = struct {
         const launch = @import("pane_run.zig").Request.decode(payload) catch return error.InvalidControl;
         const source = self.resolveLivePane(launch.beside, .running) orelse return error.PaneNotFound;
         if (self.sessionId() == null) return error.InvalidControl;
-        const pane = try self.splitPaneWithLaunch(source.window, source.pane, direction, .{ .argv = launch.argv() }, if (launch.cwd) |cwd| cwd.ptr else null);
+        const pane = try self.splitPaneWithLaunch(source.window, source.pane, direction, .{ .direct = .{ .argv = launch.argv(), .control = control } }, if (launch.cwd) |cwd| cwd.ptr else null);
         const handle = self.session.windows[source.window].?.panes.get(pane).?.handle.?;
-        // Until this control turn finishes, a gated child cannot execute the
-        // command. In particular journal failure never runs submitted argv.
-        errdefer handle.cancelStart();
-        const ref = handle.live_ref.?;
-        const address: pane_mod.Address = .{ .session_id = self.sessionIdSlice(), .window_id = source.window, .pane_id = pane, .pane_ref = &ref.bytes };
-        try self.relayout();
-        try self.controlJson(control, address);
         self.ui.clearLabels();
         self.presentation.frame_dirty = self.attachment.attached();
         self.presentation.full_redraw_pending = self.attachment.attached();
@@ -2755,7 +2748,12 @@ pub const Server = struct {
         return true;
     }
 
-    fn splitPaneWithLaunch(self: *Server, window_id: u16, split_source: layout.PaneId, direction: layout.SplitDirection, launch: pane_mod.Handle.Launch, cwd: ?[*:0]const u8) !layout.PaneId {
+    const SplitLaunch = union(enum) {
+        shell: @FieldType(pane_mod.Handle.Launch, "shell"),
+        direct: struct { argv: @FieldType(pane_mod.Handle.Launch, "argv"), control: *PendingControl },
+    };
+
+    fn splitPaneWithLaunch(self: *Server, window_id: u16, split_source: layout.PaneId, direction: layout.SplitDirection, launch: SplitLaunch, cwd: ?[*:0]const u8) !layout.PaneId {
         const session = &self.session;
         const window = &session.windows[window_id].?;
         const focus = window.focused_pane orelse return error.PaneNotFound;
@@ -2763,7 +2761,7 @@ pub const Server = struct {
         defer candidate.deinit();
         const pane = try candidate.splitPane(split_source, direction);
         _ = try @import("mux_geometry.zig").capture(&candidate);
-        const direct = launch == .argv;
+        const direct = launch == .direct;
         if (direct and !candidate.fits(self.paneBoundsAt(self.size, null))) return error.InvalidResize;
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
@@ -2779,7 +2777,10 @@ pub const Server = struct {
             const reported = source_handle.pwd(&inherited_cwd_buf) orelse break :inherited null;
             break :inherited if (c.access(reported.ptr, c.X_OK) == 0) reported.ptr else null;
         };
-        var handle = try pane_mod.Handle.spawnWith(launch, effective_cwd, 1, 1, self.sessionId());
+        var handle = try pane_mod.Handle.spawnWith(switch (launch) {
+            .shell => |shell| .{ .shell = shell },
+            .direct => |execution| .{ .argv = execution.argv },
+        }, effective_cwd, 1, 1, self.sessionId());
         errdefer handle.deinit();
         // Replay of a split selects its new pane. Restore the former focus
         // in the same transaction for direct runs, without changing live focus.
@@ -2787,14 +2788,51 @@ pub const Server = struct {
             .{ .kind = .pane_split, .target = .{ .window = window_id, .pane = pane }, .detail = .{ .split = if (direction == .vertical) .vertical else .horizontal }, .split_source = split_source },
             .{ .kind = .pane_focused, .target = .{ .window = window_id, .pane = focus } },
         };
-        _ = try session.journal.appendBatch(facts[0..if (direct) @as(usize, 2) else 1]);
-        std.mem.swap(layout.Tree, &window.tree, &candidate);
-        window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle, .run = if (direct) .{} else null });
-        if (!direct) {
+        if (launch == .shell) {
+            _ = try session.journal.appendBatch(facts[0..1]);
+            std.mem.swap(layout.Tree, &window.tree, &candidate);
+            window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle });
             window.focused_pane = pane;
             window.zoomed = false;
+            return pane;
         }
+
+        const control = launch.direct.control;
+        const ref = handle.live_ref.?;
+        const address: pane_mod.Address = .{ .session_id = self.sessionIdSlice(), .window_id = window_id, .pane_id = pane, .pane_ref = &ref.bytes };
+        try self.controlJson(control, address);
+        errdefer {
+            control.response.clearRetainingCapacity();
+            control.text_response = false;
+        }
+
+        // Preview this layout within the control turn, without publishing a
+        // frame or releasing the child. Roll back the tree and live geometry
+        // on either a PTY resize or journal failure. Like attachment resize,
+        // this can restore dimensions but cannot undo an emitted SIGWINCH.
+        const was_zoomed = window.zoomed;
+        std.mem.swap(layout.Tree, &window.tree, &candidate);
+        window.panes.putAssumeCapacity(pane, .{ .open = true, .handle = handle, .run = .{} });
+        window.zoomed = false;
+        var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
+        defer separators.deinit(self.allocator);
+        self.commitRunLayout(&separators, &facts) catch |err| {
+            window.zoomed = was_zoomed;
+            var staged = window.panes.fetchRemove(pane).?.value;
+            staged.handle = null; // still owned by handle's errdefer
+            staged.deinit();
+            std.mem.swap(layout.Tree, &window.tree, &candidate);
+            try self.rollbackRelayout();
+            return err;
+        };
+        std.mem.swap(std.ArrayListUnmanaged(layout.Separator), &self.presentation.separators, &separators);
+        self.clampCopyCursorToFocusedPane();
         return pane;
+    }
+
+    fn commitRunLayout(self: *Server, separators: *std.ArrayListUnmanaged(layout.Separator), facts: []const journal.Log.Fact) !void {
+        try self.relayoutAt(self.paneBounds(), self.size, separators);
+        _ = try self.session.journal.appendBatch(facts);
     }
 
     fn spawnMissingPanes(self: *Server, shell: [*:0]const u8) !void {
@@ -2848,7 +2886,7 @@ fn controlErrorCode(err: anyerror) ?protocol.ControlError.Code {
         error.CaptureFailed => .capture_failed,
         error.InvalidResize => .invalid_resize,
         error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed, error.ControlFailed => .spawn_failed,
-        error.TooManyWindows, error.TooManyNodes, error.PaneIdentityExhausted, error.PaneInputBackpressure, error.RunInputClosed, error.InvalidMuxGeometry => .operation_failed,
+        error.TooManyWindows, error.TooManyNodes, error.PaneIdentityExhausted, error.PaneInputBackpressure, error.RunInputClosed, error.InvalidMuxGeometry, error.ResizeFailed => .operation_failed,
         error.RequestConflict => .request_conflict,
         error.RequestExpired => .request_expired,
         error.RequestUnsupported => .request_unsupported,
@@ -3377,6 +3415,57 @@ test "failed split commit preserves live tree focus and pane identities" {
     try std.testing.expectEqual(next, tree.next_pane_id);
     try std.testing.expectEqual(focus, server.session.active().focused_pane);
     try std.testing.expectEqual(@as(usize, 1), server.session.active().paneCount());
+}
+
+test "failed direct split restores zoom, geometry, and identity without publishing the reply" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    server.setSessionId(try transport.SessionId.generate());
+    const window_id = try server.session.createWindow("work");
+    const window = &server.session.windows[window_id].?;
+    const second = try window.splitFocused(.horizontal);
+    const handle = try pane_mod.Handle.spawnInSession("/bin/sh", null, null, 1, 1, server.sessionId());
+    try window.attachHandle(second, handle);
+    window.zoomed = true;
+    try server.relayout();
+    const old_rect = window.panes.get(second).?.rect;
+    const old_size = try terminalSize(handle.fd());
+    const next = window.tree.next_pane_id;
+    const before = server.session.journal.events.items.len;
+
+    var control: PendingControl = .{ .connection = undefined };
+    defer control.response.deinit(server.allocator);
+    try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/nonexistent/yam/events.log"));
+    const argv = [_:null]?[*:0]const u8{"/bin/true"};
+    try std.testing.expectError(error.JournalNeedsRecovery, server.splitPaneWithLaunch(window_id, second, .vertical, .{ .direct = .{ .argv = &argv, .control = &control } }, null));
+    try std.testing.expectEqual(@as(usize, 2), window.paneCount());
+    try std.testing.expectEqual(next, window.tree.next_pane_id);
+    try std.testing.expectEqual(second, window.focused_pane.?);
+    try std.testing.expect(window.zoomed);
+    try std.testing.expectEqualDeep(old_rect, window.panes.get(second).?.rect);
+    try std.testing.expectEqualDeep(old_size, try terminalSize(handle.fd()));
+    try std.testing.expectEqual(before, server.session.journal.events.items.len);
+    try std.testing.expect(!control.text_response and control.response.items.len == 0);
+}
+
+test "a direct split unzooms its window without taking focus" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    server.setSessionId(try transport.SessionId.generate());
+    const window_id = try server.session.createWindow("work");
+    const window = &server.session.windows[window_id].?;
+    const focus = try window.splitFocused(.horizontal);
+    window.zoomed = true;
+    var control: PendingControl = .{ .connection = undefined };
+    defer control.response.deinit(server.allocator);
+    const argv = [_:null]?[*:0]const u8{"/bin/true"};
+    const id = try server.splitPaneWithLaunch(window_id, 0, .vertical, .{ .direct = .{ .argv = &argv, .control = &control } }, null);
+    try std.testing.expectEqual(focus, window.focused_pane.?);
+    try std.testing.expect(!window.zoomed);
+    try std.testing.expect(window.visibleRect(id, window.panes.get(id).?.rect) != null);
+    const events = server.session.journal.events.items;
+    try std.testing.expectEqual(journal.Kind.pane_split, events[events.len - 2].kind);
+    try std.testing.expectEqual(focus, events[events.len - 1].target.pane.?);
 }
 
 test "runtime window creation failure does not publish compensating lifecycle events" {
