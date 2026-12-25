@@ -26,7 +26,7 @@ test "graphics geometry round-trips in attach and resize, rejecting partial pixe
     try std.testing.expect(!resize.valid());
 }
 
-test "Kitty images round-trip across panes, clipping, overlays, window switches, and reattach" {
+test "Kitty images round-trip across panes, clipping, zoom, overlays, window switches, and reattach" {
     try @import("png.zig").install();
     defer _ = c.ghostty_sys_set(c.GHOSTTY_SYS_OPT_DECODE_PNG, null);
     const alloc = std.testing.allocator;
@@ -77,6 +77,20 @@ test "Kitty images round-trip across panes, clipping, overlays, window switches,
             try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, entry.pixels.?.sample(0, 0));
         }
     }
+
+    const context = Server.InputContext{ .config = &cfg, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    const zoom = &.{ cfg.prefix, 'z' };
+    try server.handleInput(&context, zoom, &effects);
+    try server.render(options);
+    outer.take(&server);
+    scene = try outer.images();
+    try std.testing.expectEqual(@as(usize, 1), scene.len);
+    try std.testing.expectEqual(@as(u32, 3), scene.entries[0].placement.origin.x);
+    try server.handleInput(&context, zoom, &effects);
+    try server.render(options);
+    outer.take(&server);
+    try std.testing.expectEqual(@as(usize, 2), (try outer.images()).len);
 
     options.full = false;
     try server.render(options);

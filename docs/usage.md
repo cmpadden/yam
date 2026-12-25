@@ -35,6 +35,7 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 | `S` | Save a session snapshot. |
 | `q` | Show temporary pane labels; type a label to focus that pane. |
 | `v` / `s` | Split the pane top/bottom / left/right. |
+| `z` | Zoom the focused pane to fill the terminal; press again to restore the splits and sidebar. |
 | `h` / `j` / `k` / `l` | Focus the nearest pane left / down / up / right. |
 | `H` / `J` / `K` / `L` | Move the nearest separator left / down / up / right by `pane-resize-step` cells. |
 | `o` / `x` | Focus the next pane / close the focused pane and collapse its split. |

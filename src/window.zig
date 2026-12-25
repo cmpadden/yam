@@ -173,6 +173,10 @@ pub const Window = struct {
     tree: layout.Tree,
     panes: std.AutoHashMapUnmanaged(PaneId, Pane) = .empty,
     focused_pane: ?PaneId = null,
+    // Live view only. The tree and pane rects retain their split geometry so
+    // navigation and unzoom use the same layout, even after a terminal resize.
+    zoomed: bool = false,
+    viewport: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     open: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8) Window {
@@ -209,6 +213,7 @@ pub const Window = struct {
         const new_pane = try self.tree.splitPane(target, direction);
         try self.panes.put(self.allocator, new_pane, .{ .open = true });
         self.focused_pane = new_pane;
+        self.zoomed = false;
         return new_pane;
     }
 
@@ -222,6 +227,7 @@ pub const Window = struct {
         if (!self.tree.removePane(pane)) return false;
         if (self.panes.getPtr(pane)) |entry| entry.deinit();
         _ = self.panes.remove(pane);
+        if (self.focused_pane == pane or self.paneCount() <= 1) self.zoomed = false;
         if (self.focused_pane == pane) {
             // Re-derive a focused pane from the (possibly collapsed) tree.
             self.focused_pane = self.firstPaneId();
@@ -242,6 +248,17 @@ pub const Window = struct {
             if (self.panes.getPtr(entry.key_ptr.*)) |pane| pane.rect = entry.value_ptr.*;
             // A pane ID may have been removed but still owned by tree; ignore.
         }
+    }
+
+    pub fn visibleRect(self: *const Window, id: PaneId, split_rect: layout.Rect) ?layout.Rect {
+        if (!self.zoomed) return split_rect;
+        return if (id == self.focused_pane) self.viewport else null;
+    }
+
+    pub fn focusedRect(self: *const Window) ?layout.Rect {
+        const id = self.focused_pane orelse return null;
+        const pane = self.panes.getPtr(id) orelse return null;
+        return self.visibleRect(id, pane.rect);
     }
 
     pub fn paneCount(self: *const Window) usize {

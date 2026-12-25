@@ -16,11 +16,12 @@ const Size = @import("geometry.zig").Size;
 pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, sidebar: ?SidebarView, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
     if (full) damage.markAll();
 
-    var iterator = window.panes.valueIterator();
-    while (iterator.next()) |pane| {
+    var iterator = window.panes.iterator();
+    while (iterator.next()) |entry| {
+        const pane = entry.value_ptr;
         if (!pane.open) continue;
+        const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
         const handle = &(pane.handle orelse continue);
-        const rect = pane.rect;
         const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
         // Respect synchronized output (DEC mode 2026) within its bounded
         // deadline so TUIs do not tear mid-frame; keep the last coherent
@@ -34,17 +35,20 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
     for (damage.rows, 0..) |dirty, y| {
         if (dirty == 0) continue;
         desired.clearRow(y);
-        var panes = window.panes.valueIterator();
-        while (panes.next()) |pane| {
-            if (!pane.open or y < pane.rect.y or y >= pane.rect.bottom()) continue;
+        var panes = window.panes.iterator();
+        while (panes.next()) |entry| {
+            const pane = entry.value_ptr;
+            if (!pane.open) continue;
+            const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
+            if (y < rect.y or y >= rect.bottom()) continue;
             const pane_frame = &(pane.render_frame orelse continue);
-            const destination = frame.Rect{ .x = pane.rect.x, .y = pane.rect.y, .width = pane.rect.width, .height = pane.rect.height };
-            try desired.blitRow(destination, pane_frame, .{ .x = 0, .y = 0, .width = pane.rect.width, .height = pane.rect.height }, y - pane.rect.y);
+            const destination = frame.Rect{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height };
+            try desired.blitRow(destination, pane_frame, .{ .x = 0, .y = 0, .width = rect.width, .height = rect.height }, y - rect.y);
         }
     }
 
     const separator_style = frame.Style{ .foreground = .{ .indexed = separator_color } };
-    for (separators) |separator| {
+    for (if (window.zoomed) &.{} else separators) |separator| {
         const glyph = if (separator.direction == .vertical) "─" else "│";
         for (separator.rect.y..separator.rect.bottom()) |y| {
             if (damage.rows[y] == 0) continue;
@@ -70,16 +74,17 @@ pub fn composeImages(window: *window_mod.Window, geometry: Size, overlay: *const
     while (panes.next()) |entry| {
         const pane = entry.value_ptr;
         if (!pane.open) continue;
+        const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
         const handle = &(pane.handle orelse continue);
         if (pane.renderDeferred(now_ms)) {
             // Do not borrow pixels from a terminal in the middle of a hold.
             for (previous) |old| if (old) |p| {
-                if (p.pane == entry.key_ptr.* and std.meta.eql(p.pane_rect, pane.rect) and !p.overlapsOverlay(geometry, overlay)) scene.add(p, null);
+                if (p.pane == entry.key_ptr.* and std.meta.eql(p.pane_rect, rect) and !p.overlapsOverlay(geometry, overlay)) scene.add(p, null);
             };
             continue;
         }
         const cache = handle.renderCache();
-        try graphics.collect(&scene, handle.terminal(), cache.state, cache.images, entry.key_ptr.*, pane.rect, geometry, overlay);
+        try graphics.collect(&scene, handle.terminal(), cache.state, cache.images, entry.key_ptr.*, rect, geometry, overlay);
     }
     return scene;
 }
