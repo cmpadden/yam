@@ -29,6 +29,10 @@ up those IDs before it leaves the alternate screen, including on daemon EOF.
 
 ## Durability and recovery
 
+<p align="center">
+  <img src="assets/yam-recovery.svg" width="720" alt="The daemon commits journal events and saves a metadata checkpoint to disk. On recovery, a new daemon loads the checkpoint and replays the journal tail.">
+</p>
+
 Client disconnects leave the daemon and its pane processes running. New sessions
 commit mux metadata as flushed JSONL transactions. After the daemon dies,
 attaching to a snapshotted session rebuilds committed state from a checkpoint
