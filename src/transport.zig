@@ -161,7 +161,9 @@ pub const Connection = struct {
     }
 
     fn connectAt(path: [*:0]const u8, nonblocking_connect: bool) !Connection {
-        return .{ .raw = c.yam_connection_connect(path, nonblocking_connect) orelse return error.ConnectFailed };
+        var busy = false;
+        const raw = c.yam_connection_connect(path, nonblocking_connect, &busy) orelse return if (busy) error.ConnectBusy else error.ConnectFailed;
+        return .{ .raw = raw };
     }
 
     pub fn fd(self: Connection) c_int {
@@ -210,6 +212,25 @@ pub const Connection = struct {
         self.* = undefined;
     }
 };
+
+test "a full Unix listen queue is retryable for a nonblocking control client" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const id = try SessionId.generate();
+    var path_buffer: [96]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buffer, "/tmp/yam-backlog-{s}.sock", .{id.slice()});
+    var listener = try Listener.create(path.ptr);
+    defer listener.deinit();
+    var peers: [32]Connection = undefined;
+    var count: usize = 0;
+    defer for (peers[0..count]) |*peer| peer.deinit();
+    while (count < peers.len) : (count += 1) {
+        peers[count] = Connection.connectNonblocking(path.ptr) catch |err| switch (err) {
+            error.ConnectBusy => return,
+            else => return err,
+        };
+    }
+    return error.TestListenQueueDidNotFill;
+}
 
 test "runtime root resolves beneath an owner-specific yam directory" {
     var buffer: [108]u8 = undefined;

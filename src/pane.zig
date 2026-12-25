@@ -686,6 +686,20 @@ pub const Handle = struct {
     pub fn reap(self: Handle) ?Exit {
         var result: c.YamProcessExit = undefined;
         if (!c.yam_pane_reap(self.raw, &result)) return null;
+        return decodeExit(result);
+    }
+
+    pub fn observeExit(self: Handle) ?Exit {
+        var result: c.YamProcessExit = undefined;
+        if (!c.yam_pane_observe_exit(self.raw, &result)) return null;
+        return decodeExit(result);
+    }
+
+    pub fn finishObserved(self: Handle) void {
+        c.yam_pane_finish_observed(self.raw);
+    }
+
+    fn decodeExit(result: c.YamProcessExit) Exit {
         if (result.code >= 0) return .{ .exited = @intCast(result.code) };
         if (result.signal > 0) return .{ .signaled = @intCast(result.signal) };
         return .unavailable;

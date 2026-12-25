@@ -461,15 +461,18 @@ fn waitPane(path: [*:0]const u8, request: protocol.Control, ref: pane_mod.LiveRe
     // Poll with short, read-only requests instead of monopolizing the
     // daemon's single control-reply slot for the duration of a command.
     while (client.monotonicMilliseconds() < deadline) {
-        const bytes = client.requestTextUntil(path, request, &ref.bytes, deadline, allocator) catch |err| switch (err) {
+        const reply: ?[]u8 = client.requestTextUntil(path, request, &ref.bytes, deadline, allocator) catch |err| switch (err) {
             error.ControlTimeout => break,
+            error.ConnectBusy => null,
             else => return err,
         };
-        defer allocator.free(bytes);
-        const parsed = try std.json.parseFromSlice(Run, allocator, bytes, .{});
-        defer parsed.deinit();
-        status = parsed.value;
-        if (status.?.settled()) break;
+        if (reply) |bytes| {
+            defer allocator.free(bytes);
+            const parsed = try std.json.parseFromSlice(Run, allocator, bytes, .{});
+            defer parsed.deinit();
+            status = parsed.value;
+            if (status.?.settled()) break;
+        }
         const delay = @min(@as(u64, 100), deadline -| client.monotonicMilliseconds());
         if (delay > 0) _ = c.usleep(@as(c_uint, delay) * 1_000);
     }

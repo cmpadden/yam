@@ -26,9 +26,8 @@ pub const Pane = struct {
 
     /// Cached pane-local semantic image. libghostty updates only dirty rows.
     render_frame: ?frame.Frame = null,
-    /// Monotonic timestamp when this pane entered a synchronized-output hold
-    /// (DEC mode 2026), or null when unheld.
-    render_hold_since_ms: ?u64 = null,
+    /// A timed-out DEC synchronized-output hold cannot rearm until reset.
+    render_hold: union(enum) { off, pending: u64, expired } = .off,
     /// Compression activity token last observed for idle scrollback compression.
     last_compression_activity: u64 = 0,
     last_activity_ms: u64 = 0,
@@ -61,25 +60,26 @@ pub const Pane = struct {
     pub fn updateRenderHold(self: *Pane, now_ms: u64) void {
         const held = if (self.handle) |handle| handle.renderHeld() else false;
         if (held) {
-            if (self.render_hold_since_ms == null) self.render_hold_since_ms = now_ms;
-        } else {
-            self.render_hold_since_ms = null;
-        }
+            if (self.render_hold == .off) self.render_hold = .{ .pending = now_ms +| render_hold_timeout_ms };
+        } else self.render_hold = .off;
     }
 
     /// True while a synchronized-output hold is active and within its timeout.
     pub fn renderDeferred(self: *const Pane, now_ms: u64) bool {
-        const handle = self.handle orelse return false;
-        if (!handle.renderHeld()) return false;
-        const since = self.render_hold_since_ms orelse return false;
-        return now_ms -| since < render_hold_timeout_ms;
+        return now_ms < (self.renderHoldDeadline() orelse return false);
     }
 
     pub fn renderHoldDeadline(self: *const Pane) ?u64 {
+        if (self.render_hold != .pending) return null;
         const handle = self.handle orelse return null;
-        if (!handle.renderHeld()) return null;
-        const since = self.render_hold_since_ms orelse return null;
-        return since + render_hold_timeout_ms;
+        return if (handle.renderHeld()) self.render_hold.pending else null;
+    }
+
+    pub fn expireRenderHold(self: *Pane, now_ms: u64) bool {
+        const deadline = self.renderHoldDeadline() orelse return false;
+        if (now_ms < deadline) return false;
+        self.render_hold = .expired;
+        return true;
     }
 
     /// Perform at most one bounded incremental scrollback compression step
@@ -172,6 +172,29 @@ pub const Pane = struct {
         self.input_start = 0;
     }
 };
+
+test "a synchronized output deadline is consumed once until the mode is reset" {
+    const c = @import("c");
+    var pane: Pane = .{ .handle = try pane_bridge.Handle.spawn("/bin/sh", 80, 24) };
+    defer pane.deinit();
+    const term: c.GhosttyTerminal = @ptrCast(pane.handle.?.terminal());
+    const enable = "\x1b[?2026h";
+    const disable = "\x1b[?2026l";
+    c.ghostty_terminal_vt_write(term, enable.ptr, enable.len);
+    pane.updateRenderHold(10);
+    const deadline = 10 + render_hold_timeout_ms;
+    try std.testing.expectEqual(deadline, pane.renderHoldDeadline().?);
+    try std.testing.expect(pane.renderDeferred(deadline - 1));
+    try std.testing.expect(pane.expireRenderHold(deadline));
+    try std.testing.expect(!pane.expireRenderHold(deadline + 1));
+    pane.updateRenderHold(deadline + 1);
+    try std.testing.expectEqual(null, pane.renderHoldDeadline());
+    c.ghostty_terminal_vt_write(term, disable.ptr, disable.len);
+    pane.updateRenderHold(deadline + 2);
+    c.ghostty_terminal_vt_write(term, enable.ptr, enable.len);
+    pane.updateRenderHold(deadline + 3);
+    try std.testing.expectEqual(deadline + 3 + render_hold_timeout_ms, pane.renderHoldDeadline().?);
+}
 
 test "pane input queues have a hard bound and preserve accepted byte order" {
     var pane: Pane = .{};
