@@ -1,6 +1,9 @@
 # Bash programmable completion for yam.
 # Install by sourcing this file from ~/.bashrc, or install it into the
 # bash-completion completions directory; see README.md.
+# The completion sources emit fixed words or IDs with no spaces or glob
+# characters. Splitting them this way also works in macOS's Bash 3.2.
+# shellcheck disable=SC2207
 
 _yam_complete() {
     local cur prev words cword

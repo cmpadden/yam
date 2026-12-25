@@ -1,10 +1,9 @@
-#!/usr/bin/env python3
 """Exercise the packaged skill installer without touching real harness settings."""
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 
 def verify(yam, markdown):
@@ -19,7 +18,7 @@ def verify(yam, markdown):
 
         def skills(*args, ok=True):
             result = subprocess.run([yam, "skills", *args], env=env, cwd=project,
-                                    capture_output=True, timeout=10)
+                                    capture_output=True, timeout=10, check=False)
             assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
             return result.stdout
 
