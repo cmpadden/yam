@@ -90,7 +90,7 @@ Use `yam config list` to print your config. Start a new session to use changes.
 - `pane-resize-step` sets the keyboard resize increment (default 5, range 1–256).
 - `pane-label-position` places the `prefix` + `q` keycaps at `center` (default),
   `top-left`, `top-right`, `bottom-left`, or `bottom-right` in each pane.
-  If the frame doesn't fit, the label is shown as a single highlighted key.
+  Keycaps are 5×3 reverse-video tiles; padding shrinks to fit small panes.
 
 The default file also shows theme colors, `bind-*` overrides, and sample
 `bind-spawn-pane` entries for launching a command in a split.
