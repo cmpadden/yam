@@ -1,5 +1,6 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
+const bracketed_paste = @import("bracketed_paste.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
@@ -7,7 +8,8 @@ const c = @import("c");
 
 const stdin_fd = 0;
 const stdout_fd = 1;
-const max_pending_output_bytes: usize = 64 * 1024;
+const max_pending_output_bytes = protocol.max_payload_bytes;
+const input_read_bytes = 4096;
 
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
@@ -152,10 +154,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     c.cfmakeraw(&raw);
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
-    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J");
+    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
     defer {
         if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
-        writeAll(stdout_fd, "\x1b[?2026l\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     }
     if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
 
@@ -184,33 +186,23 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             }
         } else |_| {} // Transient invalid geometry during a drag; retry on notification.
 
-        // Drain frames already buffered with the attach acknowledgement (or
-        // a later read) before polling for more socket input.
-        var output_blocked = false;
-        while (try protocol.decode(&received)) |message| {
-            if (message.tag == .output) {
-                const pending = pending_output.items.len - output_start;
-                if (message.payload.len > max_pending_output_bytes - pending) {
-                    output_blocked = true;
-                    break;
-                }
-                if (output_start != 0) {
-                    @memmove(pending_output.items[0..pending], pending_output.items[output_start..]);
-                    pending_output.items.len = pending;
-                    output_start = 0;
-                }
-                try pending_output.appendSlice(std.heap.c_allocator, message.payload);
-            }
-            protocol.consume(&received, message);
-        }
+        // Leave a complete frame buffered until stdout makes room. Reading
+        // ahead could cut a large clipboard or graphics transaction in half.
+        const output_blocked = try stageTerminalOutput(std.heap.c_allocator, &received, &pending_output, &output_start);
         var fds: [4]c.pollfd = undefined;
         fds[0] = .{ .fd = resize_fd, .events = c.POLLIN, .revents = 0 };
         var count: usize = 1;
         const input_index = count;
-        fds[count] = .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 };
+        // A paste can fill the socket queue faster than the daemon drains it.
+        // Wait for space rather than disconnecting mid-paste; reserve a resize frame.
+        const input_frame_space = input_read_bytes + 2 * protocol.Header.bytes_len + @sizeOf(protocol.Resize);
+        const input_fd: c_int = if (transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
+        fds[count] = .{ .fd = input_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
         const socket_index = count;
-        fds[count] = .{ .fd = connection.fd(), .events = @intCast((if (output_blocked) @as(c_int, 0) else c.POLLIN) | if (outgoing.pending() != 0) c.POLLOUT else 0), .revents = 0 };
+        const socket_read: c_short = if (output_blocked) 0 else c.POLLIN;
+        const socket_write: c_short = if (outgoing.pending() != 0) c.POLLOUT else 0;
+        fds[count] = .{ .fd = connection.fd(), .events = socket_read | socket_write, .revents = 0 };
         count += 1;
         const output_index: ?usize = if (output_start < pending_output.items.len) index: {
             fds[count] = .{ .fd = stdout_fd, .events = c.POLLOUT, .revents = 0 };
@@ -243,7 +235,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             }
         };
         if ((fds[input_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-            var input: [4096]u8 = undefined;
+            var input: [input_read_bytes]u8 = undefined;
             const read = c.read(stdin_fd, &input, input.len);
             if (read <= 0) break;
             // Prefix and modal bindings belong to the server so configured
@@ -259,6 +251,51 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
         send(&outgoing, .detach, "") catch {};
         flushBlocking(&outgoing, &connection) catch {};
     }
+}
+
+/// Returns true when the next frame must wait for pending terminal output.
+fn stageTerminalOutput(allocator: std.mem.Allocator, received: *std.ArrayListUnmanaged(u8), pending: *std.ArrayListUnmanaged(u8), start: *usize) !bool {
+    while (try protocol.decode(received)) |message| {
+        if (message.tag == .output) {
+            const unread = pending.items[start.*..];
+            if (message.payload.len > max_pending_output_bytes - unread.len) return true;
+            if (message.payload.len > max_pending_output_bytes - pending.items.len) {
+                std.mem.copyForwards(u8, pending.items[0..unread.len], unread);
+                pending.items.len = unread.len;
+                start.* = 0;
+            }
+            try pending.appendSlice(allocator, message.payload);
+        }
+        protocol.consume(received, message);
+    }
+    return false;
+}
+
+test "client backpressures consecutive clipboard frames until stdout drains" {
+    const allocator = std.testing.allocator;
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(allocator);
+    var pending: std.ArrayListUnmanaged(u8) = .empty;
+    defer pending.deinit(allocator);
+    var start: usize = 0;
+    const first = try allocator.alloc(u8, max_pending_output_bytes);
+    defer allocator.free(first);
+    @memset(first, 'A');
+    @memcpy(first[0..7], "\x1b]52;c;");
+    try protocol.encodeBytes(.output, first, &received, allocator);
+    try protocol.encodeBytes(.output, "BBBB\x07", &received, allocator);
+
+    try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start));
+    try std.testing.expectEqualSlices(u8, first, pending.items);
+    try std.testing.expectEqualStrings("BBBB\x07", (try protocol.decode(&received)).?.payload);
+    // A short write leaves the first frame's suffix pending. The next frame
+    // can follow it without exceeding the bound or splitting the transaction.
+    start = 8;
+    try std.testing.expect(!try stageTerminalOutput(allocator, &received, &pending, &start));
+    try std.testing.expectEqual(@as(usize, 0), start);
+    try std.testing.expectEqualSlices(u8, first[8..], pending.items[0 .. first.len - 8]);
+    try std.testing.expectEqualStrings("BBBB\x07", pending.items[first.len - 8 ..]);
+    try std.testing.expectEqual(@as(usize, 0), received.items.len);
 }
 
 test "client frames prefix bytes without interpreting bindings" {
