@@ -1,12 +1,12 @@
 const std = @import("std");
 const journal = @import("journal.zig");
+const paste_history = @import("paste_history.zig");
 const window_mod = @import("window.zig");
 
 pub const WindowId = u16;
 pub const PaneId = window_mod.PaneId;
 
 pub const MaxWindows = 16;
-pub const MaxPasteBytes = 1024 * 1024;
 
 /// A yam session owns an ordered list of windows and a binary split layout
 /// tree per window. This mirrors the eventual runtime ownership model: a
@@ -19,9 +19,7 @@ pub const Session = struct {
     order: [MaxWindows]WindowId = undefined,
     order_len: usize = 0,
     active_window: WindowId = 0,
-    /// Most recently yanked copy-mode selection. Kept session-owned so a
-    /// later paste command can target whichever pane is then focused.
-    paste_buffer: std.ArrayListUnmanaged(u8) = .empty,
+    paste_history: paste_history.History = .{},
 
     pub fn init(allocator: std.mem.Allocator) !Session {
         var value = initForRestore(allocator);
@@ -40,7 +38,7 @@ pub const Session = struct {
         for (&self.windows) |*maybe| {
             if (maybe.*) |*window| window.deinit();
         }
-        self.paste_buffer.deinit(self.allocator);
+        self.paste_history.deinit(self.allocator);
         self.journal.deinit();
         self.* = undefined;
     }
@@ -91,12 +89,6 @@ pub const Session = struct {
         window.tree.deinit();
         window.tree = candidate;
         return true;
-    }
-
-    pub fn replacePasteBuffer(self: *Session, bytes: []const u8) !void {
-        if (bytes.len > MaxPasteBytes) return error.PasteTooLarge;
-        try self.paste_buffer.resize(self.allocator, bytes.len);
-        @memcpy(self.paste_buffer.items, bytes);
     }
 
     pub fn availableWindow(self: *const Session) !WindowId {
@@ -313,16 +305,6 @@ test "cross-window pane focus commits both choices together and rolls back on fa
     try std.testing.expectError(error.JournalNeedsRecovery, session.focusPane(second, 0));
     try std.testing.expectEqual(first, session.active_window);
     try std.testing.expectEqual(@as(u32, 1), session.windows[second].?.focused_pane.?);
-}
-
-test "session paste buffer replaces contents and enforces its limit" {
-    var session = try Session.init(std.testing.allocator);
-    defer session.deinit();
-    try session.replacePasteBuffer("first");
-    try session.replacePasteBuffer("second");
-    try std.testing.expectEqualStrings("second", session.paste_buffer.items);
-    var oversized: [MaxPasteBytes + 1]u8 = undefined;
-    try std.testing.expectError(error.PasteTooLarge, session.replacePasteBuffer(&oversized));
 }
 
 test "session preserves creation order when a window slot is reused" {

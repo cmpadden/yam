@@ -38,6 +38,7 @@ pub const Action = enum(u8) {
     pane_labels,
     scroll_mode,
     paste,
+    paste_history,
     split_vertical,
     split_horizontal,
     toggle_zoom,
@@ -90,7 +91,7 @@ pub const Action = enum(u8) {
     pub const count: usize = @backingInt(Action._count);
     /// Actions displayed by the session-details modal. Their names and current
     /// bindings come from this registry, never a separately maintained help string.
-    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .toggle_zoom, .detach, .scroll_mode, .new_window, .session_snapshot };
+    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .paste_history, .toggle_zoom, .detach, .scroll_mode, .new_window, .session_snapshot };
 
     const config_names = [_][]const u8{
         "detach",
@@ -105,6 +106,7 @@ pub const Action = enum(u8) {
         "pane-labels",
         "scroll-mode",
         "paste",
+        "paste-history",
         "split-vertical",
         "split-horizontal",
         "toggle-zoom",
@@ -170,6 +172,7 @@ pub const Action = enum(u8) {
             .scroll_cancel => "exit",
             .session_snapshot => "save session snapshot",
             .picker => "window picker",
+            .paste_history => "paste history",
             .toggle_sidebar => "toggle window sidebar",
             .toggle_zoom => "toggle pane zoom",
             .pane_labels => "pane map",
@@ -194,6 +197,7 @@ pub const Action = enum(u8) {
             .pane_labels => Binding.init(&.{'q'}),
             .scroll_mode => Binding.init(&.{'['}),
             .paste => Binding.init(&.{']'}),
+            .paste_history => Binding.init(&.{'='}),
             .split_vertical => Binding.init(&.{'v'}),
             .split_horizontal => Binding.init(&.{'s'}),
             .toggle_zoom => Binding.init(&.{'z'}),
@@ -520,6 +524,7 @@ pub const DefaultFile =
     \\bind-pane-labels = q
     \\bind-scroll-mode = [
     \\bind-paste = ]
+    \\bind-paste-history = =
     \\bind-split-vertical = v
     \\bind-split-horizontal = s
     \\bind-toggle-zoom = z

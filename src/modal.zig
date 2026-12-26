@@ -2,6 +2,20 @@ const std = @import("std");
 const session_mod = @import("session.zig");
 const window_mod = @import("window.zig");
 
+pub const PickerMode = union(enum) {
+    windows: Picker,
+    pastes: ?usize,
+
+    pub fn deinit(self: *PickerMode) void {
+        if (self.* == .windows) self.windows.deinit();
+    }
+};
+
+pub fn moveSelection(selected: usize, count: usize, delta: i32) usize {
+    if (count == 0) return 0;
+    return @intCast(@mod(@as(i32, @intCast(selected)) + delta, @as(i32, @intCast(count))));
+}
+
 pub const State = union(enum) {
     normal,
     prefix,
@@ -86,8 +100,7 @@ pub const Picker = struct {
     }
 
     pub fn move(self: *Picker, delta: i32) void {
-        if (self.match_count == 0) return;
-        self.selected = @intCast(@mod(@as(i32, @intCast(self.selected)) + delta, @as(i32, @intCast(self.match_count))));
+        self.selected = moveSelection(self.selected, self.match_count, delta);
     }
 
     pub fn selectedId(self: *const Picker) ?session_mod.WindowId {
