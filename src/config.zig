@@ -172,7 +172,7 @@ pub const Action = enum(u8) {
             .picker => "window picker",
             .toggle_sidebar => "toggle window sidebar",
             .toggle_zoom => "toggle pane zoom",
-            .pane_labels => "pane labels",
+            .pane_labels => "pane map",
             .detach => "detach",
             .scroll_mode => "copy mode",
             .new_window => "new window",
@@ -288,10 +288,40 @@ pub const SpawnBinding = struct {
 const text_fmt = @import("text_format.zig");
 const pane_label = @import("pane_label.zig");
 
+pub const ModalDimension = union(enum) {
+    cells: u16,
+    percent: u8,
+
+    const max_cells = 256;
+
+    fn parse(value: []const u8, min_cells: u16) ?ModalDimension {
+        if (std.mem.endsWith(u8, value, "%")) {
+            const percent = std.fmt.parseInt(u8, value[0 .. value.len - 1], 10) catch return null;
+            if (percent < 1 or percent > 100) return null;
+            return .{ .percent = percent };
+        }
+        const cells = std.fmt.parseInt(u16, value, 10) catch return null;
+        if (cells < min_cells or cells > max_cells) return null;
+        return .{ .cells = cells };
+    }
+
+    pub fn resolve(self: ModalDimension, total: u16, min_cells: u16) usize {
+        const requested = switch (self) {
+            .cells => |cells| cells,
+            .percent => |percent| @as(u32, total) * percent / 100,
+        };
+        return @min(total, @max(min_cells, requested));
+    }
+};
+
 pub const Config = struct {
     pub const MaxLaunchText = 255;
     pub const MaxSpawnBindings = 16;
     pub const default_sidebar_width: u16 = 28;
+    pub const default_modal_width: u16 = 63;
+    pub const default_modal_height: u16 = 13;
+    pub const min_modal_width: u16 = 20;
+    pub const min_modal_height: u16 = 8;
     pub const default_pane_resize_step: u16 = 5;
 
     prefix: u8 = 0x01,
@@ -303,6 +333,8 @@ pub const Config = struct {
     spawn_binding_len: u8 = 0,
     pane_border: u8 = 238,
     pane_active_border: u8 = 238,
+    modal_width: ModalDimension = .{ .cells = default_modal_width },
+    modal_height: ?ModalDimension = .{ .cells = default_modal_height },
     modal_foreground: frame.Color = .default,
     modal_background: frame.Color = .default,
     modal_border: frame.Color = .default,
@@ -460,8 +492,8 @@ pub const DefaultFile =
     \\# Window sidebar text fields: window_index, window_name, pane_count, active_pane_id.
     \\sidebar-format =
 ++ " " ++ text_fmt.sidebar_source ++ std.fmt.comptimePrint(
-    "\nsidebar-width = {d}\npane-resize-step = {d}\npane-label-position = {s}\nterminal-title-format = {s}\n\n",
-    .{ Config.default_sidebar_width, Config.default_pane_resize_step, @tagName(pane_label.default_position), text_fmt.title_source },
+    "\nsidebar-width = {d}\nmodal-width = {d}\nmodal-height = {d}\npane-resize-step = {d}\npane-label-position = {s}\nterminal-title-format = {s}\n\n",
+    .{ Config.default_sidebar_width, Config.default_modal_width, Config.default_modal_height, Config.default_pane_resize_step, @tagName(pane_label.default_position), text_fmt.title_source },
 ) ++
     \\# Prefix bindings may create a split pane with a command. These entries are
     \\# repeatable; `cwd=` is optional and must be an absolute path.
@@ -557,6 +589,10 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
     } else if (std.mem.eql(u8, key, "sidebar-width")) {
         const width = std.fmt.parseInt(u16, value, 10) catch return;
         if (width >= 4 and width <= 256) config.sidebar_width = width;
+    } else if (std.mem.eql(u8, key, "modal-width")) {
+        config.modal_width = ModalDimension.parse(value, Config.min_modal_width) orelse return;
+    } else if (std.mem.eql(u8, key, "modal-height")) {
+        config.modal_height = if (std.mem.eql(u8, value, "auto")) null else ModalDimension.parse(value, Config.min_modal_height) orelse return;
     } else if (std.mem.eql(u8, key, "pane-label-position")) {
         config.pane_label_position = std.meta.stringToEnum(pane_label.Position, value) orelse return;
     } else if (std.mem.eql(u8, key, "pane-resize-step")) {
@@ -803,6 +839,29 @@ test "sidebar width accepts a bounded column count and preserves valid settings"
     var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
     while (lines.next()) |line| parseLine(&config, line);
     try std.testing.expectEqual(Config.default_sidebar_width, config.sidebar_width);
+}
+
+test "modal dimensions accept cells or percentages; height can be automatic" {
+    var config: Config = .{};
+    parseLine(&config, "modal-width = 55");
+    parseLine(&config, "modal-height = 12");
+    for ([_][]const u8{ "modal-width = 19", "modal-width = 257", "modal-width = wide", "modal-width = 101%", "modal-height = 7", "modal-height = 0%" }) |line| {
+        parseLine(&config, line);
+        try std.testing.expectEqual(ModalDimension{ .cells = 55 }, config.modal_width);
+        try std.testing.expectEqual(ModalDimension{ .cells = 12 }, config.modal_height.?);
+    }
+    parseLine(&config, "modal-width = 60%");
+    parseLine(&config, "modal-height = 50%");
+    try std.testing.expectEqual(@as(usize, 48), config.modal_width.resolve(80, Config.min_modal_width));
+    try std.testing.expectEqual(@as(usize, 20), config.modal_height.?.resolve(40, Config.min_modal_height));
+    try std.testing.expectEqual(@as(usize, 8), config.modal_height.?.resolve(12, Config.min_modal_height));
+    try std.testing.expectEqual(@as(usize, 6), config.modal_height.?.resolve(6, Config.min_modal_height));
+    parseLine(&config, "modal-height = auto");
+    try std.testing.expect(config.modal_height == null);
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&config, line);
+    try std.testing.expectEqual(ModalDimension{ .cells = Config.default_modal_width }, config.modal_width);
+    try std.testing.expectEqual(ModalDimension{ .cells = Config.default_modal_height }, config.modal_height.?);
 }
 
 test "pane label position accepts corners and defaults to center" {

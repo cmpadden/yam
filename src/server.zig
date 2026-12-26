@@ -9,6 +9,7 @@ const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
 const pane_mod = @import("pane.zig");
+const pane_label = @import("pane_label.zig");
 const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 const transport = @import("transport.zig");
@@ -21,12 +22,11 @@ const c = @import("c");
 
 const handshake_timeout_ms: u64 = 5_000;
 const render_interval_ms: u64 = 8;
-const pane_label_timeout_ms: u64 = 2_000;
+const snapshot_notice_timeout_ms: u64 = 2_000;
 const repeat_time_ms: u64 = 500;
 const kitty_output = @import("kitty_output.zig");
 const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
-const pane_label_keys = "0123456789abcdefghijklmnopqrstuvwxyz";
-const max_pane_labels = pane_label_keys.len;
+const max_pane_labels = pane_label.keys.len;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
 pub const CloseTarget = PollTarget;
@@ -158,7 +158,6 @@ pub const UiState = struct {
     repeat: ?RepeatState = null,
     pane_labels: [max_pane_labels]PaneLabel = undefined,
     pane_label_count: usize = 0,
-    pane_labels_until_ms: ?u64 = null,
     renaming: bool = false,
     /// Copy mode owns a logical cursor rather than exposing the application's
     /// cursor. Coordinates are local to the focused pane's visible viewport.
@@ -234,13 +233,12 @@ pub const UiState = struct {
         self.repeat = null;
     }
 
-    pub fn labelsActive(self: *const UiState, now_ms: u64) bool {
-        return if (self.pane_labels_until_ms) |until_ms| now_ms < until_ms else false;
+    pub fn labelsActive(self: *const UiState) bool {
+        return self.pane_label_count != 0;
     }
 
     pub fn clearLabels(self: *UiState) void {
         self.pane_label_count = 0;
-        self.pane_labels_until_ms = null;
     }
 
     pub fn labelPane(self: *const UiState, key: u8) ?layout.PaneId {
@@ -1069,7 +1067,6 @@ pub const Server = struct {
     pub fn pollTimeout(self: *const Server) c_int {
         const now_ms = monotonicMilliseconds();
         var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
-        if (self.ui.pane_labels_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.notification_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
@@ -1114,27 +1111,25 @@ pub const Server = struct {
         return true;
     }
 
-    /// Returns true once the timer has removed a visible overlay. The caller
-    /// schedules a render so its previous label rows are restored from panes.
-    pub fn expirePaneLabels(self: *Server, now_ms: u64) bool {
-        if (!self.ui.labelsActive(now_ms) and self.ui.pane_labels_until_ms != null) {
-            self.ui.clearLabels();
-            return true;
-        }
-        return false;
+    fn closesPaneMap(config: *const config_mod.Config, byte: u8) bool {
+        return config.matches(.pane_labels, byte) or config.matches(.pane_label_cancel, byte);
     }
 
-    fn activatePaneLabels(self: *Server, now_ms: u64) void {
+    fn activatePaneLabels(self: *Server, config: *const config_mod.Config) void {
         var ids: [max_pane_labels]layout.PaneId = undefined;
         const window = self.session.active();
         const panes = window.tree.panesInLayoutOrder(&ids);
-        self.ui.pane_label_count = 0;
-        for (panes, 0..) |id, index| {
+        self.ui.clearLabels();
+        var index: usize = 0;
+        for (pane_label.keys) |key| {
+            if (index == panes.len) break;
+            if (closesPaneMap(config, key)) continue;
+            const id = panes[index];
+            index += 1;
             if (window.zoomed and id != window.focused_pane) continue;
-            self.ui.pane_labels[self.ui.pane_label_count] = .{ .key = pane_label_keys[index], .pane = id };
+            self.ui.pane_labels[self.ui.pane_label_count] = .{ .key = key, .pane = id };
             self.ui.pane_label_count += 1;
         }
-        self.ui.pane_labels_until_ms = now_ms + pane_label_timeout_ms;
     }
 
     pub fn presentationDue(self: *const Server) bool {
@@ -1506,6 +1501,10 @@ pub const Server = struct {
             }
         }
         const search_summary: pane_mod.SearchSummary = if (self.ui.copy_search) |*search| search.summary() else .{};
+        const modal_size: compositor.ModalSize = .{
+            .width = compositor.modalWidth(options.config.modal_width.resolve(self.size.columns, config_mod.Config.min_modal_width), self.size.columns),
+            .height = if (options.config.modal_height) |height| height.resolve(self.size.rows, config_mod.Config.min_modal_height) else null,
+        };
         var overlay: ?compositor.Overlay = if (rename) |name|
             .{ .rename = name }
         else if (scroll_status) |status|
@@ -1525,12 +1524,14 @@ pub const Server = struct {
                 picker_items[index] = .{ .id = id, .name = window.nameSlice(), .selected = index == value.selected, .activity = window.activity() };
             }
             break :picker .{ .picker = .{
+                .size = modal_size,
                 .query = value.query.items,
                 .items = picker_items[0..value.match_count],
                 .bindings = try hints.format(options.config, .picker),
             } };
         } else if (options.session_details)
             .{ .session_details = .{
+                .size = modal_size,
                 .active_window = self.session.active_window,
                 .active_name = active_window.nameSlice(),
                 .window_count = self.session.openCount(),
@@ -1552,7 +1553,7 @@ pub const Server = struct {
             } }
         else
             null;
-        if (overlay == null and self.ui.labelsActive(monotonicMilliseconds())) {
+        if (overlay == null and self.ui.labelsActive()) {
             const window = self.session.active();
             var label_count: usize = 0;
             for (self.ui.pane_labels[0..self.ui.pane_label_count]) |label| {
@@ -1561,9 +1562,15 @@ pub const Server = struct {
                 label_items[label_count] = .{ .key = label.key, .rect = rect, .focused = label.pane == window.focused_pane };
                 label_count += 1;
             }
+            const items = label_items[0..label_count];
             overlay = .{ .pane_labels = .{
-                .items = label_items[0..label_count],
+                .items = items,
                 .position = options.config.pane_label_position,
+                .height = modal_size.height,
+                .map = if (window.zoomed or label_count == window.paneCount())
+                    pane_label.Map.init(items, modal_size.width, modal_size.height orelse self.size.rows)
+                else
+                    null,
             } };
         }
         if (overlay == null and self.ui.snapshot_notice_until_ms != null) {
@@ -1704,7 +1711,7 @@ pub const Server = struct {
             const now_ms = monotonicMilliseconds();
             if (poll_result == 0 and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
             self.expireRepeat(now_ms);
-            var effects = InputEffects{ .redraw = self.expirePaneLabels(now_ms) or self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) };
+            var effects = InputEffects{ .redraw = self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) };
             if (self.expireRenderHolds(now_ms)) effects.redraw = true;
 
             self.serviceListener(listener, poll_set);
@@ -1774,7 +1781,7 @@ pub const Server = struct {
             }
             if (effects.snapshot_requested) {
                 self.ui.snapshot_notice_saved = self.notifyLifecycle();
-                self.ui.snapshot_notice_until_ms = monotonicMilliseconds() + pane_label_timeout_ms;
+                self.ui.snapshot_notice_until_ms = monotonicMilliseconds() + snapshot_notice_timeout_ms;
                 effects.redraw = true;
             }
 
@@ -2162,7 +2169,7 @@ pub const Server = struct {
     fn bracketedPasteTarget(self: *const Server, now_ms: u64) ?PollTarget {
         const ui = &self.ui;
         if (ui.scrolling or ui.renaming or ui.picker != null or ui.session_details or
-            ui.labelsActive(now_ms) or ui.prefix_pending or ui.repeatActive(now_ms)) return null;
+            ui.labelsActive() or ui.prefix_pending or ui.repeatActive(now_ms)) return null;
         const window = &(self.session.windows[self.session.active_window] orelse return null);
         const id = window.focused_pane orelse return null;
         const handle = (window.panes.get(id) orelse return null).handle orelse return null;
@@ -2268,7 +2275,7 @@ pub const Server = struct {
             const byte = input[byte_index];
             byte_index += 1;
             const now_ms = monotonicMilliseconds();
-            if (self.ui.labelsActive(now_ms)) {
+            if (self.ui.labelsActive()) {
                 try self.handleLabelByte(config, byte, effects);
             } else if (self.ui.picker != null) {
                 try self.handlePickerByte(config, byte, effects);
@@ -2300,11 +2307,11 @@ pub const Server = struct {
         }
     }
 
-    /// Pane labels: a bound key focuses its pane; any other key dismisses the
-    /// labels and, unless it is the cancel binding, reaches the focused pane.
+    /// Unmapped keys leave the map open and never reach the shell.
     fn handleLabelByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
         const session = &self.session;
         const selected = self.ui.labelPane(byte);
+        if (selected == null and !closesPaneMap(config, byte)) return;
         self.ui.clearLabels();
         if (selected) |pane_id| {
             const window = session.active();
@@ -2313,8 +2320,6 @@ pub const Server = struct {
                 if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
                 window.focused_pane = pane_id;
             }
-        } else if (!config.matches(.pane_label_cancel, byte)) {
-            try self.writeInteractive(&.{byte}, monotonicMilliseconds(), effects);
         }
         effects.redraw = true;
     }
@@ -2721,7 +2726,7 @@ pub const Server = struct {
         } else if (config.matches(.session_snapshot, byte)) {
             effects.snapshot_requested = true;
         } else if (config.matches(.pane_labels, byte)) {
-            self.activatePaneLabels(now_ms);
+            self.activatePaneLabels(config);
             effects.redraw = ui.pane_label_count != 0;
         } else if (config.matches(.scroll_mode, byte)) {
             const window = session.active();
@@ -3129,7 +3134,7 @@ test "repeatable resize bindings refresh and expire after 500 ms" {
     try std.testing.expect(!ui.repeatActive(1_099));
 }
 
-test "pane labels run top to bottom and expire" {
+test "pane map runs top to bottom and waits for selection or cancellation" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     const window_id = try server.session.createWindow("main");
@@ -3138,13 +3143,38 @@ test "pane labels run top to bottom and expire" {
     const first = window.focused_pane.?;
     const second = try window.splitFocused(.vertical);
 
-    server.activatePaneLabels(100);
+    const config: config_mod.Config = .{};
+    var effects: Server.InputEffects = .{};
+    window.focused_pane = first;
+    server.activatePaneLabels(&config);
     try std.testing.expectEqual(@as(usize, 2), server.ui.pane_label_count);
     try std.testing.expectEqual(first, server.ui.labelPane('0').?);
     try std.testing.expectEqual(second, server.ui.labelPane('1').?);
-    try std.testing.expect(!server.expirePaneLabels(2_099));
-    try std.testing.expect(server.expirePaneLabels(2_100));
-    try std.testing.expectEqual(@as(usize, 0), server.ui.pane_label_count);
+    try server.handleLabelByte(&config, 'x', &effects);
+    try std.testing.expect(server.ui.labelsActive());
+    try std.testing.expect(!effects.redraw);
+    try server.handleLabelByte(&config, '1', &effects);
+    try std.testing.expectEqual(second, window.focused_pane.?);
+    try std.testing.expect(!server.ui.labelsActive());
+    try std.testing.expect(effects.redraw);
+
+    for ([_]u8{ 'q', 0x1b }) |key| {
+        effects = .{};
+        server.activatePaneLabels(&config);
+        try server.handleLabelByte(&config, key, &effects);
+        try std.testing.expectEqual(second, window.focused_pane.?);
+        try std.testing.expect(!server.ui.labelsActive());
+        try std.testing.expect(effects.redraw);
+    }
+
+    var custom = config;
+    custom.bindings[@backingInt(config_mod.Action.pane_labels)] = config_mod.Binding.init("0");
+    server.activatePaneLabels(&custom);
+    try std.testing.expectEqual(@as(?layout.PaneId, null), server.ui.labelPane('0'));
+    try std.testing.expectEqual(first, server.ui.labelPane('1').?);
+    try server.handleLabelByte(&custom, '0', &effects);
+    try std.testing.expect(!server.ui.labelsActive());
+    try std.testing.expectEqual(second, window.focused_pane.?);
 }
 
 test "pane labels run left to right after a split collapses" {
@@ -3158,13 +3188,14 @@ test "pane labels run left to right after a split collapses" {
     window.focused_pane = left;
     const middle = try window.splitFocused(.horizontal);
 
-    server.activatePaneLabels(100);
+    const config: config_mod.Config = .{};
+    server.activatePaneLabels(&config);
     try std.testing.expectEqual(left, server.ui.labelPane('0').?);
     try std.testing.expectEqual(middle, server.ui.labelPane('1').?);
     try std.testing.expectEqual(right, server.ui.labelPane('2').?);
 
     try server.session.closePane(window_id, left, false);
-    server.activatePaneLabels(200);
+    server.activatePaneLabels(&config);
     try std.testing.expectEqual(middle, server.ui.labelPane('0').?);
     try std.testing.expectEqual(right, server.ui.labelPane('1').?);
     try std.testing.expectEqual(@as(?layout.PaneId, null), server.ui.labelPane('2'));
