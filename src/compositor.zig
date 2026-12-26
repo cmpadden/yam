@@ -176,9 +176,16 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, da
     }
 }
 
-pub const WindowListItem = struct { id: u16, name: []const u8, selected: bool, activity: Activity = .none };
+pub const PickerItem = struct { id: ?u16 = null, name: []const u8, selected: bool, activity: Activity = .none };
 pub const ModalSize = struct { width: usize, height: ?usize = null };
-pub const PickerView = struct { size: ModalSize, query: []const u8, items: []const WindowListItem, bindings: []const BindingHint = &.{} };
+pub const PickerView = struct {
+    size: ModalSize,
+    query: ?[]const u8 = null,
+    title: []const u8 = "",
+    empty: []const u8 = "No matching windows",
+    items: []const PickerItem,
+    bindings: []const BindingHint = &.{},
+};
 pub const PaneLabel = pane_label.Label;
 pub const PaneLabelView = struct {
     items: []const PaneLabel,
@@ -545,12 +552,16 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
     const query_y = rect.y + 1;
     const first_item_y = query_y + 1;
     const hints_y = rect.y + rect.height - 2;
-    try textAt(desired, x, query_y, ">", accent);
-    const query = view.query[view.query.len -| (end - x - 3)..];
-    try labelAt(desired, x + 2, query_y, end, query, normal);
-    desired.setBlank(x + 2 + query.len, query_y, .{ .inverse = true, .foreground = theme.accent, .background = theme.background });
+    if (view.query) |text| {
+        try textAt(desired, x, query_y, ">", accent);
+        const query = text[text.len -| (end - x - 3)..];
+        try labelAt(desired, x + 2, query_y, end, query, normal);
+        desired.setBlank(x + 2 + query.len, query_y, .{ .inverse = true, .foreground = theme.accent, .background = theme.background });
+    } else {
+        try labelAt(desired, x, query_y, end, view.title, accent);
+    }
     try hintRow(desired, x, hints_y, end, view.bindings, normal);
-    if (view.items.len == 0) return labelAt(desired, x, first_item_y, end, "No matching windows", normal);
+    if (view.items.len == 0) return labelAt(desired, x, first_item_y, end, view.empty, normal);
 
     const visible = hints_y - first_item_y;
     const selected = for (view.items, 0..) |item, i| {
@@ -566,10 +577,14 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
             for (x..end) |column| desired.setBlank(column, y, style);
             try textAt(desired, x, y, "›", style);
         }
-        try textAt(desired, x + 1, y, activityGlyph(item.activity), style);
-        var line: [window_mod.NameMax + 8]u8 = undefined;
-        const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ item.id, item.name });
-        try labelAt(desired, x + 2, y, end, value, style);
+        if (item.id) |id| {
+            try textAt(desired, x + 1, y, activityGlyph(item.activity), style);
+            var line: [window_mod.NameMax + 8]u8 = undefined;
+            const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ id, item.name });
+            try labelAt(desired, x + 2, y, end, value, style);
+        } else {
+            try labelAt(desired, x + 2, y, end, item.name, style);
+        }
     }
 }
 
@@ -787,7 +802,7 @@ test "modals share the same padded footprint marked by dim corners" {
 test "picker follows selection, clips long queries and shows configured hints" {
     var target = try frame.Frame.init(std.testing.allocator, 40, 6);
     defer target.deinit();
-    var items: [10]WindowListItem = @splat(.{ .id = 2, .name = "build", .selected = false });
+    var items: [10]PickerItem = @splat(.{ .id = 2, .name = "build", .selected = false });
     const query: [512]u8 = @splat('x');
     items[9].selected = true;
     items[9].activity = .blocked;

@@ -10,6 +10,7 @@ const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
 const pane_mod = @import("pane.zig");
 const pane_label = @import("pane_label.zig");
+const paste_history = @import("paste_history.zig");
 const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 const transport = @import("transport.zig");
@@ -174,7 +175,7 @@ pub const UiState = struct {
     copy_search_len: usize = 0,
     rename_buffer: [window_mod.NameMax]u8 = undefined,
     rename_length: usize = 0,
-    picker: ?modal.Picker = null,
+    picker: ?modal.PickerMode = null,
     session_details: bool = false,
     /// Retain the requested width even when the current layout hides the rail.
     sidebar_width: ?u16 = null,
@@ -246,9 +247,13 @@ pub const UiState = struct {
         return null;
     }
 
-    pub fn resetForAttach(self: *UiState) void {
+    fn closePicker(self: *UiState) void {
         if (self.picker) |*value| value.deinit();
         self.picker = null;
+    }
+
+    pub fn resetForAttach(self: *UiState) void {
+        self.closePicker();
         self.session_details = false;
         self.snapshot_notice_until_ms = null;
         self.notification_len = 0;
@@ -1396,7 +1401,7 @@ pub const Server = struct {
         scrolling: bool = false,
         scroll_offset: u64 = 0,
         copy_cursor: ?compositor.CopyCursor = null,
-        picker: ?modal.Picker = null,
+        picker: ?modal.PickerMode = null,
         session_details: bool = false,
         config: *const config_mod.Config,
 
@@ -1448,12 +1453,41 @@ pub const Server = struct {
         }
     };
 
+    const PickerRender = struct {
+        items: [@max(session_mod.MaxWindows, paste_history.capacity)]compositor.PickerItem = undefined,
+        paste_previews: [paste_history.capacity][paste_history.preview_bytes]u8 = undefined,
+
+        fn view(self: *PickerRender, server: *Server, mode: modal.PickerMode, size: compositor.ModalSize, bindings: []const compositor.BindingHint) compositor.PickerView {
+            var result: compositor.PickerView = .{ .size = size, .bindings = bindings, .items = &.{} };
+            switch (mode) {
+                .windows => |picker| {
+                    result.query = picker.query.items;
+                    for (picker.matches[0..picker.match_count], 0..) |id, index| {
+                        const window = if (server.session.windows[id]) |*window| window else continue;
+                        self.items[result.items.len] = .{ .id = id, .name = window.nameSlice(), .selected = index == picker.selected, .activity = window.activity() };
+                        result.items = self.items[0 .. result.items.len + 1];
+                    }
+                },
+                .pastes => |selected| {
+                    const entries = server.session.paste_history.items();
+                    result.title = "Paste history";
+                    result.empty = "No saved pastes";
+                    for (entries, 0..) |entry, index| {
+                        self.items[index] = .{ .name = paste_history.preview(entry, &self.paste_previews[index]), .selected = index == selected };
+                    }
+                    result.items = self.items[0..entries.len];
+                },
+            }
+            return result;
+        }
+    };
+
     pub fn render(self: *Server, options: RenderOptions) !void {
         const rename = options.rename;
         const full = options.full;
         var hints = HintBuffer{};
         var prefix: [10]u8 = undefined;
-        var picker_items: [session_mod.MaxWindows]compositor.WindowListItem = undefined;
+        var picker_render: PickerRender = .{};
         var scroll_status: ?compositor.ScrollStatus = null;
         if (options.scrolling) {
             const window = self.session.active();
@@ -1518,18 +1552,9 @@ pub const Server = struct {
                 .search_selected = search_summary.selected_index,
                 .bindings = try hints.format(options.config, .copy),
             } }
-        else if (options.picker) |value| picker: {
-            for (value.matches[0..value.match_count], 0..) |id, index| {
-                const window = &self.session.windows[id].?;
-                picker_items[index] = .{ .id = id, .name = window.nameSlice(), .selected = index == value.selected, .activity = window.activity() };
-            }
-            break :picker .{ .picker = .{
-                .size = modal_size,
-                .query = value.query.items,
-                .items = picker_items[0..value.match_count],
-                .bindings = try hints.format(options.config, .picker),
-            } };
-        } else if (options.session_details)
+        else if (options.picker) |value|
+            .{ .picker = picker_render.view(self, value, modal_size, try hints.format(options.config, .picker)) }
+        else if (options.session_details)
             .{ .session_details = .{
                 .size = modal_size,
                 .active_window = self.session.active_window,
@@ -1938,7 +1963,8 @@ pub const Server = struct {
     /// byte budget. Redraw on active output or visible activity changes.
     fn drainPanes(self: *Server, now_ms: u64) bool {
         var redraw = false;
-        const show_activity = self.attachment.attached() and (self.ui.picker != null or
+        const window_picker_open = if (self.ui.picker) |picker| picker == .windows else false;
+        const show_activity = self.attachment.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
         // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
@@ -2004,7 +2030,18 @@ pub const Server = struct {
                         }
                     }
                     if (handle.takeClipboard(&clip_buf)) |copied| {
-                        try self.session.replacePasteBuffer(copied);
+                        const history = &self.session.paste_history;
+                        const had_entries = history.len != 0;
+                        if (try history.push(self.allocator, copied)) {
+                            if (self.ui.picker) |*picker| if (picker.* == .pastes) {
+                                // Preserve selection as new entries arrive; never
+                                // substitute a different paste if it was evicted.
+                                if (had_entries) if (picker.pastes) |index| {
+                                    picker.pastes = if (index + 1 < history.len) index + 1 else null;
+                                };
+                                redraw = true;
+                            };
+                        }
                     }
                 }
             }
@@ -2278,7 +2315,7 @@ pub const Server = struct {
             if (self.ui.labelsActive()) {
                 try self.handleLabelByte(config, byte, effects);
             } else if (self.ui.picker != null) {
-                try self.handlePickerByte(config, byte, effects);
+                try self.handlePickerByte(config, byte, now_ms, effects);
             } else if (self.ui.session_details) {
                 self.handleSessionDetailsByte(config, byte, effects);
             } else if (self.ui.renaming) {
@@ -2324,27 +2361,43 @@ pub const Server = struct {
         effects.redraw = true;
     }
 
-    fn handlePickerByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
+    fn handlePickerByte(self: *Server, config: *const config_mod.Config, byte: u8, now_ms: u64, effects: *InputEffects) !void {
         const session = &self.session;
         const picker = &self.ui.picker.?;
-        if (config.matches(.picker_cancel, byte)) {
-            picker.deinit();
-            self.ui.picker = null;
-        } else if (config.matches(.picker_select, byte)) {
-            if (picker.selectedId()) |id| {
-                try session.selectWindow(id);
-                picker.deinit();
-                self.ui.picker = null;
-                effects.layout_changed = true;
-            }
-        } else if (config.matches(.picker_backspace, byte)) {
-            picker.backspace(session);
-        } else if (config.matches(.picker_next, byte)) {
-            picker.move(1);
-        } else if (config.matches(.picker_previous, byte)) {
-            picker.move(-1);
-        } else if (isPrintable(byte)) picker.append(byte, session) catch {};
+        const delta: i32 = if (config.matches(.picker_next, byte)) 1 else if (config.matches(.picker_previous, byte)) -1 else 0;
         effects.redraw = true;
+        if (config.matches(.picker_cancel, byte)) {
+            self.ui.closePicker();
+        } else if (config.matches(.picker_select, byte)) {
+            switch (picker.*) {
+                .windows => |*windows| {
+                    windows.refresh(session);
+                    if (windows.selectedId()) |id| {
+                        try session.selectWindow(id);
+                        self.ui.closePicker();
+                        effects.layout_changed = true;
+                    }
+                },
+                .pastes => |selected| {
+                    const index = selected orelse return;
+                    const entries = session.paste_history.items();
+                    if (index >= entries.len) return;
+                    self.ui.closePicker();
+                    try self.pasteFocused(entries[index], now_ms, effects);
+                },
+            }
+        } else switch (picker.*) {
+            .windows => |*windows| {
+                if (config.matches(.picker_backspace, byte)) {
+                    windows.backspace(session);
+                } else if (delta != 0) {
+                    windows.move(delta);
+                } else if (isPrintable(byte)) try windows.append(byte, session);
+            },
+            .pastes => |*index| if (delta != 0) {
+                index.* = if (index.*) |i| modal.moveSelection(i, session.paste_history.len, delta) else 0;
+            },
+        }
     }
 
     fn handleSessionDetailsByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) void {
@@ -2464,8 +2517,8 @@ pub const Server = struct {
             if (handle.hasSelection()) {
                 const copied = try handle.copySelection(self.allocator, ui.copy_selection == .line);
                 defer self.allocator.free(copied);
-                try session.replacePasteBuffer(copied);
-                try self.queueClipboard(session.paste_buffer.items);
+                _ = try session.paste_history.push(self.allocator, copied);
+                try self.queueClipboard(copied);
                 exitCopyMode(ui, handle);
             }
         } else if (config.matches(.scroll_clear_selection, byte)) {
@@ -2717,7 +2770,10 @@ pub const Server = struct {
             ui.rename_length = 0;
             effects.redraw = true;
         } else if (config.matches(.picker, byte)) {
-            ui.picker = modal.Picker.init(self.allocator, session);
+            ui.picker = .{ .windows = modal.Picker.init(self.allocator, session) };
+            effects.redraw = true;
+        } else if (config.matches(.paste_history, byte)) {
+            ui.picker = .{ .pastes = 0 };
             effects.redraw = true;
         } else if (config.matches(.toggle_sidebar, byte)) {
             try self.setSidebar(if (ui.sidebar_width == null) config.sidebar_width else null);
@@ -2749,7 +2805,8 @@ pub const Server = struct {
             ui.scrolling = true;
             effects.redraw = true;
         } else if (config.matches(.paste, byte)) {
-            try self.pasteFocused(session.paste_buffer.items, now_ms, effects);
+            const latest = session.paste_history.latest();
+            if (latest.len != 0) try self.pasteFocused(latest, now_ms, effects);
         } else if (config.spawnBinding(byte)) |binding| {
             if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
@@ -4017,21 +4074,48 @@ test "yanking complete lines in either direction exits copy mode" {
     c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
 
     for ([_]u16{ 2, 1 }, [_]u8{ 'k', 'j' }) |row, motion| {
-        try server.session.replacePasteBuffer("");
+        server.session.paste_history.deinit(server.allocator);
         var effects = Server.InputEffects{};
         try server.handleInput(&context, &.{ config.prefix, '[', 'y' }, &effects);
         try std.testing.expect(server.ui.scrolling);
-        try std.testing.expectEqualStrings("", server.session.paste_buffer.items);
+        try std.testing.expectEqualStrings("", server.session.paste_history.latest());
         server.ui.copy_cursor_y = row;
 
         try server.handleInput(&context, &.{ 'V', motion }, &effects);
         effects.redraw = false;
         try server.handleInput(&context, "y", &effects);
-        try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_buffer.items);
+        try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_history.latest());
         try std.testing.expect(!server.ui.scrolling);
         try std.testing.expect(!handle.hasSelection());
         try std.testing.expect(effects.redraw);
     }
+}
+
+test "paste picker pastes the selected entry with bracketed framing without reordering history" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const window = server.session.active();
+    const pane = window.panes.getPtr(window.focused_pane.?).?;
+    const terminal = pane.handle.?.terminal();
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
+    _ = try server.session.paste_history.push(server.allocator, "old");
+    _ = try server.session.paste_history.push(server.allocator, "newest");
+
+    var effects: Server.InputEffects = .{};
+    const before = server.session.journal.events.items.len;
+    try server.handleInput(&context, &.{ config.prefix, '=', 0x0e, 0x1b }, &effects);
+    try std.testing.expect(server.ui.picker == null);
+    try std.testing.expectEqual(before, server.session.journal.events.items.len);
+    try server.handleInput(&context, &.{ config.prefix, '=', 0x0e, '\r' }, &effects);
+    try std.testing.expect(server.ui.picker == null);
+    const events = server.session.journal.events.items[before..];
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
+    try std.testing.expectEqual("old".len + bracketed_paste.frame_bytes, events[0].detail.bytes);
+    try std.testing.expectEqualStrings("newest", server.session.paste_history.latest());
 }
 
 test "oversized paste is rejected without changing the yank buffer or queueing partial input" {
@@ -4043,13 +4127,13 @@ test "oversized paste is rejected without changing the yank buffer or queueing p
     const text = try std.testing.allocator.alloc(u8, window_mod.Pane.max_input_bytes + 1);
     defer std.testing.allocator.free(text);
     @memset(text, 'A');
-    try server.session.replacePasteBuffer(text);
+    _ = try server.session.paste_history.push(server.allocator, text);
 
     var effects = Server.InputEffects{};
     try server.handleInput(&context, &.{ config.prefix, ']' }, &effects);
     try std.testing.expect(effects.redraw);
     try std.testing.expect(server.ui.notification_until_ms != null);
-    try std.testing.expectEqualSlices(u8, text, server.session.paste_buffer.items);
+    try std.testing.expectEqualSlices(u8, text, server.session.paste_history.latest());
     const window = server.session.active();
     try std.testing.expect(!window.panes.get(window.focused_pane.?).?.inputPending());
 }

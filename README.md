@@ -55,6 +55,7 @@ with fresh shells.
 | `Ctrl-a v` / `Ctrl-a s` | Split top/bottom / left/right. |
 | `Ctrl-a` then `h` / `j` / `k` / `l` | Focus a pane left / down / up / right. |
 | `Ctrl-a [` | Enter copy mode. |
+| `Ctrl-a =` | Open paste history. |
 | `Ctrl-a ?` | Show session details and key hints. |
 
 ## Configuration

@@ -71,7 +71,7 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 | `h` / `j` / `k` / `l` | Focus the nearest pane left / down / up / right. |
 | `H` / `J` / `K` / `L` | Move the nearest separator left / down / up / right by `pane-resize-step` cells. |
 | `o` / `x` | Focus the next pane / close the focused pane and collapse its split. |
-| `[` / `]` | Enter copy mode / paste the last yam selection. |
+| `[` / `]` / `=` | Enter copy mode / paste the latest yam entry / open paste history. |
 | `d` | Detach, leaving the session running. |
 | `Ctrl-a` | Send a literal `Ctrl-a` to the pane. |
 
@@ -105,9 +105,9 @@ activity from screen text. Closing the pane removes its report.
 | `y` | Yank the selection to yam's paste buffer and the terminal clipboard, then return to the live pane. |
 | Escape / `q` | Clear the selection / return to the live pane. |
 
-`Ctrl-a ]` pastes the last yank into the pane. If it doesn't fit in the pane's
-64 KiB input queue, yam shows a notice and keeps the yank without sending a
-partial paste.
+`Ctrl-a ]` pastes the latest yam entry into the focused pane. If it doesn't fit
+in the pane's 64 KiB input queue, yam shows a notice without sending a partial
+paste.
 
 Pasting from the terminal clipboard (for example, `Cmd-V` in Ghostty) uses
 bracketed paste when the focused pane application enables it. When it doesn't,
@@ -117,6 +117,15 @@ your terminal's normal paste warnings still apply.
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the
 selection, Return to select, or Escape / `q` to close.
+
+### Paste history
+
+`Ctrl-a =` shows previews of the 16 most recent entries, newest first. Use
+`Ctrl-n` / `Ctrl-p` to move, Return to paste into the focused pane, or Escape /
+`q` to close. Pasting an older entry does not change what `Ctrl-a ]` pastes.
+The history includes copy-mode yanks and application clipboard writes accepted
+by yam, not text pasted from your system clipboard. Entries are limited to
+1 MiB each and stay in memory for the life of the session daemon.
 
 ## Configuration
 
@@ -132,8 +141,8 @@ Use `yam config list` to print your config. Start a new session to use changes.
 - `terminal-title-format` accepts `#{session_name}`, `#{window_index}`, and
   `#{window_name}`. Both format settings take up to 128 bytes of plain text with
   substitutions. Invalid formats leave the last valid setting in effect.
-- `modal-width` and `modal-height` size the pane map, window picker, and
-  session details. Use columns for width (20–256), rows for height (8–256),
+- `modal-width` and `modal-height` size the pane map, pickers, and session
+  details. Use columns for width (20–256), rows for height (8–256),
   or a percentage of the corresponding terminal dimension (1%–100%). For
   example, `modal-width = 60%` and `modal-height = 14`. Percentages respect
   the minimum size when space allows, and both dimensions are capped to fit
