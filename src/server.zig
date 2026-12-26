@@ -1320,6 +1320,10 @@ pub const Server = struct {
     /// Outer frame dimensions are retained separately. A rail is optional
     /// chrome, so it must never make any of the session's windows unlayoutable.
     fn paneBoundsAt(self: *const Server, size: attachment.Size, sidebar_width: ?u16) layout.Rect {
+        return self.paneBoundsWithLayout(size, sidebar_width, null);
+    }
+
+    fn paneBoundsWithLayout(self: *const Server, size: attachment.Size, sidebar_width: ?u16, candidate: ?*const layout.Tree) layout.Rect {
         const min_pane_width = 40;
         const full = layout.Rect{ .x = 0, .y = 0, .width = size.columns, .height = size.rows };
         const rail_width = sidebar_width orelse return full;
@@ -1327,8 +1331,11 @@ pub const Server = struct {
         var reduced = full;
         reduced.x = rail_width;
         reduced.width -= rail_width;
-        for (&self.session.windows) |*entry| {
-            if (entry.*) |*window| if (!window.tree.fits(reduced)) return full;
+        for (&self.session.windows, 0..) |*entry, id| {
+            if (entry.*) |*window| {
+                const tree = if (id == self.session.active_window) candidate orelse &window.tree else &window.tree;
+                if (!tree.fits(reduced)) return full;
+            }
         }
         return reduced;
     }
@@ -1454,10 +1461,11 @@ pub const Server = struct {
     };
 
     const PickerRender = struct {
-        items: [@max(session_mod.MaxWindows, paste_history.capacity)]compositor.PickerItem = undefined,
+        items: [@max(session_mod.MaxWindows, paste_history.capacity, layout.Preset.all.len)]compositor.PickerItem = undefined,
         paste_previews: [paste_history.capacity][paste_history.preview_bytes]u8 = undefined,
+        layout_labels: [max_pane_labels]compositor.PaneLabel = undefined,
 
-        fn view(self: *PickerRender, server: *Server, mode: modal.PickerMode, size: compositor.ModalSize, bindings: []const compositor.BindingHint) compositor.PickerView {
+        fn view(self: *PickerRender, server: *Server, mode: modal.PickerMode, size: compositor.ModalSize, bindings: []const compositor.BindingHint) !compositor.PickerView {
             var result: compositor.PickerView = .{ .size = size, .bindings = bindings, .items = &.{} };
             switch (mode) {
                 .windows => |picker| {
@@ -1477,10 +1485,43 @@ pub const Server = struct {
                     }
                     result.items = self.items[0..entries.len];
                 },
+                .layouts => |selected| {
+                    result.empty = "Split a pane to choose a layout";
+                    result.preview = &.{};
+                    if (server.session.active().paneCount() > 1) {
+                        for (layout.Preset.all, 0..) |preset, index| {
+                            self.items[index] = .{ .name = preset.label(), .selected = index == selected };
+                        }
+                        result.items = self.items[0..layout.Preset.all.len];
+                        if (try server.layoutPreview(layout.Preset.all[selected], &self.layout_labels)) |labels| {
+                            result.preview = labels;
+                        } else {
+                            result.status = "Layout does not fit this terminal";
+                        }
+                    }
+                },
             }
             return result;
         }
     };
+
+    fn layoutPreview(self: *Server, preset: layout.Preset, out: *[max_pane_labels]compositor.PaneLabel) !?[]const compositor.PaneLabel {
+        const window = self.session.active();
+        var tree = try preset.arrange(&window.tree, self.allocator);
+        defer tree.deinit();
+        const bounds = self.paneBoundsWithLayout(self.size, self.ui.sidebar_width, &tree);
+        if (!tree.fits(bounds)) return null;
+        if (window.paneCount() > out.len) return out[0..0];
+        var rects: std.AutoHashMapUnmanaged(layout.PaneId, layout.Rect) = .empty;
+        defer rects.deinit(self.allocator);
+        var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
+        defer separators.deinit(self.allocator);
+        try tree.assignRects(bounds, &rects, &separators);
+        var ids: [max_pane_labels]layout.PaneId = undefined;
+        const panes = tree.panesInLayoutOrder(&ids);
+        for (panes, 0..) |id, i| out[i] = .{ .key = pane_label.keys[i], .rect = rects.get(id).?, .focused = window.focused_pane == id };
+        return out[0..panes.len];
+    }
 
     pub fn render(self: *Server, options: RenderOptions) !void {
         const rename = options.rename;
@@ -1553,7 +1594,7 @@ pub const Server = struct {
                 .bindings = try hints.format(options.config, .copy),
             } }
         else if (options.picker) |value|
-            .{ .picker = picker_render.view(self, value, modal_size, try hints.format(options.config, .picker)) }
+            .{ .picker = try picker_render.view(self, value, modal_size, try hints.format(options.config, .picker)) }
         else if (options.session_details)
             .{ .session_details = .{
                 .size = modal_size,
@@ -2385,6 +2426,20 @@ pub const Server = struct {
                     self.ui.closePicker();
                     try self.pasteFocused(entries[index], now_ms, effects);
                 },
+                .layouts => |index| {
+                    if (session.active().paneCount() < 2) return;
+                    const bounds = self.paneBoundsAt(self.size, null);
+                    session.applyLayout(layout.Preset.all[index], bounds) catch |err| switch (err) {
+                        error.TerminalTooSmall => {
+                            self.ui.closePicker();
+                            self.pasteNotice("Layout does not fit this terminal", now_ms, effects);
+                            return;
+                        },
+                        else => return err,
+                    };
+                    self.ui.closePicker();
+                    effects.layout_changed = true;
+                },
             }
         } else switch (picker.*) {
             .windows => |*windows| {
@@ -2397,6 +2452,7 @@ pub const Server = struct {
             .pastes => |*index| if (delta != 0) {
                 index.* = if (index.*) |i| modal.moveSelection(i, session.paste_history.len, delta) else 0;
             },
+            .layouts => |*index| index.* = modal.moveSelection(index.*, layout.Preset.all.len, delta),
         }
     }
 
@@ -2774,6 +2830,9 @@ pub const Server = struct {
             effects.redraw = true;
         } else if (config.matches(.paste_history, byte)) {
             ui.picker = .{ .pastes = 0 };
+            effects.redraw = true;
+        } else if (config.matches(.layout_picker, byte)) {
+            ui.picker = .{ .layouts = 0 };
             effects.redraw = true;
         } else if (config.matches(.toggle_sidebar, byte)) {
             try self.setSidebar(if (ui.sidebar_width == null) config.sidebar_width else null);
@@ -4116,6 +4175,57 @@ test "paste picker pastes the selected entry with bracketed framing without reor
     try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
     try std.testing.expectEqual("old".len + bracketed_paste.frame_bytes, events[0].detail.bytes);
     try std.testing.expectEqualStrings("newest", server.session.paste_history.latest());
+}
+
+test "layout picker previews without mutation and commits an arrangement that survives replay" {
+    const shell = "/bin/sh";
+    var server = try testInputServer(shell.ptr);
+    defer server.deinit();
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, &.{ config.prefix, 'v' }, &effects);
+    const window = server.session.active();
+    const focus = window.focused_pane;
+    const original_handle = window.panes.get(focus.?).?.handle.?.fd();
+    const before = server.session.journal.events.items.len;
+    const previous = window.tree.root.?;
+
+    effects = .{};
+    try server.handleInput(&context, &.{ config.prefix, ' ', 0x10 }, &effects);
+    var panel: Server.PickerRender = .{};
+    const view = try panel.view(&server, server.ui.picker.?, .{ .width = 63 }, &.{});
+    const preview = view.preview.?;
+    try std.testing.expectEqual(@as(usize, 2), preview.len);
+    try std.testing.expectEqual(preview[0].rect.y, preview[1].rect.y);
+    try std.testing.expect(preview[0].rect.x < preview[1].rect.x);
+    try std.testing.expect(preview[0].rect.width > preview[1].rect.width);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expectEqual(layout.SplitDirection.vertical, window.tree.nodes.items[previous].split.direction);
+    try std.testing.expectEqual(before, server.session.journal.events.items.len);
+
+    try server.handleInput(&context, "\r", &effects);
+    try std.testing.expect(server.ui.picker == null);
+    try std.testing.expect(effects.layout_changed);
+    try std.testing.expectEqual(focus, window.focused_pane);
+    try std.testing.expectEqual(original_handle, window.panes.get(focus.?).?.handle.?.fd());
+    try std.testing.expectEqual(layout.SplitDirection.horizontal, window.tree.nodes.items[window.tree.root.?].split.direction);
+    try std.testing.expectEqual(@as(u16, 618), window.tree.nodes.items[window.tree.root.?].split.first_per_mille);
+
+    const codec = @import("journal_codec.zig");
+    var bytes: [codec.max_transaction_bytes]u8 = undefined;
+    const events = server.session.journal.events.items;
+    const line = try codec.encodeTransaction(events[before..], &bytes);
+    const decoded = try codec.decodeTransaction(line);
+    var restored = session_mod.Session.initForRestore(std.testing.allocator);
+    defer restored.deinit();
+    const replay = @import("mux_replay.zig");
+    try replay.apply(&restored, events[0..before]);
+    try replay.apply(&restored, decoded.events[0..decoded.count]);
+    const rebuilt = restored.active();
+    try std.testing.expectEqual(focus, rebuilt.focused_pane);
+    try std.testing.expectEqual(window.tree.next_pane_id, rebuilt.tree.next_pane_id);
+    try std.testing.expectEqualSlices(layout.Node, window.tree.nodes.items, rebuilt.tree.nodes.items);
 }
 
 test "oversized paste is rejected without changing the yank buffer or queueing partial input" {

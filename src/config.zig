@@ -39,6 +39,7 @@ pub const Action = enum(u8) {
     scroll_mode,
     paste,
     paste_history,
+    layout_picker,
     split_vertical,
     split_horizontal,
     toggle_zoom,
@@ -91,7 +92,7 @@ pub const Action = enum(u8) {
     pub const count: usize = @backingInt(Action._count);
     /// Actions displayed by the session-details modal. Their names and current
     /// bindings come from this registry, never a separately maintained help string.
-    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .paste_history, .toggle_zoom, .detach, .scroll_mode, .new_window, .session_snapshot };
+    pub const help_actions = [_]Action{ .session_details, .picker, .toggle_sidebar, .pane_labels, .paste_history, .layout_picker, .toggle_zoom, .detach, .scroll_mode, .new_window, .session_snapshot };
 
     const config_names = [_][]const u8{
         "detach",
@@ -107,6 +108,7 @@ pub const Action = enum(u8) {
         "scroll-mode",
         "paste",
         "paste-history",
+        "layout-picker",
         "split-vertical",
         "split-horizontal",
         "toggle-zoom",
@@ -173,6 +175,7 @@ pub const Action = enum(u8) {
             .session_snapshot => "save session snapshot",
             .picker => "window picker",
             .paste_history => "paste history",
+            .layout_picker => "layout picker",
             .toggle_sidebar => "toggle window sidebar",
             .toggle_zoom => "toggle pane zoom",
             .pane_labels => "pane map",
@@ -198,6 +201,7 @@ pub const Action = enum(u8) {
             .scroll_mode => Binding.init(&.{'['}),
             .paste => Binding.init(&.{']'}),
             .paste_history => Binding.init(&.{'='}),
+            .layout_picker => Binding.init(&.{' '}),
             .split_vertical => Binding.init(&.{'v'}),
             .split_horizontal => Binding.init(&.{'s'}),
             .toggle_zoom => Binding.init(&.{'z'}),
@@ -525,6 +529,7 @@ pub const DefaultFile =
     \\bind-scroll-mode = [
     \\bind-paste = ]
     \\bind-paste-history = =
+    \\bind-layout-picker = space
     \\bind-split-vertical = v
     \\bind-split-horizontal = s
     \\bind-toggle-zoom = z
