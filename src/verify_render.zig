@@ -331,10 +331,11 @@ test "closed-loop multi-pane compositor oracle verifies inner VT panes, separato
         .{ .key = '0', .rect = left_rect, .focused = true },
         .{ .key = '1', .rect = right_rect, .focused = false },
     };
+    const map = @import("pane_label.zig").Map.init(&labels, compositor.modalWidth(49, width), height).?;
     const overlays = [_]?compositor.Overlay{
         null,
         .{ .notice = "Build finished" },
-        .{ .pane_labels = .{ .items = &labels, .position = .@"top-left" } },
+        .{ .pane_labels = .{ .items = &labels, .map = map } },
         .{ .scroll = .{ .offset = 2, .maximum = 10, .cursor = .{ .x = 3, .y = 1 }, .search_query = "ok", .search_matches = 1, .search_selected = 0 } },
         null,
     };

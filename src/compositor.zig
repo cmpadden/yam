@@ -177,11 +177,14 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, da
 }
 
 pub const WindowListItem = struct { id: u16, name: []const u8, selected: bool, activity: Activity = .none };
-pub const PickerView = struct { query: []const u8, items: []const WindowListItem, bindings: []const BindingHint = &.{} };
-pub const PaneLabel = struct { key: u8, rect: layout.Rect, focused: bool };
+pub const ModalSize = struct { width: usize, height: ?usize = null };
+pub const PickerView = struct { size: ModalSize, query: []const u8, items: []const WindowListItem, bindings: []const BindingHint = &.{} };
+pub const PaneLabel = pane_label.Label;
 pub const PaneLabelView = struct {
     items: []const PaneLabel,
     position: pane_label.Position = pane_label.default_position,
+    map: ?pane_label.Map = null,
+    height: ?usize = null,
 };
 /// Tolerated event-loop failures worth showing the user. Null when none have
 /// occurred so the modal stays uncluttered in the common case.
@@ -202,6 +205,7 @@ pub const BindingHint = struct {
 };
 
 pub const SessionDetailsView = struct {
+    size: ModalSize,
     prefix: []const u8 = "",
     active_window: u16,
     active_name: []const u8,
@@ -252,8 +256,13 @@ pub const Overlay = union(enum) {
             .picker => |view| if (pickerRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .session_details => |view| if (sessionDetailsRect(view, desired)) |rect| damage.markRange(rect.y, rect.height),
             .notice => if (desired.height != 0) damage.mark(desired.height - 1),
-            .pane_labels => |view| for (view.items) |label| {
-                if (pane_label.badgeRect(label.rect, view.position)) |rect| damage.markRange(rect.y, rect.height);
+            .pane_labels => |view| {
+                if (view.map) |map| {
+                    const rect = centeredModal(desired, map.panel_width, view.height orelse map.panelHeight());
+                    damage.markRange(rect.y, rect.height);
+                } else for (view.items) |label| {
+                    if (pane_label.badgeRect(label.rect, view.position)) |rect| damage.markRange(rect.y, rect.height);
+                }
             },
         }
     }
@@ -337,6 +346,7 @@ fn hintRow(desired: *frame.Frame, start: usize, y: usize, end: usize, bindings: 
 }
 
 fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame, theme: ModalTheme) !void {
+    if (view.map) |map| return composePaneMap(view, map, desired, theme);
     const surface = frame.Style{ .foreground = theme.foreground, .background = theme.background, .inverse = true };
     for (view.items) |label| {
         const rect = pane_label.badgeRect(label.rect, view.position) orelse continue;
@@ -347,50 +357,101 @@ fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame, theme: ModalThe
     }
 }
 
-fn pickerRect(view: PickerView, desired: *const frame.Frame) ?frame.Rect {
-    if (desired.width < 12 or desired.height < 5) return null;
-    const width = @min(desired.width - 2, @as(usize, 64));
-    const height = @min(desired.height, @max(@as(usize, 1), view.items.len) + 4);
+fn composePaneMap(view: PaneLabelView, map: pane_label.Map, desired: *frame.Frame, theme: ModalTheme) !void {
+    const rect = centeredModal(desired, map.panel_width, view.height orelse map.panelHeight());
+    try panel(rect, null, desired, theme);
+    const normal: frame.Style = .{ .foreground = theme.foreground, .background = theme.background };
+    const accent: frame.Style = .{ .foreground = theme.accent, .background = theme.background, .bold = true };
+    const wall: frame.Style = .{ .foreground = theme.border, .background = theme.background };
+    const origin_x = rect.x + (rect.width - map.columns.span - 1) / 2;
+    const origin_y = rect.y + (rect.height - map.rows.span - 1) / 2;
+
+    // Combine directions contributed by every room before choosing glyphs,
+    // so the same shared wall can end in a corner, tee, or crossing.
+    const north = 1;
+    const east = 2;
+    const south = 4;
+    const west = 8;
+    const glyphs = [16][]const u8{ "", "│", "─", "└", "│", "│", "┌", "├", "─", "┘", "─", "┴", "┐", "┤", "┬", "┼" };
+    var wires = std.mem.zeroes([pane_label.Map.max_height][pane_label.Map.max_width]u4);
+    for (view.items) |item| {
+        const room = map.room(item.rect);
+        const right = room.x + room.width - 1;
+        const bottom = room.y + room.height - 1;
+        for (room.x..right) |x| {
+            wires[room.y][x] |= east;
+            wires[room.y][x + 1] |= west;
+            wires[bottom][x] |= east;
+            wires[bottom][x + 1] |= west;
+        }
+        for (room.y..bottom) |y| {
+            wires[y][room.x] |= south;
+            wires[y + 1][room.x] |= north;
+            wires[y][right] |= south;
+            wires[y + 1][right] |= north;
+        }
+        const x = origin_x + room.x + room.width / 2;
+        const y = origin_y + room.y + room.height / 2;
+        if (item.focused) {
+            try labelAt(desired, x - 1, y, x + 2, &.{ '[', item.key, ']' }, accent);
+        } else {
+            try textAt(desired, x, y, &.{item.key}, normal);
+        }
+    }
+    for (wires[0 .. map.rows.span + 1], 0..) |row, y| {
+        for (row[0 .. map.columns.span + 1], 0..) |mask, x| {
+            if (mask != 0) try textAt(desired, origin_x + x, origin_y + y, glyphs[mask], wall);
+        }
+    }
+}
+
+pub fn modalWidth(preferred: usize, columns: usize) usize {
+    return @min(preferred, columns -| 2);
+}
+
+fn centeredModal(desired: *const frame.Frame, width: usize, height: usize) frame.Rect {
     return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
 }
 
-fn sessionDetailsRect(view: SessionDetailsView, desired: *const frame.Frame) ?frame.Rect {
-    if (desired.width < 20 or desired.height < 8) return null;
-    const width = @min(desired.width - 2, @as(usize, 64));
-    var rows: usize = 6 + view.bindings.len; // Border, window, counts, spacer, bindings heading.
+fn pickerRect(view: PickerView, desired: *const frame.Frame) ?frame.Rect {
+    if (view.size.width < 10 or desired.height < 5) return null;
+    const height = view.size.height orelse @min(desired.height, @max(@as(usize, 1), view.items.len) + 4);
+    return centeredModal(desired, view.size.width, height);
+}
+
+fn sessionDetailsExtraRows(view: SessionDetailsView) usize {
+    var rows: usize = 0;
     if (view.pane_title.len != 0) rows += 1;
     if (view.program_status != null) rows += 1;
     if (view.terminal_memory_bytes != 0) rows += 1;
     if (view.diagnostics != null) rows += 1;
-    const height = @min(desired.height, rows);
-    return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
+    return if (rows == 0) 0 else rows + 1; // Separate the metadata from the bindings.
 }
 
-fn panel(rect: frame.Rect, title: []const u8, desired: *frame.Frame, theme: ModalTheme) !void {
-    paintModalSurface(rect, desired, theme);
-    const border_style = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
-    try drawBorder(rect, desired, border_style);
-    if (title.len + 4 <= rect.width) try labelAt(desired, rect.x + 2, rect.y, rect.x + rect.width - 2, title, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
+fn sessionDetailsRect(view: SessionDetailsView, desired: *const frame.Frame) ?frame.Rect {
+    if (view.size.width < 18 or desired.height < 8) return null;
+    if (view.size.height) |height| return centeredModal(desired, view.size.width, height);
+    // Padding on both ends, title, window, counts, spacer, bindings heading.
+    const rows = 7 + view.bindings.len + sessionDetailsExtraRows(view);
+    return centeredModal(desired, view.size.width, @min(desired.height, rows));
 }
 
-fn drawBorder(rect: frame.Rect, desired: *frame.Frame, border_style: frame.Style) !void {
-    try textAt(desired, rect.x, rect.y, "┌", border_style);
-    try textAt(desired, rect.x + rect.width - 1, rect.y, "┐", border_style);
-    try textAt(desired, rect.x, rect.y + rect.height - 1, "└", border_style);
-    try textAt(desired, rect.x + rect.width - 1, rect.y + rect.height - 1, "┘", border_style);
-    for (rect.x + 1..rect.x + rect.width - 1) |x| {
-        try textAt(desired, x, rect.y, "─", border_style);
-        try textAt(desired, x, rect.y + rect.height - 1, "─", border_style);
-    }
-    for (rect.y + 1..rect.y + rect.height - 1) |y| {
-        try textAt(desired, rect.x, y, "│", border_style);
-        try textAt(desired, rect.x + rect.width - 1, y, "│", border_style);
-    }
+fn panel(rect: frame.Rect, title: ?[]const u8, desired: *frame.Frame, theme: ModalTheme) !void {
+    const surface: frame.Style = .{ .background = theme.background };
+    for (rect.y..rect.y + rect.height) |y| for (rect.x..rect.x + rect.width) |x| desired.setBlank(x, y, surface);
+    const corner: frame.Style = .{ .foreground = theme.border, .background = theme.background, .dim = true };
+    const right = rect.x + rect.width - 1;
+    const bottom = rect.y + rect.height - 1;
+    try textAt(desired, rect.x, rect.y, "┌", corner);
+    try textAt(desired, right, rect.y, "┐", corner);
+    try textAt(desired, rect.x, bottom, "└", corner);
+    try textAt(desired, right, bottom, "┘", corner);
+    if (title) |text| try labelAt(desired, rect.x + 2, rect.y + 1, right - 1, text, .{ .foreground = theme.accent, .background = theme.background, .bold = true });
 }
 
 fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme: ModalTheme) !void {
     const rect = sessionDetailsRect(view, desired) orelse return;
-    try panel(rect, " Session details ", desired, theme);
+    try panel(rect, "Session details", desired, theme);
     const text_style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
     var active: [128]u8 = undefined;
     var counts: [128]u8 = undefined;
@@ -414,16 +475,20 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
     const x = rect.x + 2;
     const end = rect.x + rect.width - 2;
     const bottom = rect.y + rect.height - 1;
-    var y = rect.y + 1;
-    try labelAt(desired, x, y, end, active_line, text_style);
-    y += 1;
-    const paired = bottom - y < view.bindings.len + 1 and end - x >= 52;
+    var y = rect.y + 2;
+    const extra = sessionDetailsExtraRows(view);
+    const paired = bottom - y < view.bindings.len + 2 + extra and end - x >= 52;
     const rows = if (paired) (view.bindings.len + 1) / 2 else view.bindings.len;
-    if (bottom - y > rows + 1) {
+    const reserved = rows + 1 + extra;
+    if (bottom - y > reserved) {
+        try labelAt(desired, x, y, end, active_line, text_style);
+        y += 1;
+    }
+    if (bottom - y > reserved) {
         try labelAt(desired, x, y, end, count_line, text_style);
         y += 1;
     }
-    if (bottom - y > rows + 1) y += 1;
+    if (bottom - y > reserved) y += 1;
     var header: [48]u8 = undefined;
     const title = try std.fmt.bufPrint(&header, "Bindings   prefix: {s}", .{view.prefix});
     try labelAt(desired, x, y, end, title, heading_style);
@@ -440,7 +505,8 @@ fn composeSessionDetails(view: SessionDetailsView, desired: *frame.Frame, theme:
         try labelAt(desired, left + key_width + 2, row, left + column_width, binding.label, text_style);
     }
     y = @min(y + rows, bottom);
-    for ([_]?[]const u8{ diagnostics_line, pane_title_line, status_line, memory_line }) |maybe_line| {
+    if (extra != 0 and bottom - y > 1) y += 1;
+    for ([_]?[]const u8{ memory_line, diagnostics_line, pane_title_line, status_line }) |maybe_line| {
         if (y == bottom) break;
         const line = maybe_line orelse continue;
         try labelAt(desired, x, y, end, line, text_style);
@@ -471,30 +537,33 @@ fn formatDiagnostics(view: DiagnosticsView, buffer: []u8) ![]const u8 {
 
 fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !void {
     const rect = pickerRect(view, desired) orelse return;
-    try panel(rect, " Switch window ", desired, theme);
+    try panel(rect, null, desired, theme);
     const x = rect.x + 2;
     const end = rect.x + rect.width - 2;
     const normal = frame.Style{ .foreground = theme.foreground, .background = theme.background };
     const accent = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
-    try textAt(desired, x, rect.y + 1, "/", accent);
+    const query_y = rect.y + 1;
+    const first_item_y = query_y + 1;
+    const hints_y = rect.y + rect.height - 2;
+    try textAt(desired, x, query_y, ">", accent);
     const query = view.query[view.query.len -| (end - x - 3)..];
-    try labelAt(desired, x + 2, rect.y + 1, end, query, normal);
-    desired.setBlank(x + 2 + query.len, rect.y + 1, .{ .inverse = true, .foreground = theme.accent, .background = theme.background });
-    try hintRow(desired, x, rect.y + rect.height - 2, end, view.bindings, normal);
-    if (view.items.len == 0) return labelAt(desired, x, rect.y + 2, end, "No matching windows", normal);
+    try labelAt(desired, x + 2, query_y, end, query, normal);
+    desired.setBlank(x + 2 + query.len, query_y, .{ .inverse = true, .foreground = theme.accent, .background = theme.background });
+    try hintRow(desired, x, hints_y, end, view.bindings, normal);
+    if (view.items.len == 0) return labelAt(desired, x, first_item_y, end, "No matching windows", normal);
 
-    const visible = rect.height - 4;
+    const visible = hints_y - first_item_y;
     const selected = for (view.items, 0..) |item, i| {
         if (item.selected) break i;
     } else 0;
     const first = @min(selected -| (visible / 2), view.items.len -| visible);
     for (view.items[first..][0..@min(view.items.len, visible)], 0..) |item, index| {
-        const y = rect.y + 2 + index;
+        const y = first_item_y + index;
         var style = normal;
         if (item.selected) {
             style.inverse = true;
             style.bold = true;
-            for (x - 1..end + 1) |column| desired.setBlank(column, y, style);
+            for (x..end) |column| desired.setBlank(column, y, style);
             try textAt(desired, x, y, "›", style);
         }
         try textAt(desired, x + 1, y, activityGlyph(item.activity), style);
@@ -502,11 +571,6 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
         const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ item.id, item.name });
         try labelAt(desired, x + 2, y, end, value, style);
     }
-}
-
-fn paintModalSurface(rect: frame.Rect, desired: *frame.Frame, theme: ModalTheme) void {
-    const style = frame.Style{ .background = theme.background };
-    for (rect.y..rect.y + rect.height) |y| for (rect.x..rect.x + rect.width) |x| desired.setBlank(x, y, style);
 }
 
 fn textAt(desired: *frame.Frame, x: usize, y: usize, text: []const u8, style: frame.Style) !void {
@@ -668,6 +732,58 @@ test "window sidebar keeps the active row visible and clips to its own rectangle
     try std.testing.expectEqualStrings("x", target.grapheme(target.cell(8, 1).*, 1));
 }
 
+test "modals share the same padded footprint marked by dim corners" {
+    const labels = [_]PaneLabel{.{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 80, .height = 24 }, .focused = true }};
+    for ([_]usize{ 80, 36 }, [_]usize{ 43, 34 }) |columns, expected_width| {
+        var target = try frame.Frame.init(std.testing.allocator, columns, 24);
+        defer target.deinit();
+        var damage = try frame.Damage.init(std.testing.allocator, target.height);
+        defer damage.deinit();
+        const height = 14;
+        const size: ModalSize = .{ .width = modalWidth(43, columns), .height = height };
+        const map = pane_label.Map.init(&labels, size.width, height).?;
+        const overlays = [_]Overlay{
+            .{ .pane_labels = .{ .items = &labels, .map = map, .height = size.height } },
+            .{ .picker = .{ .size = size, .items = &.{}, .query = "" } },
+            .{ .session_details = .{ .size = size, .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1 } },
+        };
+        for (overlays) |overlay| {
+            damage.clear();
+            overlay.markDamage(&target, &damage);
+            const background: frame.Color = .{ .indexed = 235 };
+            try overlay.compose(&target, .{ .background = background });
+            const y = (target.height - height) / 2;
+            const bottom = y + height - 1;
+            try std.testing.expectEqual(y, std.mem.indexOfScalar(u8, damage.rows, 1).?);
+            try std.testing.expectEqual(@as(u8, 1), damage.rows[bottom]);
+            try std.testing.expectEqual(@as(u8, 0), damage.rows[bottom + 1]);
+            const left = (columns - expected_width) / 2;
+            const right = left + expected_width - 1;
+            for ([_]usize{ y, bottom }, [_][]const u8{ "┌", "└" }, [_][]const u8{ "┐", "┘" }) |row, left_mark, right_mark| {
+                for (left..right + 1) |x| try std.testing.expectEqual(background, target.cell(x, row).style.background);
+                for ([_]usize{ left, right }, [_][]const u8{ left_mark, right_mark }) |x, mark| {
+                    const cell = target.cell(x, row).*;
+                    try std.testing.expectEqualStrings(mark, target.grapheme(cell, row));
+                    try std.testing.expect(cell.style.dim);
+                }
+                for (left + 1..right) |x| try std.testing.expectEqualStrings("", target.grapheme(target.cell(x, row).*, row));
+                try std.testing.expectEqual(frame.Color.default, target.cell(left - 1, row).style.background);
+                try std.testing.expectEqual(frame.Color.default, target.cell(right + 1, row).style.background);
+            }
+            for (y + 1..bottom) |row| {
+                for ([_]usize{ left, left + 1, right - 1, right }) |x| try std.testing.expectEqualStrings("", target.grapheme(target.cell(x, row).*, row));
+            }
+            if (overlay == .pane_labels) {
+                const map_x = left + (expected_width - map.columns.span - 1) / 2;
+                const map_y = y + (height - map.rows.span - 1) / 2;
+                try std.testing.expectEqualStrings("┌", target.grapheme(target.cell(map_x, map_y).*, map_y));
+            } else {
+                try std.testing.expectEqualStrings(if (overlay == .picker) ">" else "S", target.grapheme(target.cell(left + 2, y + 1).*, y + 1));
+            }
+        }
+    }
+}
+
 test "picker follows selection, clips long queries and shows configured hints" {
     var target = try frame.Frame.init(std.testing.allocator, 40, 6);
     defer target.deinit();
@@ -675,23 +791,26 @@ test "picker follows selection, clips long queries and shows configured hints" {
     const query: [512]u8 = @splat('x');
     items[9].selected = true;
     items[9].activity = .blocked;
-    const view = PickerView{ .items = &items, .query = &query, .bindings = &.{.{ .keys = "z", .label = "select" }} };
+    const view = PickerView{ .size = .{ .width = modalWidth(63, target.width) }, .items = &items, .query = &query, .bindings = &.{.{ .keys = "z", .label = "select" }} };
     try composePicker(view, &target, .{});
     try std.testing.expectEqualStrings("›", target.grapheme(target.cell(3, 3).*, 3));
     try std.testing.expectEqualStrings("!", target.grapheme(target.cell(4, 3).*, 3));
-    try std.testing.expect(target.cell(37, 3).style.inverse);
+    try std.testing.expect(target.cell(36, 3).style.inverse);
+    try std.testing.expect(!target.cell(37, 3).style.inverse);
+    try std.testing.expect(!target.cell(2, 3).style.inverse);
     try std.testing.expect(!target.cell(37, 2).style.inverse);
     try std.testing.expectEqualStrings("z", target.grapheme(target.cell(3, 4).*, 4));
     try std.testing.expect(target.cell(3, 4).style.bold);
     try std.testing.expect((Overlay{ .picker = view }).hidesCursor());
-    try composePicker(.{ .query = "xyz", .items = &.{} }, &target, .{});
+    try composePicker(.{ .size = view.size, .query = "xyz", .items = &.{} }, &target, .{});
+    try std.testing.expectEqualStrings(">", target.grapheme(target.cell(3, 1).*, 1));
     try std.testing.expectEqualStrings("N", target.grapheme(target.cell(3, 2).*, 2));
 }
 
 test "session details keep the last binding above diagnostics, even on short screens" {
     var bindings: [7]BindingHint = @splat(.{ .keys = "a", .label = "action" });
     bindings[6] = .{ .keys = "Z", .label = "snapshot" };
-    const view = SessionDetailsView{ .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1, .prefix = "ctrl-b", .bindings = &bindings, .terminal_memory_bytes = 1024, .pane_title = "editor", .program_status = "running" };
+    const view = SessionDetailsView{ .size = .{ .width = 63 }, .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1, .prefix = "ctrl-b", .bindings = &bindings, .terminal_memory_bytes = 1024, .pane_title = "editor", .program_status = "running" };
     for ([_]usize{ 8, 11, 24 }) |height| {
         var target = try frame.Frame.init(std.testing.allocator, 80, height);
         defer target.deinit();
@@ -704,11 +823,42 @@ test "session details keep the last binding above diagnostics, even on short scr
     }
 }
 
+test "session details leave a blank row between bindings and terminal memory" {
+    var target = try frame.Frame.init(std.testing.allocator, 80, 24);
+    defer target.deinit();
+    const bindings: [9]BindingHint = @splat(.{ .keys = "Z", .label = "action" });
+    const view: SessionDetailsView = .{
+        .size = .{ .width = 63, .height = 13 },
+        .active_window = 0,
+        .active_name = "main",
+        .window_count = 1,
+        .pane_count = 1,
+        .bindings = &bindings,
+        .terminal_memory_bytes = 1024,
+    };
+    try composeSessionDetails(view, &target, .{});
+    var last_binding_row: usize = 0;
+    for (target.cells, 0..) |cell, i| {
+        const row = i / target.width;
+        if (cell.style.bold and std.mem.eql(u8, target.grapheme(cell, row), "Z")) last_binding_row = row;
+    }
+    try std.testing.expect(last_binding_row != 0);
+    const gap = last_binding_row + 1;
+    for (0..target.width) |x| {
+        try std.testing.expectEqualStrings("", target.grapheme(target.cell(x, gap).*, gap));
+    }
+    const x = (target.width - view.size.width) / 2 + 2;
+    const memory = gap + 1;
+    for ("Terminal memory", 0..) |byte, i| {
+        try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x + i, memory).*, memory));
+    }
+}
+
 test "picker leaves frames smaller than its minimum untouched" {
     var desired = try frame.Frame.init(std.testing.allocator, 11, 5);
     defer desired.deinit();
     try desired.set(0, 0, "x", .text, .{});
-    try composePicker(.{ .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired, .{});
+    try composePicker(.{ .size = .{ .width = modalWidth(63, desired.width) }, .query = "main", .items = &.{.{ .id = 1, .name = "main", .selected = true }} }, &desired, .{});
     try std.testing.expectEqualStrings("x", desired.grapheme(desired.cell(0, 0).*, 0));
     try std.testing.expectEqual(@as(usize, 1), desired.grapheme_rows[0].items.len);
 }
@@ -723,6 +873,6 @@ test "session details omit diagnostics until a failure is recorded" {
         "Failures: handshake 1 (Refused), pane input 3 (WouldBlock)",
         try formatDiagnostics(.{ .handshake_failures = 1, .handshake_error = error.Refused, .pane_input_failures = 3, .pane_input_error = error.WouldBlock }, &buffer),
     );
-    const view = SessionDetailsView{ .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1 };
+    const view = SessionDetailsView{ .size = .{ .width = 63 }, .active_window = 0, .active_name = "main", .window_count = 1, .pane_count = 1 };
     try std.testing.expect(view.diagnostics == null);
 }

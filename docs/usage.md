@@ -65,7 +65,7 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 | `w` / `t` | Open the picker / toggle the sidebar. |
 | `?` | Show session details and key hints. |
 | `S` | Save a session snapshot. |
-| `q` | Show temporary pane labels; type a label to focus that pane. |
+| `q` | Open the pane map; type a pane key to jump, or press `q` or Esc to close. |
 | `v` / `s` | Split the pane top/bottom / left/right. |
 | `z` | Zoom the focused pane to fill the terminal; press again to restore the splits and sidebar. |
 | `h` / `j` / `k` / `l` | Focus the nearest pane left / down / up / right. |
@@ -132,10 +132,20 @@ Use `yam config list` to print your config. Start a new session to use changes.
 - `terminal-title-format` accepts `#{session_name}`, `#{window_index}`, and
   `#{window_name}`. Both format settings take up to 128 bytes of plain text with
   substitutions. Invalid formats leave the last valid setting in effect.
+- `modal-width` and `modal-height` size the pane map, window picker, and
+  session details. Use columns for width (20–256), rows for height (8–256),
+  or a percentage of the corresponding terminal dimension (1%–100%). For
+  example, `modal-width = 60%` and `modal-height = 14`. Percentages respect
+  the minimum size when space allows, and both dimensions are capped to fit
+  the terminal. The shared default is 63 columns by 13 rows. Set
+  `modal-height = auto` to let each modal fit its own content instead.
+  Dim corner marks show the footprint without drawing a full border.
 - `pane-resize-step` sets the keyboard resize increment (default 5, range 1–256).
-- `pane-label-position` places the `prefix` + `q` keycaps at `center` (default),
-  `top-left`, `top-right`, `bottom-left`, or `bottom-right` in each pane.
-  Keycaps are 5×3 reverse-video tiles; padding shrinks to fit small panes.
+- `prefix` + `q` shows a compact map of the current splits, with brackets
+  around the focused pane's key. There is no timeout. If the map won't fit,
+  yam falls back to a keycap in each pane. `pane-label-position` places those
+  fallback keycaps at `center` (default), `top-left`, `top-right`,
+  `bottom-left`, or `bottom-right`.
 
 The default file also shows theme colors, `bind-*` overrides, and sample
 `bind-spawn-pane` entries for launching a command in a split.
