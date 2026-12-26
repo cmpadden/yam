@@ -1,5 +1,6 @@
 const std = @import("std");
 const journal = @import("journal.zig");
+const layout = @import("layout.zig");
 const paste_history = @import("paste_history.zig");
 const window_mod = @import("window.zig");
 
@@ -89,6 +90,17 @@ pub const Session = struct {
         window.tree.deinit();
         window.tree = candidate;
         return true;
+    }
+
+    pub fn applyLayout(self: *Session, preset: layout.Preset, bounds: layout.Rect) !void {
+        const window = self.active();
+        var candidate = try preset.arrange(&window.tree, self.allocator);
+        errdefer candidate.deinit();
+        if (!candidate.fits(bounds)) return error.TerminalTooSmall;
+        try self.record(.window_layout_changed, .{ .window = self.active_window }, .{ .layout_preset = preset });
+        window.tree.deinit();
+        window.tree = candidate;
+        window.zoomed = false;
     }
 
     pub fn availableWindow(self: *const Session) !WindowId {
@@ -305,6 +317,20 @@ test "cross-window pane focus commits both choices together and rolls back on fa
     try std.testing.expectError(error.JournalNeedsRecovery, session.focusPane(second, 0));
     try std.testing.expectEqual(first, session.active_window);
     try std.testing.expectEqual(@as(u32, 1), session.windows[second].?.focused_pane.?);
+}
+
+test "layout picker rejects a layout that cannot fit without changing the live tree" {
+    var session = try Session.init(std.testing.allocator);
+    defer session.deinit();
+    _ = try session.createWindow("work");
+    _ = try session.active().splitFocused(.vertical);
+    const count = session.journal.events.items.len;
+    try std.testing.expectError(error.TerminalTooSmall, session.applyLayout(.columns, .{ .x = 0, .y = 0, .width = 2, .height = 24 }));
+    try std.testing.expectEqual(count, session.journal.events.items.len);
+    try std.testing.expectEqual(layout.SplitDirection.vertical, session.active().tree.nodes.items[session.active().tree.root.?].split.direction);
+    try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
+    try std.testing.expectError(error.JournalNeedsRecovery, session.applyLayout(.columns, .{ .x = 0, .y = 0, .width = 80, .height = 24 }));
+    try std.testing.expectEqual(layout.SplitDirection.vertical, session.active().tree.nodes.items[session.active().tree.root.?].split.direction);
 }
 
 test "session preserves creation order when a window slot is reused" {

@@ -41,6 +41,13 @@ pub fn apply(context: *anyopaque, events: []const codec.Event) !void {
             @memset(&window.name, 0);
             @memcpy(window.name[0..name.length], name.bytes[0..name.length]);
         },
+        .window_layout_changed => {
+            const window = try windowFor(session, event.target.window orelse return error.InvalidMuxEvent);
+            const candidate = try event.detail.layout_preset.arrange(&window.tree, session.allocator);
+            window.tree.deinit();
+            window.tree = candidate;
+            window.zoomed = false;
+        },
         .pane_focused => {
             const window = try windowFor(session, event.target.window orelse return error.InvalidMuxEvent);
             const pane = event.target.pane orelse return error.InvalidMuxEvent;

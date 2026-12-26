@@ -56,6 +56,7 @@ with fresh shells.
 | `Ctrl-a` then `h` / `j` / `k` / `l` | Focus a pane left / down / up / right. |
 | `Ctrl-a [` | Enter copy mode. |
 | `Ctrl-a =` | Open paste history. |
+| `Ctrl-a Space` | Preview and choose a pane layout. |
 | `Ctrl-a ?` | Show session details and key hints. |
 
 ## Configuration

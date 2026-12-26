@@ -182,9 +182,12 @@ pub const PickerView = struct {
     size: ModalSize,
     query: ?[]const u8 = null,
     title: []const u8 = "",
+    status: ?[]const u8 = null,
     empty: []const u8 = "No matching windows",
     items: []const PickerItem,
     bindings: []const BindingHint = &.{},
+    /// Null for pickers without a preview column; empty if no map is available.
+    preview: ?[]const PaneLabel = null,
 };
 pub const PaneLabel = pane_label.Label;
 pub const PaneLabelView = struct {
@@ -367,6 +370,10 @@ fn composePaneLabels(view: PaneLabelView, desired: *frame.Frame, theme: ModalThe
 fn composePaneMap(view: PaneLabelView, map: pane_label.Map, desired: *frame.Frame, theme: ModalTheme) !void {
     const rect = centeredModal(desired, map.panel_width, view.height orelse map.panelHeight());
     try panel(rect, null, desired, theme);
+    try drawPaneMap(view.items, map, rect, desired, theme);
+}
+
+fn drawPaneMap(items: []const PaneLabel, map: pane_label.Map, rect: frame.Rect, desired: *frame.Frame, theme: ModalTheme) !void {
     const normal: frame.Style = .{ .foreground = theme.foreground, .background = theme.background };
     const accent: frame.Style = .{ .foreground = theme.accent, .background = theme.background, .bold = true };
     const wall: frame.Style = .{ .foreground = theme.border, .background = theme.background };
@@ -381,7 +388,7 @@ fn composePaneMap(view: PaneLabelView, map: pane_label.Map, desired: *frame.Fram
     const west = 8;
     const glyphs = [16][]const u8{ "", "│", "─", "└", "│", "│", "┌", "├", "─", "┘", "─", "┴", "┐", "┤", "┬", "┼" };
     var wires = std.mem.zeroes([pane_label.Map.max_height][pane_label.Map.max_width]u4);
-    for (view.items) |item| {
+    for (items) |item| {
         const room = map.room(item.rect);
         const right = room.x + room.width - 1;
         const bottom = room.y + room.height - 1;
@@ -420,9 +427,19 @@ fn centeredModal(desired: *const frame.Frame, width: usize, height: usize) frame
     return .{ .x = (desired.width - width) / 2, .y = (desired.height - height) / 2, .width = width, .height = height };
 }
 
+const picker_list_width = 18;
+const picker_preview_offset = 2 + picker_list_width + 2;
+
+fn pickerPreviewWidth(view: PickerView) ?usize {
+    const width = view.size.width -| (picker_preview_offset + 2);
+    return if (view.preview != null and width >= 18) width else null;
+}
+
 fn pickerRect(view: PickerView, desired: *const frame.Frame) ?frame.Rect {
     if (view.size.width < 10 or desired.height < 5) return null;
-    const height = view.size.height orelse @min(desired.height, @max(@as(usize, 1), view.items.len) + 4);
+    const preview_rows: usize = if (pickerPreviewWidth(view) != null and view.items.len != 0) 9 else 0;
+    const header_rows: usize = if (view.query != null or view.title.len != 0) 1 else 0;
+    const height = view.size.height orelse @min(desired.height, @max(1, view.items.len, preview_rows) + 3 + header_rows);
     return centeredModal(desired, view.size.width, height);
 }
 
@@ -550,20 +567,33 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
     const normal = frame.Style{ .foreground = theme.foreground, .background = theme.background };
     const accent = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
     const query_y = rect.y + 1;
-    const first_item_y = query_y + 1;
+    const first_item_y = query_y + @intFromBool(view.query != null or view.title.len != 0);
     const hints_y = rect.y + rect.height - 2;
     if (view.query) |text| {
         try textAt(desired, x, query_y, ">", accent);
         const query = text[text.len -| (end - x - 3)..];
         try labelAt(desired, x + 2, query_y, end, query, normal);
         desired.setBlank(x + 2 + query.len, query_y, .{ .inverse = true, .foreground = theme.accent, .background = theme.background });
-    } else {
+    } else if (view.title.len != 0) {
         try labelAt(desired, x, query_y, end, view.title, accent);
     }
-    try hintRow(desired, x, hints_y, end, view.bindings, normal);
+    if (view.status) |status| {
+        try labelAt(desired, x, hints_y, end, status, accent);
+    } else {
+        try hintRow(desired, x, hints_y, end, view.bindings, normal);
+    }
     if (view.items.len == 0) return labelAt(desired, x, first_item_y, end, view.empty, normal);
 
     const visible = hints_y - first_item_y;
+    const preview_width = pickerPreviewWidth(view);
+    const list_end = if (preview_width != null) x + picker_list_width else end;
+    if (preview_width) |width| {
+        const labels = view.preview.?;
+        // Map's height includes four rows of padding that the outer picker owns.
+        if (pane_label.Map.init(labels, width, visible + 4)) |map| {
+            try drawPaneMap(labels, map, .{ .x = rect.x + picker_preview_offset, .y = first_item_y, .width = width, .height = visible }, desired, theme);
+        }
+    }
     const selected = for (view.items, 0..) |item, i| {
         if (item.selected) break i;
     } else 0;
@@ -574,16 +604,16 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
         if (item.selected) {
             style.inverse = true;
             style.bold = true;
-            for (x..end) |column| desired.setBlank(column, y, style);
+            for (x..list_end) |column| desired.setBlank(column, y, style);
             try textAt(desired, x, y, "›", style);
         }
         if (item.id) |id| {
             try textAt(desired, x + 1, y, activityGlyph(item.activity), style);
             var line: [window_mod.NameMax + 8]u8 = undefined;
             const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ id, item.name });
-            try labelAt(desired, x + 2, y, end, value, style);
+            try labelAt(desired, x + 2, y, list_end, value, style);
         } else {
-            try labelAt(desired, x + 2, y, end, item.name, style);
+            try labelAt(desired, x + 2, y, list_end, item.name, style);
         }
     }
 }
@@ -866,6 +896,41 @@ test "session details leave a blank row between bindings and terminal memory" {
     const memory = gap + 1;
     for ("Terminal memory", 0..) |byte, i| {
         try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x + i, memory).*, memory));
+    }
+}
+
+test "layout picker keeps every preset on the left and the preview to its right" {
+    var target = try frame.Frame.init(std.testing.allocator, 65, 13);
+    defer target.deinit();
+    const labels = [_]PaneLabel{
+        .{ .key = '0', .rect = .{ .x = 0, .y = 0, .width = 39, .height = 24 }, .focused = false },
+        .{ .key = '1', .rect = .{ .x = 40, .y = 0, .width = 40, .height = 24 }, .focused = true },
+    };
+    var items: [layout.Preset.all.len]PickerItem = undefined;
+    for (layout.Preset.all, 0..) |preset, i| items[i] = .{ .name = preset.label(), .selected = i == items.len - 1 };
+    var view: PickerView = .{
+        .size = .{ .width = 63, .height = 13 },
+        .items = &items,
+        .bindings = &.{.{ .keys = "enter", .label = "select" }},
+        .preview = &labels,
+    };
+    for ([_]usize{ 63, 35 }) |width| {
+        view.size.width = width;
+        try composePicker(view, &target, .{});
+        const x = (target.width - width) / 2 + 2;
+        try std.testing.expectEqualStrings("E", target.grapheme(target.cell(x + 2, 1).*, 1));
+        const last = 1 + items.len - 1;
+        try std.testing.expectEqualStrings("›", target.grapheme(target.cell(x, last).*, last));
+        try std.testing.expectEqualStrings("e", target.grapheme(target.cell(x, 11).*, 11));
+        var focused_key = false;
+        for (1..11) |y| for (x..x + width - 4) |col| {
+            const cell = target.cell(col, y).*;
+            if (cell.style.bold and std.mem.eql(u8, "1", target.grapheme(cell, y))) {
+                try std.testing.expect(col >= x + picker_list_width + 2);
+                focused_key = true;
+            }
+        };
+        try std.testing.expectEqual(width == 63, focused_key);
     }
 }
 

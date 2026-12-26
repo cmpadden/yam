@@ -66,6 +66,7 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 | `?` | Show session details and key hints. |
 | `S` | Save a session snapshot. |
 | `q` | Open the pane map; type a pane key to jump, or press `q` or Esc to close. |
+| `Space` | Preview and choose a layout for the current window. |
 | `v` / `s` | Split the pane top/bottom / left/right. |
 | `z` | Zoom the focused pane to fill the terminal; press again to restore the splits and sidebar. |
 | `h` / `j` / `k` / `l` | Focus the nearest pane left / down / up / right. |
@@ -126,6 +127,15 @@ selection, Return to select, or Escape / `q` to close.
 The history includes copy-mode yanks and application clipboard writes accepted
 by yam, not text pasted from your system clipboard. Entries are limited to
 1 MiB each and stay in memory for the life of the session daemon.
+
+### Layout picker
+
+`Ctrl-a Space` opens a picker for even columns, even rows, main left, main top,
+tiled, and Fibonacci layouts. Fibonacci alternates golden-ratio splits in the
+remaining space. Use `Ctrl-n` / `Ctrl-p` to move, Return to apply, or Escape /
+`q` to close without changing the window. The preview sits to the right of
+the list when there's room. Applying a layout ends zoom but keeps the current
+pane focus and all running processes.
 
 ## Configuration
 

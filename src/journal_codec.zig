@@ -110,13 +110,14 @@ pub const Kind = enum {
     pane_process_exited,
     session_deleted,
     request_recorded,
+    window_layout_changed,
 };
 
 /// Mux facts affect recoverable workspace state. Input/attachment bookkeeping
 /// is intentionally buffered: terminal bytes and process effects are not replay.
 pub fn changesMuxState(kind: Kind) bool {
     return switch (kind) {
-        .session_created, .session_named, .session_deleted, .window_created, .window_closed, .window_selected, .window_renamed, .pane_split, .pane_closed, .pane_focused, .pane_resized, .pane_process_exited, .request_recorded => true,
+        .session_created, .session_named, .session_deleted, .window_created, .window_closed, .window_selected, .window_renamed, .pane_split, .pane_closed, .pane_focused, .pane_resized, .pane_process_exited, .request_recorded, .window_layout_changed => true,
         .client_attached, .client_detached, .resized, .pane_input_accepted, .pane_scrolled => false,
     };
 }
@@ -146,6 +147,7 @@ pub const Event = struct {
         resize: struct { columns: u16, rows: u16 },
         window_name: Name,
         split: SplitDirection,
+        layout_preset: @import("layout.zig").Preset,
         scroll_offset: u64,
         bytes: usize,
         pub const SplitDirection = enum { horizontal, vertical };
@@ -169,6 +171,7 @@ pub fn formatDetail(detail: Event.Detail, destination: []u8) ![]const u8 {
         .resize => |v| std.fmt.bufPrint(destination, "resize:{d}x{d}", .{ v.columns, v.rows }),
         .window_name => |v| std.fmt.bufPrint(destination, "name:{s}", .{v.bytes[0..v.length]}),
         .split => |v| std.fmt.bufPrint(destination, "split:{s}", .{@tagName(v)}),
+        .layout_preset => |v| std.fmt.bufPrint(destination, "layout:{s}", .{@tagName(v)}),
         .scroll_offset => |v| std.fmt.bufPrint(destination, "scroll:{d}", .{v}),
         .bytes => |v| std.fmt.bufPrint(destination, "bytes:{d}", .{v}),
     };
@@ -229,6 +232,7 @@ fn parseDetail(text: []const u8) !Event.Detail {
         return .{ .window_name = .fromSlice(value) };
     }
     if (std.mem.eql(u8, tag, "split")) return .{ .split = std.meta.stringToEnum(Event.Detail.SplitDirection, value) orelse return error.InvalidJournal };
+    if (std.mem.eql(u8, tag, "layout")) return .{ .layout_preset = std.meta.stringToEnum(@import("layout.zig").Preset, value) orelse return error.InvalidJournal };
     if (std.mem.eql(u8, tag, "scroll")) return .{ .scroll_offset = try integer(u64, value) };
     if (std.mem.eql(u8, tag, "bytes")) return .{ .bytes = try integer(usize, value) };
     if (std.mem.eql(u8, tag, "resize")) {
@@ -241,7 +245,7 @@ const TargetShape = enum { session, window, pane };
 fn targetShape(kind: Kind) TargetShape {
     return switch (kind) {
         .session_created, .session_named, .session_deleted, .request_recorded, .client_attached, .client_detached, .resized => .session,
-        .window_created, .window_closed, .window_selected, .window_renamed => .window,
+        .window_created, .window_closed, .window_selected, .window_renamed, .window_layout_changed => .window,
         .pane_split, .pane_closed, .pane_focused, .pane_resized, .pane_input_accepted, .pane_scrolled, .pane_process_exited => .pane,
     };
 }
@@ -255,6 +259,7 @@ fn validate(event: Event) !void {
         .window => if (event.target.window == null or event.target.pane != null) return error.InvalidJournal,
         .pane => if (event.target.window == null or event.target.pane == null) return error.InvalidJournal,
     }
+    if (event.kind == .window_layout_changed and event.schema < 3) return error.InvalidJournal;
     if (event.split_source != null and event.kind != .pane_split) return error.InvalidJournal;
     if (event.geometry) |g| {
         if (event.kind != .pane_resized or g.count == 0 or g.count > g.ratios.len) return error.InvalidJournal;
@@ -265,6 +270,7 @@ fn validate(event: Event) !void {
         .resized => .resize,
         .session_named, .window_created, .window_renamed => .window_name,
         .pane_split => .split,
+        .window_layout_changed => .layout_preset,
         .pane_input_accepted => .bytes,
         .pane_scrolled => .scroll_offset,
         else => .none,
@@ -314,9 +320,10 @@ test "JSONL rejects empty unknown duplicate and malformed transaction fields" {
     try std.testing.expectError(error.UnsupportedJournalSchema, decodeTransaction("{\"schema\":4,\"first_sequence\":1,\"events\":[]}\n"));
 }
 
-test "codec round trips all event kinds and both schema versions" {
+test "legacy codec round trips historical event kinds in both schema versions" {
     var buffer: [max_record_bytes]u8 = undefined;
-    inline for (std.meta.tags(Kind)) |kind| {
+    for (std.meta.tags(Kind)) |kind| {
+        if (kind == .window_layout_changed) continue;
         const detail: Event.Detail = switch (kind) {
             .resized => .{ .resize = .{ .columns = 80, .rows = 24 } },
             .session_named, .window_created, .window_renamed => .{ .window_name = .fromSlice("work") },

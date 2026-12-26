@@ -5,6 +5,7 @@ const window_mod = @import("window.zig");
 pub const PickerMode = union(enum) {
     windows: Picker,
     pastes: ?usize,
+    layouts: usize,
 
     pub fn deinit(self: *PickerMode) void {
         if (self.* == .windows) self.windows.deinit();

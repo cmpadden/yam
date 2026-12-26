@@ -24,6 +24,97 @@ pub const Rect = struct {
 pub const SplitDirection = enum { vertical, horizontal };
 pub const ResizeDirection = enum { left, right, up, down };
 
+/// These tags and their transformations are part of journal replay. New
+/// arrangements can add tags; existing tags must retain their meaning.
+pub const Preset = enum {
+    columns,
+    rows,
+    main_left,
+    main_top,
+    tiled,
+    fibonacci,
+
+    pub const all = std.enums.values(Preset);
+
+    pub fn label(self: Preset) []const u8 {
+        return switch (self) {
+            .columns => "Even columns",
+            .rows => "Even rows",
+            .main_left => "Main left",
+            .main_top => "Main top",
+            .tiled => "Tiled",
+            .fibonacci => "Fibonacci",
+        };
+    }
+
+    pub fn arrange(self: Preset, source: *const Tree, allocator: std.mem.Allocator) !Tree {
+        var ids: [(max_nodes + 1) / 2]PaneId = undefined;
+        const panes = source.panesInLayoutOrder(&ids);
+        if (panes.len < 2) return error.NotEnoughPanes;
+        var result = Tree.init(allocator);
+        errdefer result.deinit();
+        result.next_pane_id = source.next_pane_id;
+        try result.nodes.ensureTotalCapacityPrecise(allocator, panes.len * 2 - 1);
+        result.root = switch (self) {
+            .columns => strip(&result, panes, .horizontal),
+            .rows => strip(&result, panes, .vertical),
+            .main_left, .main_top => blk: {
+                const direction: SplitDirection = if (self == .main_left) .horizontal else .vertical;
+                const first = leaf(&result, panes[0]);
+                const second = strip(&result, panes[1..], if (direction == .horizontal) .vertical else .horizontal);
+                break :blk branch(&result, direction, 600, first, second);
+            },
+            .tiled => blk: {
+                var width: usize = 1;
+                while (width * width < panes.len) width += 1;
+                const height = (panes.len + width - 1) / width;
+                break :blk tiles(&result, panes, width, height);
+            },
+            .fibonacci => fibonacciDwindle(&result, panes, .horizontal),
+        };
+        return result;
+    }
+
+    fn leaf(tree: *Tree, id: PaneId) NodeId {
+        tree.nodes.appendAssumeCapacity(.{ .pane = id });
+        return @intCast(tree.nodes.items.len - 1);
+    }
+
+    fn branch(tree: *Tree, direction: SplitDirection, ratio: u16, first: NodeId, second: NodeId) NodeId {
+        tree.nodes.appendAssumeCapacity(.{ .split = .{ .direction = direction, .first_per_mille = ratio, .first = first, .second = second } });
+        return @intCast(tree.nodes.items.len - 1);
+    }
+
+    fn share(first: usize, total: usize) u16 {
+        return @intCast((1000 * first + total / 2) / total);
+    }
+
+    fn strip(tree: *Tree, panes: []const PaneId, direction: SplitDirection) NodeId {
+        if (panes.len == 1) return leaf(tree, panes[0]);
+        const middle = panes.len / 2;
+        const first = strip(tree, panes[0..middle], direction);
+        const second = strip(tree, panes[middle..], direction);
+        return branch(tree, direction, share(middle, panes.len), first, second);
+    }
+
+    /// Carve the next pane from the remaining space in alternating axes.
+    /// Keeping the remainder second preserves pane order on repeated applies.
+    fn fibonacciDwindle(tree: *Tree, panes: []const PaneId, direction: SplitDirection) NodeId {
+        const first = leaf(tree, panes[0]);
+        if (panes.len == 1) return first;
+        const second = fibonacciDwindle(tree, panes[1..], if (direction == .horizontal) .vertical else .horizontal);
+        return branch(tree, direction, 618, first, second);
+    }
+
+    fn tiles(tree: *Tree, panes: []const PaneId, width: usize, rows: usize) NodeId {
+        if (rows == 1) return strip(tree, panes, .horizontal);
+        const middle = rows / 2;
+        const first = tiles(tree, panes[0 .. middle * width], width, middle);
+        const second = tiles(tree, panes[middle * width ..], width, rows - middle);
+        return branch(tree, .vertical, share(middle, rows), first, second);
+    }
+};
+
 test "repeated split and close compacts historical nodes without reusing pane identities" {
     var tree = Tree.init(std.testing.allocator);
     defer tree.deinit();
@@ -406,6 +497,48 @@ pub const Tree = struct {
         }
     }
 };
+
+test "Fibonacci layout alternates golden-ratio splits in the remaining space" {
+    var source = Tree.init(std.testing.allocator);
+    defer source.deinit();
+    const first = try source.createInitialPane();
+    for (0..3) |_| _ = try source.splitPane(first, .vertical);
+    var candidate = try Preset.fibonacci.arrange(&source, std.testing.allocator);
+    defer candidate.deinit();
+
+    var node = candidate.root.?;
+    for ([_]SplitDirection{ .horizontal, .vertical, .horizontal }) |direction| {
+        const split = candidate.nodes.items[node].split;
+        try std.testing.expectEqual(direction, split.direction);
+        try std.testing.expectEqual(@as(u16, 618), split.first_per_mille);
+        try std.testing.expect(candidate.nodes.items[split.first] == .pane);
+        node = split.second;
+    }
+    try std.testing.expect(candidate.nodes.items[node] == .pane);
+}
+
+test "layout presets preserve live pane order and the next identity after closure" {
+    var source = Tree.init(std.testing.allocator);
+    defer source.deinit();
+    const first = try source.createInitialPane();
+    const closed = try source.splitPane(first, .vertical);
+    for (0..5) |_| _ = try source.splitPane(first, .horizontal);
+    try std.testing.expect(source.removePane(closed));
+    var ids: [6]PaneId = undefined;
+    const expected = source.panesInLayoutOrder(&ids);
+    try std.testing.expectEqual(@as(usize, 6), expected.len);
+    for (Preset.all) |preset| {
+        var candidate = try preset.arrange(&source, std.testing.allocator);
+        defer candidate.deinit();
+        var validation = try candidate.validate(std.testing.allocator);
+        defer validation.deinit(std.testing.allocator);
+        var result: [6]PaneId = undefined;
+        try std.testing.expectEqualSlices(PaneId, expected, candidate.panesInLayoutOrder(&result));
+        try std.testing.expectEqual(source.next_pane_id, candidate.next_pane_id);
+        try std.testing.expect(candidate.fits(.{ .x = 0, .y = 0, .width = 80, .height = 24 }));
+        try std.testing.expect(!candidate.fits(.{ .x = 0, .y = 0, .width = 1, .height = 1 }));
+    }
+}
 
 test "nested splits divide only the focused leaf" {
     var tree = Tree.init(std.testing.allocator);
