@@ -40,28 +40,40 @@ fn run(init: std.process.Init) !void {
         if (args.next() != null) return error.InvalidCommand;
         return printVersion();
     }
-    const command = std.meta.stringToEnum(help.Command, name) orelse return error.InvalidCommand;
+    const command = std.meta.stringToEnum(help.Command, name) orelse return unknownCommand(init, null, name);
     // Only inspect the group position. In particular, `pane split -h` is horizontal.
     var peek = args;
-    if (peek.next()) |arg| {
+    const first = peek.next();
+    if (first) |arg| {
         if (help.isHelp(arg) and peek.next() == null) return printHelp(init, command);
-    }
+    } else if (command.isGroup()) return printHelp(init, command);
+
+    dispatch(init, command, &args) catch |err| {
+        if (err != error.UnknownSubcommand) return err;
+        if (!command.isGroup()) return error.InvalidCommand;
+        return unknownCommand(init, command, first.?);
+    };
+}
+
+fn dispatch(init: std.process.Init, command: help.Command, args: *std.process.Args.Iterator) !void {
     switch (command) {
         .sessions => {
-            if (!equal(args.next(), "list") or args.next() != null) return error.InvalidCommand;
+            const action = args.next() orelse return error.InvalidCommand;
+            if (!std.mem.eql(u8, action, "list")) return error.UnknownSubcommand;
+            if (args.next() != null) return error.InvalidCommand;
             return listSessions(reportMode(init));
         },
-        .session => return sessionCommand(init, &args),
-        .attach => return attachCommand(init, &args),
-        .config => return configCommand(&args),
-        .skills => return skillsCommand(init, &args),
-        .events => return eventsCommand(&args, reportMode(init)),
-        .pane => return paneCommand(&args, init.minimal.environ, null),
+        .session => return sessionCommand(init, args),
+        .attach => return attachCommand(init, args),
+        .config => return configCommand(args),
+        .skills => return skillsCommand(init, args),
+        .events => return eventsCommand(args, reportMode(init)),
+        .pane => return paneCommand(args, init.minimal.environ, null),
         .whoami => {
             if (!equal(args.next(), "--json") or args.next() != null) return error.InvalidCommand;
             return whoami(init.minimal.environ);
         },
-        .window => return windowCommand(&args, null),
+        .window => return windowCommand(args, null),
         .request => {
             const id_text = args.next() orelse return error.InvalidCommand;
             var id: [16]u8 = undefined;
@@ -70,8 +82,8 @@ fn run(init: std.process.Init) !void {
             const base = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidCommand, 10);
             const retry: @import("request_receipt.zig").Request = .{ .id = id, .base_sequence = base };
             const target = args.next() orelse return error.InvalidCommand;
-            if (std.mem.eql(u8, target, "window")) return windowCommand(&args, retry);
-            if (std.mem.eql(u8, target, "pane")) return paneCommand(&args, init.minimal.environ, retry);
+            if (std.mem.eql(u8, target, "window")) return windowCommand(args, retry);
+            if (std.mem.eql(u8, target, "pane")) return paneCommand(args, init.minimal.environ, retry);
             return error.InvalidCommand;
         },
     }
@@ -90,6 +102,20 @@ fn printHelp(init: std.process.Init, topic: ?help.Command) !void {
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
     try help.render(&stdout.interface, topic, reportMode(init) == .styled);
     try stdout.interface.flush();
+}
+
+fn unknownCommand(init: std.process.Init, topic: ?help.Command, name: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(init.io, &buffer);
+    const out = &stderr.interface;
+    if (topic) |command| {
+        try out.print("yam: unknown subcommand \"{f}\" for \"yam {s}\"\n\n", .{ std.zig.fmtString(name), @tagName(command) });
+    } else {
+        try out.print("yam: unknown command \"{f}\"\n\n", .{std.zig.fmtString(name)});
+    }
+    try help.render(out, topic, false);
+    try out.flush();
+    c._exit(1);
 }
 
 fn printVersion() !void {
@@ -250,10 +276,11 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
         _ = try client.requestControl(paths.socketPath().ptr, request, "");
         return;
     }
+    if (!std.mem.eql(u8, action, "delete")) return error.UnknownSubcommand;
     const text_id = args.next() orelse return error.InvalidCommand;
     if (args.next() != null) return error.InvalidCommand;
     const record = resolveSession(text_id) catch |err| {
-        if (err != error.SessionNotFound or !std.mem.eql(u8, action, "delete")) return err;
+        if (err != error.SessionNotFound) return err;
         // Offline deletion needs no recovery/replay (including full or corrupt
         // history), but must first prove the session has no live owner.
         const id = transport.SessionId.parse(text_id) catch try resolveCheckpoint(text_id);
@@ -265,12 +292,11 @@ fn sessionCommand(init: std.process.Init, args: anytype) !void {
         return;
     };
     const paths = try registry.Paths.init(record.id);
-    if (std.mem.eql(u8, action, "delete")) return client.requestDelete(paths.socketPath().ptr);
-    return error.InvalidCommand;
+    return client.requestDelete(paths.socketPath().ptr);
 }
 
 fn skillsCommand(init: std.process.Init, args: anytype) !void {
-    const action = std.meta.stringToEnum(enum { list, show, install }, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
+    const action = std.meta.stringToEnum(enum { list, show, install }, args.next() orelse return error.InvalidCommand) orelse return error.UnknownSubcommand;
     switch (action) {
         .list, .show => {
             if (args.next() != null) return error.InvalidCommand;
@@ -322,17 +348,17 @@ fn skillDestination(init: std.process.Init, target: agent_skills.Target, project
 }
 
 fn configCommand(args: anytype) !void {
-    const action = args.next() orelse return error.InvalidCommand;
+    const action = std.meta.stringToEnum(enum { init, list }, args.next() orelse return error.InvalidCommand) orelse return error.UnknownSubcommand;
     if (args.next() != null) return error.InvalidCommand;
-    if (std.mem.eql(u8, action, "init")) return config_mod.initialize();
-    if (std.mem.eql(u8, action, "list")) {
-        var bytes: [64 * 1024]u8 = undefined;
-        const content = try config_mod.readCurrent(&bytes);
-        try writeStdout(content);
-        if (content.len == 0 or content[content.len - 1] != '\n') try writeStdout("\n");
-        return;
+    switch (action) {
+        .init => return config_mod.initialize(),
+        .list => {
+            var bytes: [64 * 1024]u8 = undefined;
+            const content = try config_mod.readCurrent(&bytes);
+            try writeStdout(content);
+            if (content.len == 0 or content[content.len - 1] != '\n') try writeStdout("\n");
+        },
     }
-    return error.InvalidCommand;
 }
 
 fn sendMutation(path: [*:0]const u8, request: protocol.Control, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !protocol.ControlResult {
@@ -341,7 +367,7 @@ fn sendMutation(path: [*:0]const u8, request: protocol.Control, payload: []const
 
 fn windowCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !void {
     const action = args.next() orelse return error.InvalidCommand;
-    const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "list")) .window_list else if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.InvalidCommand;
+    const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "list")) .window_list else if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.UnknownSubcommand;
     var argument: ?[]const u8 = null;
     var session_name: ?[]const u8 = null;
     var target_window: ?u16 = null;
@@ -594,7 +620,7 @@ fn paneCommand(args: anytype, environ: std.process.Environ, retry: ?@import("req
         _ = try client.requestControl(paths.socketPath().ptr, request, input);
         return;
     }
-    if (!std.mem.eql(u8, action, "split")) return error.InvalidCommand;
+    if (!std.mem.eql(u8, action, "split")) return error.UnknownSubcommand;
     var direction: ?protocol.Control.Direction = null;
     var session_name: ?[]const u8 = null;
     var window_id: ?u16 = null;

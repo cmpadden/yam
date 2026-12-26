@@ -207,8 +207,31 @@ pub fn build(b: *std.Build) !void {
     b.step("test-agent-skills", "Verify embedded skill exports and isolated CLI installs").dependOn(&skill_test.step);
 
     const run_frame_tests = b.addRunArtifact(frame_tests);
-    const test_step = b.step("test", "Run unit tests");
+    const test_step = b.step("test", "Run unit tests and CLI help checks");
     test_step.dependOn(&run_frame_tests.step);
+
+    for ([_][]const u8{ "sessions", "session", "window", "pane", "skills", "config" }) |group| {
+        const group_help = b.addRunArtifact(yam);
+        group_help.addArg(group);
+        group_help.expectStdOutMatch(b.fmt("\n  yam {s} ", .{group}));
+        group_help.expectStdErrEqual("");
+        test_step.dependOn(&group_help.step);
+    }
+
+    const unknown_command = b.addRunArtifact(yam);
+    unknown_command.addArg("sesions");
+    unknown_command.expectExitCode(1);
+    unknown_command.expectStdOutEqual("");
+    unknown_command.expectStdErrMatch("yam: unknown command \"sesions\"\n\nyam — yet another multiplexer");
+    test_step.dependOn(&unknown_command.step);
+
+    const unknown_subcommand = b.addRunArtifact(yam);
+    unknown_subcommand.addArgs(&.{ "session", "typo", "name" });
+    unknown_subcommand.expectExitCode(1);
+    unknown_subcommand.expectStdOutEqual("");
+    unknown_subcommand.expectStdErrMatch("yam: unknown subcommand \"typo\" for \"yam session\"\n\nyam session  ");
+    unknown_subcommand.expectStdErrMatch("  yam session create [name]");
+    test_step.dependOn(&unknown_subcommand.step);
 
     const verify_exe = b.addExecutable(.{
         .name = "yam-verify",

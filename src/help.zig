@@ -12,6 +12,13 @@ pub const Command = enum {
     events,
     request,
 
+    pub fn isGroup(command: Command) bool {
+        return switch (command) {
+            .sessions, .session, .window, .pane, .skills, .config => true,
+            .attach, .whoami, .events, .request => false,
+        };
+    }
+
     const Guide = struct { summary: []const u8, usage: []const u8 };
 
     fn guide(command: Command) Guide {
