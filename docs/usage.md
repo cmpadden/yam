@@ -102,7 +102,7 @@ activity from screen text. Closing the pane removes its report.
 | `/`, then `n` / `N` | Search scrollback; step to the next / previous match. |
 | `v` or Space / `V` / `Ctrl-v` | Toggle characterwise / linewise / rectangular selection. |
 | `o` | Swap the selection endpoint and anchor. |
-| `y` | Yank to yam's paste buffer and the terminal clipboard; stay in copy mode. |
+| `y` | Yank the selection to yam's paste buffer and the terminal clipboard, then return to the live pane. |
 | Escape / `q` | Clear the selection / return to the live pane. |
 
 `Ctrl-a ]` pastes the last yank into the pane. If it doesn't fit in the pane's

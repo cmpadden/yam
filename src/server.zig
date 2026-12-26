@@ -2466,8 +2466,7 @@ pub const Server = struct {
                 defer self.allocator.free(copied);
                 try session.replacePasteBuffer(copied);
                 try self.queueClipboard(session.paste_buffer.items);
-                ui.clearCopyAnchor();
-                handle.clearSelection();
+                exitCopyMode(ui, handle);
             }
         } else if (config.matches(.scroll_clear_selection, byte)) {
             ui.copy_g_pending = false;
@@ -2511,9 +2510,7 @@ pub const Server = struct {
             ui.scroll_offset = 0;
             ui.copy_cursor_y = @intCast(height -| 1);
         } else if (config.matches(.scroll_cancel, byte)) {
-            handle.clearSelection();
-            handle.scrollBottom();
-            ui.clearCopyMode();
+            exitCopyMode(ui, handle);
         }
         if (ui.copy_anchor) |anchor| {
             if (anchor.hasValue()) {
@@ -2531,6 +2528,12 @@ pub const Server = struct {
         }
         if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
         effects.redraw = true;
+    }
+
+    fn exitCopyMode(ui: *UiState, handle: pane_mod.Handle) void {
+        handle.clearSelection();
+        handle.scrollBottom();
+        ui.clearCopyMode();
     }
 
     fn updateCopySearch(ui: *UiState, handle: pane_mod.Handle) !void {
@@ -4002,7 +4005,7 @@ test "linewise visual selection moves its endpoint to the line end" {
     try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.copy_anchor.?.viewportPoint().?);
 }
 
-test "copy mode yanks complete lines in either direction" {
+test "yanking complete lines in either direction exits copy mode" {
     const shell = "/bin/sh";
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
@@ -4013,14 +4016,22 @@ test "copy mode yanks complete lines in either direction" {
     const text = "aaaa\r\nbbbb\r\ncccc";
     c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
 
-    var effects = Server.InputEffects{};
-    server.ui.scrolling = true;
-    server.ui.copy_cursor_y = 2;
-    try server.handleInput(&context, "Vky", &effects);
-    try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_buffer.items);
+    for ([_]u16{ 2, 1 }, [_]u8{ 'k', 'j' }) |row, motion| {
+        try server.session.replacePasteBuffer("");
+        var effects = Server.InputEffects{};
+        try server.handleInput(&context, &.{ config.prefix, '[', 'y' }, &effects);
+        try std.testing.expect(server.ui.scrolling);
+        try std.testing.expectEqualStrings("", server.session.paste_buffer.items);
+        server.ui.copy_cursor_y = row;
 
-    try server.handleInput(&context, "Vjy", &effects);
-    try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_buffer.items);
+        try server.handleInput(&context, &.{ 'V', motion }, &effects);
+        effects.redraw = false;
+        try server.handleInput(&context, "y", &effects);
+        try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_buffer.items);
+        try std.testing.expect(!server.ui.scrolling);
+        try std.testing.expect(!handle.hasSelection());
+        try std.testing.expect(effects.redraw);
+    }
 }
 
 test "oversized paste is rejected without changing the yank buffer or queueing partial input" {
