@@ -1,161 +1,42 @@
 name: Release
 
+# Packaging only. Build macOS locally and publish both archives by hand.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to release, for example v0.0.1
+        description: Existing version tag to package, for example v0.4.0
         required: true
         type: string
 
 permissions:
-  contents: write
-
-concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
-env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
-  ZIG_VERSION: 0.17.1
+  contents: read
 
 jobs:
-  verify:
-    name: Verify release inputs
+  linux:
+    name: Package Linux x86_64
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
     steps:
-      - name: Check out release tag
+      - name: Check out packaging script
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
-          submodules: recursive
-
-      - name: Verify tag matches package version
-        run: |
-          version="$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-          text = Path("build.zig.zon").read_text()
-          match = re.search(r'\.version\s*=\s*"([^"]+)"', text)
-          if not match:
-              raise SystemExit("build.zig.zon has no package version")
-          print(match.group(1))
-          PY
-          )"
-          test "$TAG" = "v$version"
-
-      - name: Extract release notes from changelog
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          version = os.environ["TAG"].removeprefix("v")
-          lines = Path("CHANGELOG.md").read_text().splitlines()
-          heading = re.compile(rf"^## \[{re.escape(version)}\] - .+$")
-          start = next((i for i, line in enumerate(lines) if heading.match(line)), None)
-          if start is None:
-              raise SystemExit(f"CHANGELOG.md has no section for {version}")
-          end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-          Path("RELEASE_NOTES.md").write_text("\n".join(lines[start:end]).strip() + "\n")
-          PY
-
-      - name: Upload release metadata
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-metadata
-          path: RELEASE_NOTES.md
-
-  build:
-    name: Build ${{ matrix.platform }}
-    needs: verify
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-latest
-          - platform: macos-arm64
-            runner: macos-latest
-    steps:
-      - name: Check out release tag
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Check out tagged source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ inputs.tag }}
           submodules: recursive
-
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
+          persist-credentials: false
+          path: source
+      - uses: cachix/install-nix-action@v31
+      - name: Test, package and smoke-test native archive
+        working-directory: source
+        run: nix develop -c bash ../scripts/package-release.sh "$TAG"
+      - uses: actions/upload-artifact@v4
         with:
-          version: ${{ env.ZIG_VERSION }}
-
-      - name: Check formatting
-        run: zig fmt --check build.zig build.zig.zon src
-
-      - name: Build
-        run: zig build
-
-      - name: Run test suite
-        timeout-minutes: 10
-        run: zig build test --summary all
-
-      - name: Package native archive
-        shell: bash
-        run: |
-          # Each matrix runner builds and smoke-tests its native binary. This
-          # avoids an invalid target triple and ensures the archive is runnable
-          # on the platform named by its asset.
-          stage="stage/yam-${TAG}-${{ matrix.platform }}"
-          zig build -Doptimize=ReleaseSafe --prefix "$stage/prefix"
-          mkdir -p "$stage"
-          mv "$stage/prefix/bin/yam" "$stage/yam"
-          rmdir "$stage/prefix/bin" "$stage/prefix"
-          cp README.md CONTRIBUTING.md ARCHITECTURE.md CHANGELOG.md LICENSE "$stage/"
-          mkdir -p "$stage/assets" "$stage/docs" "$stage/completions"
-          cp assets/yam-logo.png "$stage/assets/"
-          cp docs/usage.md "$stage/docs/"
-          cp completions/yam.bash "$stage/completions/"
-          tar -C stage -czf "yam-${TAG}-${{ matrix.platform }}.tar.gz" "yam-${TAG}-${{ matrix.platform }}"
-
-      - name: Smoke test archive binary
-        shell: bash
-        run: |
-          tar -xzf "yam-${TAG}-${{ matrix.platform }}.tar.gz"
-          "yam-${TAG}-${{ matrix.platform }}/yam" --help >/dev/null
-          test "$("yam-${TAG}-${{ matrix.platform }}/yam" --version)" = "yam ${TAG#v}"
-          config_home="$(mktemp -d)"
-          XDG_CONFIG_HOME="$config_home" "yam-${TAG}-${{ matrix.platform }}/yam" config init
-          XDG_CONFIG_HOME="$config_home" "yam-${TAG}-${{ matrix.platform }}/yam" config list >/dev/null
-
-      - name: Upload release archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: yam-${{ matrix.platform }}
-          path: yam-${{ env.TAG }}-${{ matrix.platform }}.tar.gz
+          name: yam-linux-x86_64
+          path: source/dist/yam-${{ inputs.tag }}-linux-x86_64.tar.gz
           if-no-files-found: error
-
-  publish:
-    name: Publish GitHub release
-    needs: [verify, build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Create GitHub release
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$TAG" yam-*.tar.gz \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "yam $TAG" \
-            --notes-file RELEASE_NOTES.md \
-            --verify-tag

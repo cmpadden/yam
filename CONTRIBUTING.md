@@ -46,31 +46,34 @@ On failure, rerun the reported seed with the same step count in the Nix shell
 zig build verify -- --seed 42 --steps 120
 ```
 
-## Release fallback: build macOS locally
+## Manual releases
 
-The [release workflow](.github/workflows/release.yml) is the default. If GitHub
-Actions cannot acquire an Apple Silicon runner but the Linux job passed, a
-maintainer can build the macOS archive on an Apple Silicon Mac. This is a manual
-fallback for runner availability, not a way to bypass a failing test.
+Pushing a new tag does not start a release. Build macOS on an Apple Silicon
+Mac, not a hosted macOS runner. The optional [release workflow](.github/workflows/release.yml)
+only packages Linux and cannot publish. Dispatch it from `main`, **not an old
+tag**: older workflow versions may launch a paid macOS runner.
 
-1. In a separate, clean checkout of the exact pushed release tag, initialize
-   submodules with `git submodule update --init --recursive`. Check that
-   `uname -sm` reports `Darwin arm64` and that the tag matches `build.zig.zon`.
-2. Use the tagged checkout's Nix shell to run formatting, unit, and crash tests
-   as above. Follow the tagged release workflow's **Package native archive**
-   and **Smoke test archive binary** steps in that shell, with `TAG` set to the
-   release tag and the matrix platform set to `macos-arm64`. Check that
-   `lipo -archs` reports `arm64` for the executable extracted from
-   `yam-${TAG}-macos-arm64.tar.gz`.
-3. Confirm that the original release run has finished without publishing, that
-   its commit matches the tag, and that the Linux job passed. Download the
-   Linux archive and release notes from that exact run:
+1. Update `build.zig.zon` and `CHANGELOG.md`, commit, and push the matching
+   annotated version tag. Set `TAG` to that tag (for example `v0.4.0`).
+2. On the Mac, use a clean checkout of that tag with submodules initialized.
+   Run `nix develop -c bash scripts/package-release.sh "$TAG"`. For tags that
+   predate the script, use its absolute path from a current `main` checkout.
+   The script runs formatting, unit and crash tests, builds ReleaseSafe, checks
+   the extracted binary, and writes the archive and release notes to `dist/`.
+3. Repeat on native x86-64 Linux and copy the archive to the Mac, or use the
+   Linux-only workflow. Verify that the run used the intended tag and passed:
 
    ```sh
-   gh run download "$RUN_ID" -n yam-linux-x86_64 -n release-metadata -D dist
+   gh workflow run release.yml --ref main -f tag="$TAG"
+   gh run watch "$RUN_ID" --exit-status
+   gh run download "$RUN_ID" -n yam-linux-x86_64 -D dist
    ```
 
-4. Follow the workflow's **Create GitHub release** step with `--verify-tag`
-   and both archives. Use the downloaded changelog notes and record that the
-   macOS archive was built and smoke-tested locally from the same tag as the
-   Linux CI archive. Verify that the published release contains both assets.
+4. Check both archives and the notes before publishing manually:
+
+   ```sh
+   gh release create "$TAG" "dist/yam-$TAG-macos-arm64.tar.gz" \
+     "dist/yam-$TAG-linux-x86_64.tar.gz" --verify-tag --title "yam $TAG" \
+     --notes-file dist/RELEASE_NOTES.md
+   gh release view "$TAG" --json url,assets
+   ```
