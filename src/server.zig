@@ -160,9 +160,8 @@ pub const UiState = struct {
     pane_labels: [max_pane_labels]PaneLabel = undefined,
     pane_label_count: usize = 0,
     renaming: bool = false,
-    /// Copy mode owns a logical cursor rather than exposing the application's
-    /// cursor. Coordinates are local to the focused pane's visible viewport.
-    scrolling: bool = false,
+    /// Cursor, selection and search belong to this terminal incarnation.
+    copy_owner: ?pane_mod.LiveRef = null,
     scroll_offset: u64 = 0,
     copy_cursor_x: u16 = 0,
     copy_cursor_y: u16 = 0,
@@ -214,8 +213,10 @@ pub const UiState = struct {
         self.clearCopyAnchor();
         self.clearCopySearch();
         self.copy_g_pending = false;
-        self.scrolling = false;
+        self.copy_owner = null;
         self.scroll_offset = 0;
+        self.copy_cursor_x = 0;
+        self.copy_cursor_y = 0;
     }
 
     pub fn repeatActive(self: *const UiState, now_ms: u64) bool {
@@ -263,9 +264,6 @@ pub const UiState = struct {
         self.clearRepeat();
         self.clearLabels();
         self.renaming = false;
-        self.clearCopyMode();
-        self.copy_cursor_x = 0;
-        self.copy_cursor_y = 0;
         self.rename_length = 0;
     }
 };
@@ -369,7 +367,7 @@ pub const Server = struct {
     // Keep the last applied defaults while detached, until the next client
     // has had a chance to report its own colors. This is never journaled.
     appearance: terminal_appearance.Appearance = .{},
-    paste_target: ?PollTarget = null,
+    paste_target: ?pane_mod.LiveRef = null,
     ui: UiState = .{},
     /// The daemon loop's lifecycle and render cadence survive attachment
     /// replacement. Runtime supplies terminal setup only.
@@ -470,6 +468,7 @@ pub const Server = struct {
         self.presentation.images = kitty_output.empty;
         self.presentation.clipboard_bytes.clearRetainingCapacity();
         self.presentation.clipboard_start = 0;
+        self.cancelCopyMode();
         self.ui.resetForAttach();
         if (!size_changed) {
             // The retained frames and pane geometry already have this size.
@@ -484,6 +483,7 @@ pub const Server = struct {
     pub fn detach(self: *Server) !void {
         if (!self.attachment.attached()) return;
         try self.setSidebar(null);
+        self.cancelCopyMode();
         if (self.socket_client) |*client| client.deinit();
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
@@ -533,6 +533,8 @@ pub const Server = struct {
         if (retain_session) {
             try self.detach();
         } else {
+            self.cancelCopyMode();
+            self.paste_target = null;
             if (self.attachment.attached()) try self.recordClientEvent(.client_detached, .{}, .none);
             self.stop();
         }
@@ -814,9 +816,8 @@ pub const Server = struct {
             var panes = window.panes.iterator();
             while (panes.next()) |entry| {
                 const handle = entry.value_ptr.handle orelse continue;
-                const live_ref = handle.live_ref orelse continue;
                 const running = handle.pid() > 0 and (if (entry.value_ptr.run) |execution| execution.exit == null else true);
-                if ((scope == .retained or running) and std.mem.eql(u8, &ref.bytes, &live_ref.bytes))
+                if ((scope == .retained or running) and std.meta.eql(ref, handle.live_ref))
                     return .{ .window = @intCast(index), .pane = entry.key_ptr.* };
             }
         }
@@ -991,7 +992,7 @@ pub const Server = struct {
                 // replaces a closed one. Routing isn't a durable selection.
                 self.session.active_window = original_active_window;
                 const pane = intent.pane_close;
-                try self.session.closePane(targeted_window, pane, false);
+                try self.session.closePane(targeted_window, pane, false, self.beforePaneDestroy());
                 break :result IntentResult{ .window_id = self.session.active_window, .pane_id = if (self.session.openCount() == 0) std.math.maxInt(u32) else self.session.active().focused_pane orelse std.math.maxInt(u32) };
             }
             break :result self.executeIntent(shell, self.launch_command, intent) catch |err| {
@@ -1003,6 +1004,7 @@ pub const Server = struct {
         if (operation != .window_select and operation != .window_create and operation != .pane_focus and self.session.windows[original_active_window] != null) self.session.active_window = original_active_window;
         if ((operation == .pane_send_keys or operation == .pane_resize) and self.session.windows[targeted_window] != null) self.session.windows[targeted_window].?.focused_pane = original_target_focus;
         routing_uncommitted = false;
+        _ = self.reconcileInputFocus();
         // Dismiss instead of rebinding keys while the client may still see
         // the old overlay. The next activation uses the new layout.
         if (self.session.active_window != original_active_window or
@@ -1064,7 +1066,7 @@ pub const Server = struct {
 
     fn requestDelete(self: *Server) !void {
         if (self.delete_requested) return;
-        try self.session.delete();
+        try self.session.delete(self.beforePaneDestroy());
         self.delete_requested = true;
     }
 
@@ -1371,12 +1373,13 @@ pub const Server = struct {
     /// Applies retained server geometry to all panes. This is server work even
     /// while detached; only ANSI presentation belongs to an attachment.
     pub fn relayout(self: *Server) !void {
+        _ = self.reconcileInputFocus();
         try self.relayoutAt(self.paneBounds(), self.size, &self.presentation.separators);
         self.clampCopyCursorToFocusedPane();
     }
 
     fn clampCopyCursorToFocusedPane(self: *Server) void {
-        if (!self.ui.scrolling or self.session.openCount() == 0) return;
+        if (self.ui.copy_owner == null or self.session.openCount() == 0) return;
         const rect = self.session.active().focusedRect() orelse return;
         self.ui.clampCopyCursor(rect);
     }
@@ -1439,9 +1442,11 @@ pub const Server = struct {
         pub fn fromUi(config: *const config_mod.Config, session: *session_mod.Session, ui: *const UiState, full: bool) RenderOptions {
             var options = fromConfig(config, full);
             options.rename = if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null;
-            options.scrolling = ui.scrolling;
-            options.scroll_offset = ui.scroll_offset;
-            options.copy_cursor = if (ui.scrolling) copyCursor(session, ui) else null;
+            options.scrolling = ui.copy_owner != null and std.meta.eql(ui.copy_owner, focusedRef(session));
+            if (options.scrolling) {
+                options.scroll_offset = ui.scroll_offset;
+                options.copy_cursor = copyCursor(session, ui);
+            }
             options.picker = ui.picker;
             options.session_details = ui.session_details;
             return options;
@@ -1585,7 +1590,7 @@ pub const Server = struct {
                 }
             }
         }
-        const search_summary: pane_mod.SearchSummary = if (self.ui.copy_search) |*search| search.summary() else .{};
+        const search_summary: pane_mod.SearchSummary = if (scroll_status != null and self.ui.copy_search != null) self.ui.copy_search.?.summary() else .{};
         const modal_size: compositor.ModalSize = .{
             .width = compositor.modalWidth(options.config.modal_width.resolve(self.size.columns, config_mod.Config.min_modal_width), self.size.columns),
             .height = if (options.config.modal_height) |height| height.resolve(self.size.rows, config_mod.Config.min_modal_height) else null,
@@ -2045,6 +2050,7 @@ pub const Server = struct {
                     pane.discardInput();
                     pane.render_hold = .off;
                     handle.closePty();
+                    if (std.meta.eql(self.paste_target, @as(?pane_mod.LiveRef, handle.live_ref))) self.paste_target = null;
                     if (active or (previous != null and previous.? != handle.programStatus().activity())) redraw = true;
                 },
                 .would_block => {},
@@ -2132,20 +2138,23 @@ pub const Server = struct {
                         if (execution.exit == null) {
                             execution.exit = handle.observeExit() orelse continue;
                             pane.discardInput();
+                            _ = self.invalidatePaneInput(handle);
                             effects.redraw = true;
                         }
                         // Some systems revoke the slave at leader exit even
                         // when another group member has it open. End the group
                         // before reaping the leader, including on that path.
                         if (execution.output != .open and handle.pid() > 0) handle.finishObserved();
-                    } else if (handle.reap() != null) try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                    } else if (handle.reap() != null) {
+                        if (self.invalidatePaneInput(handle)) effects.redraw = true;
+                        try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
+                    }
                 }
             }
         }
         for (closed.items) |target| {
             const window = &session.windows[target.window].?;
-            const clear_scroll = self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane;
-            session.closePane(target.window, target.pane, true) catch |err| switch (err) {
+            session.closePane(target.window, target.pane, true, self.beforePaneDestroy()) catch |err| switch (err) {
                 error.JournalLimitReached => {
                     // The process is already gone. Keep its terminal and the
                     // committed layout, but release the PTY and stop polling
@@ -2160,7 +2169,6 @@ pub const Server = struct {
                 },
                 else => return err,
             };
-            if (clear_scroll) self.ui.clearCopyMode();
             effects.layout_changed = true;
         }
     }
@@ -2243,7 +2251,7 @@ pub const Server = struct {
             },
             .window_select => |id| try self.session.selectWindow(id),
             .window_rename => |name| try setWindowName(&self.session, name),
-            .window_close => |id| try self.session.closeWindow(id),
+            .window_close => |id| try self.session.closeWindow(id, self.beforePaneDestroy()),
             .pane_send_keys => |bytes| try writeFocused(&self.session, bytes),
             .pane_focus => |pane_id| {
                 const window = self.session.active();
@@ -2259,7 +2267,7 @@ pub const Server = struct {
                 if (!try self.session.resizePane(pane, change.direction, self.paneBounds(), change.amount)) return error.InvalidResize;
             },
             .pane_close => |pane_id| {
-                try self.session.closePane(self.session.active_window, pane_id, false);
+                try self.session.closePane(self.session.active_window, pane_id, false, self.beforePaneDestroy());
             },
             .session_detach => try self.detach(),
         }
@@ -2268,14 +2276,54 @@ pub const Server = struct {
         return .{ .window_id = self.session.active_window, .pane_id = window.focused_pane orelse std.math.maxInt(layout.PaneId) };
     }
 
-    fn bracketedPasteTarget(self: *const Server, now_ms: u64) ?PollTarget {
+    fn cancelCopyMode(self: *Server) void {
+        const owner = self.ui.copy_owner orelse return;
+        if (self.resolveLivePane(owner, .retained)) |target| {
+            exitCopyMode(&self.ui, self.session.windows[target.window].?.panes.get(target.pane).?.handle.?);
+        } else {
+            self.ui.clearCopyMode();
+        }
+    }
+
+    /// Check committed focus only: control request routing can temporarily
+    /// select another pane without changing the attached client's focus.
+    fn reconcileInputFocus(self: *Server) bool {
+        if (self.ui.copy_owner == null and self.paste_target == null) return false;
+        const focused = focusedRef(&self.session);
+        // Keep decoding through the closing marker even after canceling the
+        // destination. The old paste body must never become ordinary keys.
+        if (self.paste_target != null and !std.meta.eql(self.paste_target, focused)) self.paste_target = null;
+        if (self.ui.copy_owner == null or std.meta.eql(self.ui.copy_owner, focused)) return false;
+        self.cancelCopyMode();
+        return true;
+    }
+
+    fn invalidatePaneInput(self: *Server, handle: pane_mod.Handle) bool {
+        const ref: ?pane_mod.LiveRef = handle.live_ref;
+        if (std.meta.eql(self.paste_target, ref)) self.paste_target = null;
+        if (!std.meta.eql(self.ui.copy_owner, ref)) return false;
+        exitCopyMode(&self.ui, handle);
+        return true;
+    }
+
+    fn beforePaneDestroy(self: *Server) session_mod.BeforePaneDestroy {
+        return .{ .context = self, .run = struct {
+            fn run(context: *anyopaque, pane: *const window_mod.Pane) void {
+                const server: *Server = @ptrCast(@alignCast(context));
+                if (pane.handle) |handle| _ = server.invalidatePaneInput(handle);
+            }
+        }.run };
+    }
+
+    fn bracketedPasteTarget(self: *const Server, now_ms: u64) ?pane_mod.LiveRef {
         const ui = &self.ui;
-        if (ui.scrolling or ui.renaming or ui.picker != null or ui.session_details or
+        if (ui.copy_owner != null or ui.renaming or ui.picker != null or ui.session_details or
             ui.labelsActive() or ui.prefix_pending or ui.repeatActive(now_ms)) return null;
         const window = &(self.session.windows[self.session.active_window] orelse return null);
-        const id = window.focused_pane orelse return null;
-        const handle = (window.panes.get(id) orelse return null).handle orelse return null;
-        return if (handle.fd() >= 0 and handle.bracketedPaste()) .{ .window = self.session.active_window, .pane = id } else null;
+        const pane = window.panes.get(window.focused_pane orelse return null) orelse return null;
+        const handle = pane.handle orelse return null;
+        if (pane.run) |execution| if (execution.exit != null) return null;
+        return if (handle.fd() >= 0 and handle.bracketedPaste()) handle.live_ref else null;
     }
 
     fn handleTerminalInput(self: *Server, context: *const InputContext, bytes: []const u8, now_ms: u64, effects: *InputEffects) !void {
@@ -2286,6 +2334,7 @@ pub const Server = struct {
                 .keys => |keys| try self.handleTerminalKeys(context, keys, now_ms, effects),
                 .begin => {
                     try self.handleInput(context, self.appearance_input.flush(), effects);
+                    if (self.shouldStop() or !self.attachment.attached()) break;
                     self.paste_target = self.bracketedPasteTarget(now_ms);
                     self.ui.prefix_pending = false;
                 },
@@ -2380,8 +2429,12 @@ pub const Server = struct {
     /// server was asked to stop, leaving the rest of the batch unread.
     pub fn handleInput(self: *Server, context: *const InputContext, input: []const u8, effects: *InputEffects) !void {
         const config = context.config;
+        if (self.reconcileInputFocus()) effects.redraw = true;
         var byte_index: usize = 0;
         while (byte_index < input.len) {
+            defer if (self.reconcileInputFocus()) {
+                effects.redraw = true;
+            };
             const byte = input[byte_index];
             byte_index += 1;
             const now_ms = monotonicMilliseconds();
@@ -2393,7 +2446,7 @@ pub const Server = struct {
                 self.handleSessionDetailsByte(config, byte, effects);
             } else if (self.ui.renaming) {
                 self.handleRenameByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
-            } else if (self.ui.scrolling) {
+            } else if (self.ui.copy_owner != null) {
                 try self.handleCopyModeByte(config, byte, effects);
             } else if (self.handleRepeatByte(config, byte, now_ms, effects) catch |err| consumed: {
                 try self.reportInteractiveFailure(err, now_ms, effects);
@@ -2675,9 +2728,9 @@ pub const Server = struct {
     }
 
     fn exitCopyMode(ui: *UiState, handle: pane_mod.Handle) void {
+        ui.clearCopyMode();
         handle.clearSelection();
         handle.scrollBottom();
-        ui.clearCopyMode();
     }
 
     fn updateCopySearch(ui: *UiState, handle: pane_mod.Handle) !void {
@@ -2897,7 +2950,7 @@ pub const Server = struct {
                 ui.copy_cursor_y = @intCast(rect.height -| 1);
             }
             handle.clearSelection();
-            ui.scrolling = true;
+            ui.copy_owner = handle.live_ref;
             effects.redraw = true;
         } else if (config.matches(.paste, byte)) {
             const latest = session.paste_history.latest();
@@ -2934,7 +2987,7 @@ pub const Server = struct {
         } else if (config.matches(.close_pane, byte)) {
             const window = session.active();
             if (window.focused_pane) |pane| {
-                try session.closePane(session.active_window, pane, false);
+                try session.closePane(session.active_window, pane, false, self.beforePaneDestroy());
             }
             effects.layout_changed = true;
         }
@@ -3029,7 +3082,7 @@ pub const Server = struct {
         }
 
         const control = launch.direct.control;
-        const ref = handle.live_ref.?;
+        const ref = handle.live_ref;
         const address: pane_mod.Address = .{ .session_id = self.sessionIdSlice(), .window_id = window_id, .pane_id = pane, .pane_ref = &ref.bytes };
         try self.controlJson(control, address);
         errdefer {
@@ -3133,6 +3186,12 @@ fn controlErrorCode(err: anyerror) ?protocol.ControlError.Code {
 fn windowPosition(session: *const session_mod.Session, id: session_mod.WindowId) ?usize {
     for (session.order[0..session.order_len], 0..) |candidate, index| if (candidate == id) return index;
     return null;
+}
+
+fn focusedRef(session: *const session_mod.Session) ?pane_mod.LiveRef {
+    const window = &(session.windows[session.active_window] orelse return null);
+    const pane = window.panes.get(window.focused_pane orelse return null) orelse return null;
+    return (pane.handle orelse return null).live_ref;
 }
 
 fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.CopyCursor {
@@ -3352,7 +3411,7 @@ test "pane labels run left to right after a split collapses" {
     try std.testing.expectEqual(middle, server.ui.labelPane('1').?);
     try std.testing.expectEqual(right, server.ui.labelPane('2').?);
 
-    try server.session.closePane(window_id, left, false);
+    try server.session.closePane(window_id, left, false, server.beforePaneDestroy());
     server.activatePaneLabels(&config);
     try std.testing.expectEqual(middle, server.ui.labelPane('0').?);
     try std.testing.expectEqual(right, server.ui.labelPane('1').?);
@@ -4143,6 +4202,110 @@ fn testInputServer(shell: [*:0]const u8) !Server {
     return server;
 }
 
+fn testControl(server: *Server, operation: protocol.Control.Operation, window: u16, pane: u32, payload: []const u8) !void {
+    server.launch_shell = "/bin/sh";
+    var control: PendingControl = .{ .connection = undefined };
+    defer control.output.deinit(server.allocator);
+    try server.handleControl(&control, .{
+        .version_ = protocol.Control.version,
+        .operation = @backingInt(operation),
+        .direction = 0,
+        .window_id = window,
+        .pane_id = pane,
+    }, payload, null);
+}
+
+fn testStartCopy(server: *Server) !pane_mod.Handle {
+    const window = server.session.active();
+    const handle = window.panes.get(window.focused_pane.?).?.handle.?;
+    const text = "search term";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, &[_]u8{ config.prefix, '[' } ++ "/term\rVg", &effects);
+    try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
+    try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
+    try std.testing.expect(handle.hasSelection());
+    return handle;
+}
+
+fn expectCopyCleared(ui: *const UiState) !void {
+    try std.testing.expect(ui.copy_owner == null and ui.copy_anchor == null and ui.copy_search == null);
+    try std.testing.expect(!ui.copy_g_pending and !ui.copy_search_editing);
+    try std.testing.expectEqual(@as(usize, 0), ui.copy_search_len);
+    try std.testing.expectEqual(@as(u64, 0), ui.scroll_offset);
+}
+
+test "committed control focus clears copy mode but temporary routing does not" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(first);
+    const handle = try testStartCopy(&server);
+
+    try testControl(&server, .pane_send_keys, second, 0, "x");
+    try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
+    try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
+
+    try testControl(&server, .pane_focus, second, 0, "");
+    try expectCopyCleared(&server.ui);
+    try std.testing.expect(!handle.hasSelection());
+    try testControl(&server, .pane_focus, first, 0, "");
+    try expectCopyCleared(&server.ui);
+}
+
+test "control closures release copy state only after successful commit" {
+    for ([_]protocol.Control.Operation{ .pane_close, .window_close, .session_delete }) |operation| {
+        var server = try testInputServer("/bin/sh");
+        defer server.deinit();
+        const id = server.session.active_window;
+        const window = server.session.active();
+        _ = try window.splitFocused(.horizontal);
+        window.focused_pane = 0;
+        try server.relayout();
+        const handle = try testStartCopy(&server);
+        if (operation != .session_delete) {
+            server.session.journal.limit_reached = true;
+            try std.testing.expectError(error.JournalLimitReached, testControl(&server, operation, id, 0, ""));
+            try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
+            try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
+            server.session.journal.limit_reached = false;
+        }
+        try testControl(&server, operation, id, 0, "");
+        try expectCopyCleared(&server.ui);
+    }
+}
+
+test "copy state is released at detach and at ordinary or retained process exit" {
+    {
+        var server = try testInputServer("/bin/sh");
+        defer server.deinit();
+        const handle = try testStartCopy(&server);
+        try server.detach();
+        try expectCopyCleared(&server.ui);
+        try std.testing.expect(!handle.hasSelection());
+    }
+    for ([_]enum { close, journal_full, retained }{ .close, .journal_full, .retained }) |exit_path| {
+        var server = try testInputServer("/bin/true");
+        defer server.deinit();
+        const pane = server.session.active().panes.getPtr(0).?;
+        if (exit_path == .retained) pane.run = .{};
+        _ = try testStartCopy(&server);
+        if (exit_path == .journal_full) server.session.journal.limit_reached = true;
+        var effects: Server.InputEffects = .{};
+        for (0..1_000) |_| {
+            try server.reapExitedPanes(monotonicMilliseconds(), &effects);
+            if (server.ui.copy_owner == null) break;
+            _ = c.usleep(1_000);
+        }
+        try expectCopyCleared(&server.ui);
+        try std.testing.expectEqual(@as(usize, if (exit_path == .close) 0 else 1), server.session.openCount());
+        if (exit_path != .close) try std.testing.expect(!pane.handle.?.hasSelection());
+    }
+}
+
 test "ordinary input pressure rejects a whole run and still handles subsequent commands" {
     var server = try Server.init(std.testing.allocator, .{
         .input_fd = 0,
@@ -4197,7 +4360,7 @@ test "linewise visual selection moves its endpoint to the line end" {
     defer server.deinit();
     const config = config_mod.Config{};
     var effects = Server.InputEffects{};
-    server.ui.scrolling = true;
+    server.ui.copy_owner = focusedRef(&server.session);
     server.ui.copy_cursor_x = 17;
     server.ui.copy_cursor_y = 12;
 
@@ -4223,7 +4386,7 @@ test "yanking complete lines in either direction exits copy mode" {
         server.session.paste_history.deinit(server.allocator);
         var effects = Server.InputEffects{};
         try server.handleInput(&context, &.{ config.prefix, '[', 'y' }, &effects);
-        try std.testing.expect(server.ui.scrolling);
+        try std.testing.expect(server.ui.copy_owner != null);
         try std.testing.expectEqualStrings("", server.session.paste_history.latest());
         server.ui.copy_cursor_y = row;
 
@@ -4231,7 +4394,7 @@ test "yanking complete lines in either direction exits copy mode" {
         effects.redraw = false;
         try server.handleInput(&context, "y", &effects);
         try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_history.latest());
-        try std.testing.expect(!server.ui.scrolling);
+        try std.testing.expect(server.ui.copy_owner == null);
         try std.testing.expect(!handle.hasSelection());
         try std.testing.expect(effects.redraw);
     }
@@ -4375,6 +4538,58 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try std.testing.expect(effects.redraw);
 }
 
+test "an in-flight terminal paste is canceled on focus change even if focus returns" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(first);
+    const terminal = server.session.active().panes.get(0).?.handle.?.terminal();
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleTerminalInput(&context, "\x1b[200~paste", 1, &effects);
+    try std.testing.expectEqual(focusedRef(&server.session), server.paste_target);
+    try testControl(&server, .pane_focus, second, 0, "");
+    try std.testing.expect(server.paste_target == null);
+    try testControl(&server, .pane_focus, first, 0, "");
+    const before = server.session.journal.next_sequence;
+    try server.handleTerminalInput(&context, "\x01c\x1b[201~", 2, &effects);
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
+    try std.testing.expect(!effects.layout_changed);
+
+    try server.handleTerminalInput(&context, "\x1b[200~next paste", 3, &effects);
+    try std.testing.expect(server.paste_target != null);
+    try testControl(&server, .window_close, first, 0, "");
+    try std.testing.expect(server.paste_target == null);
+    try std.testing.expect(server.terminal_input.mode == .paste);
+    try server.detach();
+    try std.testing.expect(server.terminal_input.mode == .keys);
+}
+
+test "a stale paste target cannot route to a new terminal in the same slot" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const id = server.session.active_window;
+    const original = server.session.active().panes.get(0).?.handle.?;
+    c.ghostty_terminal_vt_write(@ptrCast(original.terminal()), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleTerminalInput(&context, "\x1b[200~stale", 1, &effects);
+    try std.testing.expectEqual(original.live_ref, server.paste_target.?);
+    // Bypass the normal cleanup hook to exercise validation at delivery.
+    try server.session.closeWindow(id, null);
+    try std.testing.expectEqual(id, try createWindow(&server.session, "/bin/sh", null, server.size, "replacement", null));
+    const replacement = server.session.active().panes.get(0).?.handle.?;
+    c.ghostty_terminal_vt_write(@ptrCast(replacement.terminal()), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
+    const before = server.session.journal.next_sequence;
+    try server.handleTerminalInput(&context, "\x1b[201~", 2, &effects);
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
+    try std.testing.expect(server.paste_target == null);
+}
+
 test "shrinking the terminal keeps copy mode cursor motions in bounds" {
     const shell = "/bin/sh";
     var server = try testInputServer(shell.ptr);
@@ -4382,8 +4597,7 @@ test "shrinking the terminal keeps copy mode cursor motions in bounds" {
     const config = config_mod.Config{};
     const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
     var effects = Server.InputEffects{};
-    server.ui.scrolling = true;
-    try server.handleInput(&context, "$G", &effects);
+    try server.handleInput(&context, &.{ config.prefix, '[', '$', 'G' }, &effects);
     try std.testing.expect(try server.resize(.{ .columns = 40, .rows = 10 }));
 
     try std.testing.expectEqual(@as(u16, 39), server.ui.copy_cursor_x);
@@ -4643,18 +4857,18 @@ test "live pane resolution is independent of focus and rejects a reused window s
     const id = "01a058a8-95d5-71eb-8b22-b41075c18284";
     const before = try pane_mod.Handle.spawnInSession("/bin/sh", null, null, 80, 24, id);
     try server.session.windows[other].?.attachHandle(0, before);
-    const ref = before.live_ref.?;
+    const ref = before.live_ref;
     try std.testing.expectEqual(other, server.resolveLivePane(ref, .running).?.window);
     try std.testing.expectEqual(@as(u32, 0), server.resolveLivePane(ref, .running).?.pane);
     try std.testing.expectEqual(focused, server.session.active_window);
 
-    try server.session.closePane(other, 0, false);
+    try server.session.closePane(other, 0, false, server.beforePaneDestroy());
     const replacement = try server.session.createWindow("replacement");
     try std.testing.expectEqual(other, replacement);
     const after = try pane_mod.Handle.spawnInSession("/bin/sh", null, null, 80, 24, id);
     try server.session.windows[replacement].?.attachHandle(0, after);
     try std.testing.expectEqual(null, server.resolveLivePane(ref, .retained));
-    try std.testing.expectEqual(replacement, server.resolveLivePane(after.live_ref.?, .running).?.window);
+    try std.testing.expectEqual(replacement, server.resolveLivePane(after.live_ref, .running).?.window);
 }
 
 test "control session_delete does not wait for unread attachment presentation bytes" {

@@ -408,7 +408,7 @@ test "pane closure derives identical focus before and after node compaction" {
     _ = try window.splitFocused(.vertical);
     window.focused_pane = 0;
     try original.publish();
-    try original.server.session.closePane(0, 0, false);
+    try original.server.session.closePane(0, 0, false, null);
     const expected = window.focused_pane;
     try registry.remove(original.paths.metadataPath().ptr);
     original.listener.deinit();
@@ -427,7 +427,7 @@ test "restore replays final pane exit and replacement window atomically" {
     const first = try original.server.session.createWindow("first");
     const second = try original.server.session.createWindow("second");
     try original.publish();
-    try original.server.session.closePane(first, 0, true);
+    try original.server.session.closePane(first, 0, true, null);
     try registry.remove(original.paths.metadataPath().ptr);
     original.listener.deinit();
     original.server.deinit();

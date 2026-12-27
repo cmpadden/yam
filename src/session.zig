@@ -9,6 +9,12 @@ pub const PaneId = window_mod.PaneId;
 
 pub const MaxWindows = 16;
 
+/// Release terminal-local state after the journal commits but before the pane is destroyed.
+pub const BeforePaneDestroy = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, *const window_mod.Pane) void,
+};
+
 /// A yam session owns an ordered list of windows and a binary split layout
 /// tree per window. This mirrors the eventual runtime ownership model: a
 /// session contains windows, each window contains panes.
@@ -137,7 +143,7 @@ pub const Session = struct {
     /// A pane's final closure also closes its window and selects a replacement
     /// in the same transaction. Process exit is an optional fact, not a second
     /// lifecycle path with different ordering.
-    pub fn closePane(self: *Session, id: WindowId, pane: PaneId, process_exited: bool) !void {
+    pub fn closePane(self: *Session, id: WindowId, pane: PaneId, process_exited: bool, before_destroy: ?BeforePaneDestroy) !void {
         if (id >= self.windows.len or self.windows[id] == null) return error.WindowNotFound;
         const window = &self.windows[id].?;
         if (!window.panes.contains(pane)) return error.PaneNotFound;
@@ -160,15 +166,20 @@ pub const Session = struct {
             }
         }
         _ = try self.journal.appendBatch(facts[0..count]);
-        if (closing_window) self.removeWindow(id, next) else std.debug.assert(window.removePane(pane));
+        if (closing_window) {
+            self.removeWindow(id, next, before_destroy);
+        } else {
+            if (before_destroy) |hook| hook.run(hook.context, window.panes.getPtr(pane).?);
+            std.debug.assert(window.removePane(pane));
+        }
     }
 
-    pub fn delete(self: *Session) !void {
+    pub fn delete(self: *Session, before_destroy: ?BeforePaneDestroy) !void {
         var facts: [MaxWindows + 1]journal.Log.Fact = undefined;
         for (self.order[0..self.order_len], 0..) |id, index| facts[index] = .{ .kind = .window_closed, .target = .{ .window = id } };
         facts[self.order_len] = .{ .kind = .session_deleted };
         _ = try self.journal.appendBatch(facts[0 .. self.order_len + 1]);
-        while (self.order_len != 0) self.removeWindow(self.order[0], null);
+        while (self.order_len != 0) self.removeWindow(self.order[0], null, before_destroy);
     }
 
     fn replacementWindow(self: *const Session, id: WindowId) ?WindowId {
@@ -179,9 +190,14 @@ pub const Session = struct {
             null;
     }
 
-    fn removeWindow(self: *Session, id: WindowId, next_active: ?WindowId) void {
+    fn removeWindow(self: *Session, id: WindowId, next_active: ?WindowId, before_destroy: ?BeforePaneDestroy) void {
         const position = self.positionOf(id).?;
-        self.windows[id].?.deinit();
+        const window = &self.windows[id].?;
+        if (before_destroy) |hook| {
+            var panes = window.panes.valueIterator();
+            while (panes.next()) |pane| hook.run(hook.context, pane);
+        }
+        window.deinit();
         self.windows[id] = null;
         const remaining = self.order_len - position - 1;
         std.mem.copyForwards(WindowId, self.order[position .. position + remaining], self.order[position + 1 .. self.order_len]);
@@ -189,7 +205,7 @@ pub const Session = struct {
         if (next_active) |next| self.active_window = next;
     }
 
-    pub fn closeWindow(self: *Session, id: WindowId) !void {
+    pub fn closeWindow(self: *Session, id: WindowId, before_destroy: ?BeforePaneDestroy) !void {
         if (self.windows[id] == null) return;
         const next_active = self.replacementWindow(id);
         const facts = [_]journal.Log.Fact{
@@ -197,7 +213,7 @@ pub const Session = struct {
             .{ .kind = .window_selected, .target = .{ .window = next_active } },
         };
         _ = try self.journal.appendBatch(facts[0..if (next_active != null) @as(usize, 2) else 1]);
-        self.removeWindow(id, next_active);
+        self.removeWindow(id, next_active, before_destroy);
     }
 
     /// Cross-window focus is a single durable choice, not a window selection
@@ -261,8 +277,8 @@ test "failed closure and deletion preserve all live windows and panes" {
     _ = try session.createWindow("second");
     try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
     const count = session.journal.events.items.len;
-    try std.testing.expectError(error.JournalNeedsRecovery, session.closePane(first, 0, true));
-    try std.testing.expectError(error.JournalNeedsRecovery, session.delete());
+    try std.testing.expectError(error.JournalNeedsRecovery, session.closePane(first, 0, true, null));
+    try std.testing.expectError(error.JournalNeedsRecovery, session.delete(null));
     try std.testing.expectEqual(@as(usize, 2), session.openCount());
     try std.testing.expectEqual(@as(usize, 1), session.active().paneCount());
     try std.testing.expectEqual(first, session.active_window);
@@ -274,7 +290,7 @@ test "final pane exit commits closure and replacement selection together" {
     defer session.deinit();
     const first = try session.createWindow("first");
     const second = try session.createWindow("second");
-    try session.closePane(first, 0, true);
+    try session.closePane(first, 0, true, null);
     const facts = session.journal.events.items;
     const expected = [_]journal.Kind{ .pane_process_exited, .pane_closed, .window_closed, .window_selected };
     for (facts[facts.len - 4 ..], expected, 0..) |event, kind, index| {
@@ -291,7 +307,7 @@ test "session deletion is one transaction without intermediate selection" {
     defer session.deinit();
     _ = try session.createWindow("first");
     _ = try session.createWindow("second");
-    try session.delete();
+    try session.delete(null);
     const facts = session.journal.events.items;
     try std.testing.expectEqual(@as(usize, 0), session.openCount());
     try std.testing.expectEqual(journal.Kind.session_deleted, facts[facts.len - 1].kind);
@@ -339,7 +355,7 @@ test "session preserves creation order when a window slot is reused" {
     const first = try session.createWindow("first");
     const middle = try session.createWindow("middle");
     const last = try session.createWindow("last");
-    try session.closeWindow(middle);
+    try session.closeWindow(middle, null);
     const replacement = try session.createWindow("replacement");
     try std.testing.expectEqual(first, session.orderedId(0).?);
     try std.testing.expectEqual(last, session.orderedId(1).?);
@@ -366,7 +382,7 @@ test "window lifecycle groups paired facts in atomic journal batches" {
     try std.testing.expectEqual(@as(u8, 2), session.journal.events.items[1].batch_count);
     try std.testing.expectEqual(@as(u8, 1), session.journal.events.items[2].batch_index);
     const second = try session.createWindow("second");
-    try session.closeWindow(first);
+    try session.closeWindow(first, null);
     const facts = session.journal.events.items;
     try std.testing.expectEqual(journal.Kind.window_closed, facts[facts.len - 2].kind);
     try std.testing.expectEqual(@as(u8, 2), facts[facts.len - 2].batch_count);
@@ -382,7 +398,7 @@ test "failed window close batch leaves both windows installed" {
     _ = try session.createWindow("second");
     try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
     const before = session.journal.events.items.len;
-    try std.testing.expectError(error.JournalNeedsRecovery, session.closeWindow(first));
+    try std.testing.expectError(error.JournalNeedsRecovery, session.closeWindow(first, null));
     try std.testing.expectEqual(@as(usize, 2), session.openCount());
     try std.testing.expectEqual(first, session.active_window);
     try std.testing.expectEqual(before, session.journal.events.items.len);
