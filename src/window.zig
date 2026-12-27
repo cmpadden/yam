@@ -273,8 +273,8 @@ pub const Window = struct {
         return self.panes.count();
     }
 
-    pub fn focusNext(self: *Window) void {
-        const current = self.focused_pane orelse return;
+    pub fn nextPane(self: *const Window) ?PaneId {
+        const current = self.focused_pane orelse return null;
         var candidate: ?PaneId = null;
         var wrapped: ?PaneId = null;
         var iterator = self.panes.keyIterator();
@@ -282,7 +282,7 @@ pub const Window = struct {
             if (wrapped == null or pane.* < wrapped.?) wrapped = pane.*;
             if (pane.* > current and (candidate == null or pane.* < candidate.?)) candidate = pane.*;
         }
-        self.focused_pane = candidate orelse wrapped;
+        return candidate orelse wrapped;
     }
 
     /// Grow the focused pane toward `direction` by `amount` cells. The tree
@@ -297,9 +297,9 @@ pub const Window = struct {
         }, bounds, amount);
     }
 
-    pub fn focusDirection(self: *Window, direction: Direction) void {
-        const current_id = self.focused_pane orelse return;
-        const current = (self.panes.get(current_id) orelse return).rect;
+    pub fn paneInDirection(self: *const Window, direction: Direction) ?PaneId {
+        const current_id = self.focused_pane orelse return null;
+        const current = (self.panes.get(current_id) orelse return null).rect;
         var best: ?PaneId = null;
         var best_overlap = false;
         var best_distance: u32 = std.math.maxInt(u32);
@@ -341,7 +341,7 @@ pub const Window = struct {
                 best_offset = offset;
             }
         }
-        if (best) |pane| self.focused_pane = pane;
+        return best;
     }
 
     pub fn nameSlice(self: *const Window) []const u8 {
@@ -403,12 +403,14 @@ test "directional focus follows nested geometry" {
     try window.computeRects(.{ .x = 0, .y = 0, .width = 81, .height = 25 }, &separators);
 
     window.focused_pane = top;
-    window.focusDirection(.down);
-    try std.testing.expectEqual(lower_left, window.focused_pane.?);
-    window.focusDirection(.right);
-    try std.testing.expectEqual(lower_right, window.focused_pane.?);
-    window.focusDirection(.up);
+    try std.testing.expectEqual(lower_left, window.paneInDirection(.down).?);
+    try std.testing.expectEqual(lower_left, window.nextPane().?);
     try std.testing.expectEqual(top, window.focused_pane.?);
+    window.focused_pane = lower_left;
+    try std.testing.expectEqual(lower_right, window.paneInDirection(.right).?);
+    window.focused_pane = lower_right;
+    try std.testing.expectEqual(top, window.paneInDirection(.up).?);
+    try std.testing.expectEqual(top, window.nextPane().?);
 }
 
 test "removing the focused pane collapses the tree" {

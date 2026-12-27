@@ -853,25 +853,11 @@ pub const Server = struct {
         if (targeted_window >= self.session.windows.len or self.session.windows[targeted_window] == null) return error.WindowNotFound;
         const original_active_window = self.session.active_window;
         const original_window_count = self.session.order_len;
-        if (operation == .pane_focus and (request.pane_id == std.math.maxInt(u32) or !self.session.windows[targeted_window].?.panes.contains(request.pane_id))) return error.PaneNotFound;
-        const original_target_focus = self.session.windows[targeted_window].?.focused_pane;
-        var routing_uncommitted = true;
-        errdefer if (routing_uncommitted) {
-            self.session.active_window = original_active_window;
-            if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
-        };
-        if (operation != .pane_focus and operation != .window_select and operation != .window_create and operation != .window_close and operation != .session_detach and operation != .window_list and operation != .pane_list and operation != .session_inspect) {
-            self.session.active_window = targeted_window;
-        }
-        const target_window = self.session.active();
-        if (request.pane_id != std.math.maxInt(u32) and (operation == .split or operation == .pane_send_keys or operation == .pane_resize)) {
-            if (!target_window.panes.contains(request.pane_id)) return error.PaneNotFound;
-            target_window.focused_pane = request.pane_id;
-        }
         var split_command_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = @splat(0);
         var split_cwd_buffer: [config_mod.Config.MaxLaunchText + 1]u8 = @splat(0);
         const intent: Intent = switch (operation) {
             .split => value: {
+                const target = try self.resolvePaneTarget(targeted_window, request.pane_id);
                 const direction: layout.SplitDirection = switch (request.directionValue() orelse return error.InvalidControl) {
                     .horizontal => .horizontal,
                     .vertical => .vertical,
@@ -884,66 +870,49 @@ pub const Server = struct {
                 @memcpy(split_cwd_buffer[0..cwd_bytes.len], cwd_bytes);
                 const command: ?[*:0]const u8 = if (command_bytes.len == 0) null else split_command_buffer[0..command_bytes.len :0].ptr;
                 const cwd: ?[*:0]const u8 = if (cwd_bytes.len == 0) null else split_cwd_buffer[0..cwd_bytes.len :0].ptr;
-                break :value .{ .split = .{ .direction = direction, .command = command, .cwd = cwd } };
+                break :value .{ .split = .{ .target = target, .direction = direction, .shell = .{ .path = shell, .command = command orelse self.launch_command }, .cwd = cwd } };
             },
-            .window_create => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_create = payload },
+            .window_create => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_create = .{ .name = payload, .shell = .{ .path = shell, .command = self.launch_command } } },
             .window_select => value: {
                 if (payload.len != 2) return error.InvalidControl;
                 const id = std.mem.readInt(u16, payload[0..2], .little);
                 if (id >= self.session.windows.len or self.session.windows[id] == null) return error.WindowNotFound;
                 break :value .{ .window_select = id };
             },
-            .window_rename => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_rename = payload },
+            .window_rename => if (payload.len == 0 or payload.len >= window_mod.NameMax) return error.InvalidControl else .{ .window_rename = .{ .window = targeted_window, .name = payload } },
             .window_close => if (payload.len != 0) return error.InvalidControl else .{ .window_close = targeted_window },
-            .pane_send_keys => if (payload.len == 0) return error.InvalidControl else .{ .pane_send_keys = payload },
-            .pane_focus => if (payload.len != 0 or request.pane_id == std.math.maxInt(u32)) return error.InvalidControl else .{ .pane_focus = request.pane_id },
+            .pane_send_keys => value: {
+                const target = try self.resolvePaneTarget(targeted_window, request.pane_id);
+                if (payload.len == 0) return error.InvalidControl;
+                break :value .{ .pane_send_keys = .{ .target = target, .bytes = payload } };
+            },
+            .pane_focus => value: {
+                if (request.pane_id == std.math.maxInt(layout.PaneId)) return error.PaneNotFound;
+                const target = try self.resolvePaneTarget(targeted_window, request.pane_id);
+                if (payload.len != 0) return error.InvalidControl;
+                break :value .{ .pane_focus = target };
+            },
             .pane_resize => value: {
+                const target = try self.resolvePaneTarget(targeted_window, request.pane_id);
                 if (payload.len != 3) return error.InvalidControl;
                 const direction = std.enums.fromInt(protocol.Control.ResizeDirection, payload[0]) orelse return error.InvalidControl;
                 const amount = std.mem.readInt(u16, payload[1..3], .little);
                 if (amount == 0) return error.InvalidControl;
-                break :value .{ .pane_resize = .{ .direction = switch (direction) {
+                break :value .{ .pane_resize = .{ .target = target, .direction = switch (direction) {
                     .left => .left,
                     .right => .right,
                     .up => .up,
                     .down => .down,
-                }, .amount = amount, .pane = if (request.pane_id == std.math.maxInt(u32)) null else request.pane_id } };
+                }, .amount = amount } };
             },
-            .pane_close => if (payload.len != 0) return error.InvalidControl else .{ .pane_close = if (request.pane_id == std.math.maxInt(u32)) target_window.focused_pane orelse return error.PaneNotFound else request.pane_id },
+            .pane_close => if (payload.len != 0) return error.InvalidControl else .{ .pane_close = try self.resolvePaneTarget(targeted_window, request.pane_id) },
             .session_detach => if (payload.len != 0) return error.InvalidControl else .session_detach,
             .window_list, .pane_list, .session_inspect, .session_delete, .pane_resolve, .pane_run, .pane_run_status, .pane_capture => unreachable,
         };
-        const retry_outcome = if (retry != null) try self.retryOutcome(request, intent, targeted_window) else null;
+        const retry_outcome = if (retry != null) try self.retryOutcome(request, intent) else null;
         if (retry) |key| try self.session.journal.beginRequest(.{ .request = key, .digest = digest.?, .outcome = retry_outcome.? });
         defer self.session.journal.pending_receipt = null;
-        const result_value = result: {
-            if (operation == .pane_focus) {
-                const switched = targeted_window != original_active_window;
-                const changed = switched or original_target_focus != request.pane_id;
-                try self.session.focusPane(targeted_window, request.pane_id);
-                break :result IntentResult{
-                    .window_id = targeted_window,
-                    .pane_id = request.pane_id,
-                    .effects = if (!changed) .{} else if (switched or self.session.active().zoomed) .layout_and_labels else .redraw_and_labels,
-                };
-            }
-            if (operation == .pane_close) {
-                // Restore the real selection before deciding which window
-                // replaces a closed one. Routing isn't a durable selection.
-                self.session.active_window = original_active_window;
-                const pane = intent.pane_close;
-                try self.session.closePane(targeted_window, pane, false, self.beforePaneDestroy());
-                break :result self.intentResult(.layout_and_labels);
-            }
-            break :result self.executeIntent(shell, self.launch_command, intent) catch |err| {
-                self.session.active_window = original_active_window;
-                if (self.session.windows[targeted_window]) |*window| window.focused_pane = original_target_focus;
-                return err;
-            };
-        };
-        if (operation != .window_select and operation != .window_create and operation != .pane_focus and self.session.windows[original_active_window] != null) self.session.active_window = original_active_window;
-        if ((operation == .pane_send_keys or operation == .pane_resize) and self.session.windows[targeted_window] != null) self.session.windows[targeted_window].?.focused_pane = original_target_focus;
-        routing_uncommitted = false;
+        const result_value = try self.executeIntent(intent);
         // A no-op can still need a durable receipt, but it does not invalidate
         // the checkpoint: receipts are recovered from the journal itself.
         if (retry != null) try self.session.journal.finishRequest();
@@ -971,7 +940,7 @@ pub const Server = struct {
                 }
             }
         }
-        const result = protocol.ControlResult{ .operation = request.operation, .window_id = if (retry_outcome) |value| value.window_id else result_value.window_id, .pane_id = if (retry_outcome) |value| value.pane_id else result_value.pane_id };
+        const result = protocol.ControlResult{ .operation = request.operation, .window_id = if (retry_outcome) |value| value.window_id else result_value.window_id, .pane_id = if (retry_outcome) |value| value.pane_id else result_value.pane_id orelse std.math.maxInt(layout.PaneId) };
         try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
         if (self.session.order_len == 0) self.stop();
     }
@@ -2179,19 +2148,42 @@ pub const Server = struct {
         snapshot_requested: bool = false,
     };
 
-    /// A validated session mutation independent of its caller. Prefix input
-    /// and local control frames both resolve into this closed vocabulary;
-    /// terminal presentation is a consequence, never part of the command.
+    const PaneTarget = struct {
+        window: session_mod.WindowId,
+        pane: layout.PaneId,
+
+        fn result(self: PaneTarget, effects: MutationEffects) IntentResult {
+            return .{ .window_id = self.window, .pane_id = self.pane, .effects = effects };
+        }
+    };
+
+    fn resolvePaneTarget(self: *const Server, window: session_mod.WindowId, requested_pane: layout.PaneId) !PaneTarget {
+        const target = &self.session.windows[window].?;
+        const pane = if (requested_pane == std.math.maxInt(layout.PaneId)) target.focused_pane orelse return error.PaneNotFound else requested_pane;
+        if (!target.panes.contains(pane)) return error.PaneNotFound;
+        return .{ .window = window, .pane = pane };
+    }
+
+    fn focusedTarget(self: *const Server) ?PaneTarget {
+        const id = self.session.active_window;
+        const window = &(self.session.windows[id] orelse return null);
+        return .{ .window = id, .pane = window.focused_pane orelse return null };
+    }
+
+    const ShellLaunch = @FieldType(pane_mod.Handle.Launch, "shell");
+
+    /// Input and control resolve selection once, before executing a mutation.
+    /// Neither transport nor terminal presentation is part of the intent.
     const Intent = union(enum) {
-        split: struct { direction: layout.SplitDirection, command: ?[*:0]const u8 = null, cwd: ?[*:0]const u8 = null },
-        window_create: []const u8,
+        split: struct { target: PaneTarget, direction: layout.SplitDirection, shell: ShellLaunch, cwd: ?[*:0]const u8 = null },
+        window_create: struct { name: []const u8, shell: ShellLaunch },
         window_select: session_mod.WindowId,
-        window_rename: []const u8,
+        window_rename: struct { window: session_mod.WindowId, name: []const u8 },
         window_close: session_mod.WindowId,
-        pane_send_keys: []const u8,
-        pane_focus: layout.PaneId,
-        pane_close: layout.PaneId,
-        pane_resize: struct { direction: window_mod.Direction, amount: u16, pane: ?layout.PaneId = null },
+        pane_send_keys: struct { target: PaneTarget, bytes: []const u8 },
+        pane_focus: PaneTarget,
+        pane_close: PaneTarget,
+        pane_resize: struct { target: PaneTarget, direction: window_mod.Direction, amount: u16 },
         session_detach,
     };
 
@@ -2206,96 +2198,98 @@ pub const Server = struct {
         const layout_and_labels: MutationEffects = .{ .view = .layout, .checkpoint = true, .labels_changed = true };
     };
 
-    const IntentResult = struct { window_id: session_mod.WindowId, pane_id: layout.PaneId, effects: MutationEffects };
+    const IntentResult = struct { window_id: session_mod.WindowId, pane_id: ?layout.PaneId, effects: MutationEffects };
 
-    /// Retry replies name the affected target, not incidental post-command
-    /// selection. Closures return the closed window and a no-pane sentinel.
-    fn retryOutcome(self: *Server, request: protocol.Control, intent: Intent, target: u16) !@import("request_receipt.zig").Outcome {
-        var window = target;
-        const pane: u32 = switch (intent) {
-            .split => self.session.windows[target].?.tree.next_pane_id,
-            .window_create => value: {
-                window = try self.session.availableWindow();
-                break :value 0;
-            },
-            .window_select => |id| value: {
-                window = id;
-                break :value self.session.windows[id].?.focused_pane orelse return error.PaneNotFound;
-            },
-            .pane_focus => |id| id,
-            .pane_resize => |change| change.pane orelse self.session.windows[target].?.focused_pane orelse return error.PaneNotFound,
-            .pane_close, .window_close => std.math.maxInt(u32),
-            .window_rename => self.session.windows[target].?.focused_pane orelse return error.PaneNotFound,
+    /// Predict the reply before the first fact commits so the receipt shares
+    /// its transaction. A retry returns this reply even if selection changed
+    /// or the target no longer exists.
+    fn retryOutcome(self: *const Server, request: protocol.Control, intent: Intent) !@import("request_receipt.zig").Outcome {
+        const reply: struct { window: session_mod.WindowId, pane: ?layout.PaneId } = switch (intent) {
+            .split => |split| .{ .window = split.target.window, .pane = self.session.windows[split.target.window].?.tree.next_pane_id },
+            .window_create => .{ .window = try self.session.availableWindow(), .pane = 0 },
+            .window_select => |id| .{ .window = id, .pane = self.session.windows[id].?.focused_pane orelse return error.PaneNotFound },
+            .window_rename => |rename| .{ .window = rename.window, .pane = self.session.windows[rename.window].?.focused_pane orelse return error.PaneNotFound },
+            .pane_focus => |target| .{ .window = target.window, .pane = target.pane },
+            .pane_resize => |change| .{ .window = change.target.window, .pane = change.target.pane },
+            .pane_close => |target| .{ .window = target.window, .pane = null },
+            .window_close => |id| .{ .window = id, .pane = null },
             else => return error.RequestUnsupported,
         };
-        return .{ .operation = request.operation, .window_id = window, .pane_id = pane };
+        return .{ .operation = request.operation, .window_id = reply.window, .pane_id = reply.pane orelse std.math.maxInt(layout.PaneId) };
     }
 
-    fn executeIntent(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8, intent: Intent) !IntentResult {
-        const effects: MutationEffects = switch (intent) {
-            .split => |split| changed: {
-                if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed;
-                break :changed .layout_and_labels;
+    fn executeIntent(self: *Server, intent: Intent) !IntentResult {
+        const session = &self.session;
+        return switch (intent) {
+            .split => |split| result: {
+                const pane = self.splitPaneWithLaunch(split.target.window, split.target.pane, split.direction, .{ .shell = split.shell }, split.cwd) catch |err| switch (err) {
+                    error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed => {
+                        self.diagnostics.spawn.record(err);
+                        return error.SplitLaunchFailed;
+                    },
+                    else => return err,
+                };
+                break :result (PaneTarget{ .window = split.target.window, .pane = pane }).result(.layout_and_labels);
             },
-            .window_create => |name| changed: {
+            .window_create => |create| result: {
                 const bounds = self.paneBounds();
-                const id = try createWindow(&self.session, shell, command, .{ .columns = bounds.width, .rows = bounds.height }, name, self.sessionId());
-                var panes = self.session.windows[id].?.panes.valueIterator();
+                const id = try createWindow(session, create.shell.path, create.shell.command, .{ .columns = bounds.width, .rows = bounds.height }, create.name, self.sessionId());
+                var panes = session.windows[id].?.panes.valueIterator();
                 while (panes.next()) |pane| if (pane.handle) |handle| handle.setAppearance(self.appearance);
-                break :changed .layout;
+                break :result self.windowResult(id, .layout);
             },
-            .window_select => |id| changed: {
-                const previous = self.session.active_window;
-                try self.session.selectWindow(id);
-                break :changed if (previous != self.session.active_window) .layout else .{};
+            .window_select => |id| result: {
+                const previous = session.active_window;
+                try session.selectWindow(id);
+                break :result self.windowResult(id, if (previous != id) .layout else .{});
             },
-            .window_rename => |name| changed: {
-                try setWindowName(&self.session, name);
-                break :changed .redraw;
+            .window_rename => |rename| result: {
+                try session.renameWindow(rename.window, rename.name);
+                break :result self.windowResult(rename.window, .redraw);
             },
-            .window_close => |id| changed: {
-                try self.session.closeWindow(id, self.beforePaneDestroy());
-                break :changed .layout_and_labels;
+            .window_close => |id| result: {
+                try session.closeWindow(id, self.beforePaneDestroy());
+                break :result self.windowResult(session.active_window, .layout_and_labels);
             },
-            .pane_send_keys => |bytes| input: {
-                try writeFocused(&self.session, bytes);
-                // The PTY poll path will dirty the frame if output arrives.
-                break :input .{};
+            .pane_send_keys => |send| result: {
+                try writePane(session, send.target, send.bytes);
+                // PTY output, not accepted input, damages the frame.
+                break :result send.target.result(.{});
             },
-            .pane_focus => |pane_id| changed: {
-                const window = self.session.active();
-                if (!window.panes.contains(pane_id)) return error.PaneNotFound;
-                if (window.focused_pane != pane_id) {
-                    try self.session.record(.pane_focused, .{ .window = self.session.active_window, .pane = pane_id }, .none);
-                    window.focused_pane = pane_id;
-                    break :changed if (window.zoomed) .layout_and_labels else .redraw_and_labels;
-                }
-                break :changed .{};
+            .pane_focus => |target| result: {
+                const window = &session.windows[target.window].?;
+                const switched = session.active_window != target.window;
+                const changed = switched or window.focused_pane != target.pane;
+                try session.focusPane(target.window, target.pane);
+                break :result target.result(if (!changed) .{} else if (switched or window.zoomed) .layout_and_labels else .redraw_and_labels);
             },
-            .pane_resize => |change| changed: {
-                const window = self.session.active();
-                const pane = change.pane orelse window.focused_pane orelse return error.PaneNotFound;
-                if (!try self.session.resizePane(pane, change.direction, self.paneBounds(), change.amount)) return error.InvalidResize;
-                break :changed .layout;
+            .pane_resize => |change| result: {
+                const target = change.target;
+                if (!try session.resizePane(target.window, target.pane, change.direction, self.paneBounds(), change.amount)) return error.InvalidResize;
+                break :result target.result(.layout);
             },
-            .pane_close => |pane_id| changed: {
-                try self.session.closePane(self.session.active_window, pane_id, false, self.beforePaneDestroy());
-                break :changed .layout_and_labels;
+            .pane_close => |target| result: {
+                try session.closePane(target.window, target.pane, false, self.beforePaneDestroy());
+                // Legacy (non-retry) close replies report the surviving selection.
+                break :result self.windowResult(session.active_window, .layout_and_labels);
             },
-            .session_detach => detached: {
+            .session_detach => result: {
                 try self.detach(); // Publishes the attachment change itself.
-                break :detached .{};
+                break :result self.windowResult(session.active_window, .{});
             },
         };
-        return self.intentResult(effects);
     }
 
-    fn intentResult(self: *const Server, effects: MutationEffects) IntentResult {
-        return .{
-            .window_id = self.session.active_window,
-            .pane_id = if (self.session.windows[self.session.active_window]) |window| window.focused_pane orelse std.math.maxInt(layout.PaneId) else std.math.maxInt(layout.PaneId),
-            .effects = effects,
-        };
+    fn windowResult(self: *const Server, id: session_mod.WindowId, effects: MutationEffects) IntentResult {
+        const pane = if (self.session.windows[id]) |*window| window.focused_pane else null;
+        return .{ .window_id = id, .pane_id = pane, .effects = effects };
+    }
+
+    fn executeInteractiveIntent(self: *Server, intent: Intent, effects: *InputEffects) !void {
+        const mutation = (try self.executeIntent(intent)).effects;
+        // The interactive loop publishes checkpoints with its relayout batch.
+        effects.layout_changed = effects.layout_changed or mutation.checkpoint or mutation.view == .layout;
+        effects.redraw = effects.redraw or mutation.view == .damage;
     }
 
     fn cancelCopyMode(self: *Server) void {
@@ -2312,8 +2306,7 @@ pub const Server = struct {
         self.ui.mode = .normal;
     }
 
-    /// Check committed focus only: control request routing can temporarily
-    /// select another pane without changing the attached client's focus.
+    /// Copy and paste belong to the committed focus, not to command targets.
     fn reconcileInputFocus(self: *Server) bool {
         const owner = self.ui.copyOwner();
         if (owner == null and self.paste_target == null) return false;
@@ -2418,12 +2411,12 @@ pub const Server = struct {
     }
 
     fn pasteFocused(self: *Server, text: []const u8, now_ms: u64, effects: *InputEffects) !void {
-        const window = self.session.active();
-        const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+        const target = self.focusedTarget() orelse return;
+        const pane = self.session.windows[target.window].?.panes.get(target.pane) orelse return;
         const handle = pane.handle orelse return;
         const encoded = try handle.encodePaste(self.allocator, text);
         defer self.allocator.free(encoded);
-        writeFocused(&self.session, encoded) catch |err| switch (err) {
+        self.executeInteractiveIntent(.{ .pane_send_keys = .{ .target = target, .bytes = encoded } }, effects) catch |err| switch (err) {
             // Don't send a partial paste or terminate the session for a full queue.
             error.PaneInputBackpressure => self.showNotice("Paste exceeds available pane input space", now_ms, effects),
             else => try self.reportInteractiveFailure(err, now_ms, effects),
@@ -2431,7 +2424,8 @@ pub const Server = struct {
     }
 
     fn writeInteractive(self: *Server, bytes: []const u8, now_ms: u64, effects: *InputEffects) !void {
-        writeFocused(&self.session, bytes) catch |err| switch (err) {
+        const target = self.focusedTarget() orelse return;
+        self.executeInteractiveIntent(.{ .pane_send_keys = .{ .target = target, .bytes = bytes } }, effects) catch |err| switch (err) {
             error.PaneInputBackpressure => self.showNotice("Pane input queue full; input discarded", now_ms, effects),
             else => try self.reportInteractiveFailure(err, now_ms, effects),
         };
@@ -2505,11 +2499,8 @@ pub const Server = struct {
         if (selected == null and !closesPaneMap(config, byte)) return;
         self.ui.clearLabels();
         if (selected) |pane_id| {
-            const window = session.active();
-            if (window.panes.contains(pane_id)) {
-                const previous = window.focused_pane;
-                if (previous != pane_id) try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane_id }, .none);
-                window.focused_pane = pane_id;
+            if (session.active().panes.contains(pane_id)) {
+                try self.executeInteractiveIntent(.{ .pane_focus = .{ .window = session.active_window, .pane = pane_id } }, effects);
             }
         }
         effects.redraw = true;
@@ -2528,8 +2519,7 @@ pub const Server = struct {
                     windows.refresh(session);
                     if (windows.selectedId()) |id| {
                         self.ui.mode.deinit();
-                        try session.selectWindow(id);
-                        effects.layout_changed = true;
+                        try self.executeInteractiveIntent(.{ .window_select = id }, effects);
                     }
                 },
                 .pastes => |selected| {
@@ -2579,9 +2569,7 @@ pub const Server = struct {
             // Dismiss the modal so a rejected commit's notice can be shown.
             const accepted = name.*;
             self.ui.mode = .normal;
-            try setWindowName(&self.session, accepted.slice());
-            // A checkpoint records window names as mux metadata.
-            effects.layout_changed = true;
+            try self.executeInteractiveIntent(.{ .window_rename = .{ .window = self.session.active_window, .name = accepted.slice() } }, effects);
         } else if (config.matches(.rename_cancel, byte)) {
             self.ui.mode = .normal;
         } else if (config.matches(.rename_backspace, byte) and name.len > 0) {
@@ -2623,10 +2611,12 @@ pub const Server = struct {
     /// again without the prefix. Returns true when the byte was consumed.
     fn handleRepeatByte(self: *Server, config: *const config_mod.Config, byte: u8, now_ms: u64, effects: *InputEffects) !bool {
         if (!self.ui.repeatActive(now_ms)) return false;
-        if (self.ui.repeat.?.table == .resize and resizeDirection(config, byte) != null) {
-            if (try resizeFocusedPane(&self.session, self.paneBounds(), config, byte)) effects.layout_changed = true;
-            self.ui.refreshRepeat(now_ms);
-            return true;
+        if (self.ui.repeat.?.table == .resize) {
+            if (resizeDirection(config, byte)) |direction| {
+                try self.resizeInteractive(direction, config.pane_resize_step, effects);
+                self.ui.refreshRepeat(now_ms);
+                return true;
+            }
         }
         self.ui.clearRepeat();
         return false;
@@ -2644,12 +2634,10 @@ pub const Server = struct {
         } else if (config.matches(.new_window, byte)) {
             var name: [32]u8 = undefined;
             const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
-            _ = self.executeIntent(context.shell, context.command, .{ .window_create = value }) catch |err| {
+            self.executeInteractiveIntent(.{ .window_create = .{ .name = value, .shell = .{ .path = context.shell, .command = context.command } } }, effects) catch |err| {
                 if (err == error.JournalLimitReached) return err;
                 self.diagnostics.spawn.record(err);
-                return;
             };
-            effects.layout_changed = true;
         } else if (config.matches(.next_window, byte)) {
             try session.nextWindow(1);
             effects.layout_changed = true;
@@ -2691,82 +2679,52 @@ pub const Server = struct {
             const latest = session.paste_history.latest();
             if (latest.len != 0) try self.pasteFocused(latest, now_ms, effects);
         } else if (config.spawnBinding(byte)) |binding| {
-            if (try self.splitFocusedPane(context, binding.direction, binding.commandPtr(), binding.cwdPtr())) effects.layout_changed = true;
+            try self.splitInteractive(binding.direction, .{ .path = context.shell, .command = binding.commandPtr() }, binding.cwdPtr(), effects);
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
             const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
-            _ = self.executeIntent(context.shell, context.command, .{ .split = .{ .direction = direction } }) catch |err| switch (err) {
-                error.ControlFailed => return,
-                error.JournalLimitReached => return err,
-                else => {
-                    self.diagnostics.spawn.record(err);
-                    return;
-                },
+            self.splitInteractive(direction, .{ .path = context.shell, .command = context.command }, null, effects) catch |err| {
+                if (err == error.JournalLimitReached) return err;
+                self.diagnostics.spawn.record(err);
             };
-            effects.layout_changed = true;
         } else if (config.matches(.focus_next, byte)) {
-            const window = session.active();
-            const previous = window.focused_pane;
-            window.focusNext();
-            try self.recordFocusChange(previous, effects);
-            effects.redraw = true;
+            try self.focusInteractive(session.active().nextPane(), effects);
         } else if (config.matches(.focus_left, byte) or config.matches(.focus_down, byte) or config.matches(.focus_up, byte) or config.matches(.focus_right, byte)) {
-            const window = session.active();
-            const previous = window.focused_pane;
             const direction: window_mod.Direction = if (config.matches(.focus_left, byte)) .left else if (config.matches(.focus_down, byte)) .down else if (config.matches(.focus_up, byte)) .up else .right;
-            window.focusDirection(direction);
-            try self.recordFocusChange(previous, effects);
-            effects.redraw = true;
-        } else if (resizeDirection(config, byte) != null) {
-            if (try resizeFocusedPane(session, self.paneBounds(), config, byte)) effects.layout_changed = true;
+            try self.focusInteractive(session.active().paneInDirection(direction), effects);
+        } else if (resizeDirection(config, byte)) |direction| {
+            try self.resizeInteractive(direction, config.pane_resize_step, effects);
             ui.startRepeat(.resize, now_ms);
         } else if (config.matches(.close_pane, byte)) {
-            const window = session.active();
-            if (window.focused_pane) |pane| {
-                try session.closePane(session.active_window, pane, false, self.beforePaneDestroy());
-            }
-            effects.layout_changed = true;
+            if (self.focusedTarget()) |target| try self.executeInteractiveIntent(.{ .pane_close = target }, effects);
         }
     }
 
-    fn recordFocusChange(self: *Server, previous: ?layout.PaneId, effects: *InputEffects) !void {
-        const session = &self.session;
-        const window = session.active();
-        const pane = window.focused_pane orelse return;
-        if (pane == previous) return;
-        // Directional navigation prepared its choice in the focus slot. Put
-        // back the old value before the fallible commit, then publish it.
-        window.focused_pane = previous;
-        try session.record(.pane_focused, .{ .window = session.active_window, .pane = pane }, .none);
-        window.focused_pane = pane;
-        effects.layout_changed = true;
+    fn focusInteractive(self: *Server, pane: ?layout.PaneId, effects: *InputEffects) !void {
+        if (pane) |id| try self.executeInteractiveIntent(.{ .pane_focus = .{ .window = self.session.active_window, .pane = id } }, effects);
+        effects.redraw = true;
     }
 
-    /// Splits the focused pane and gives the new pane its own process. A
-    /// failed spawn or attach rolls the split back and is tolerated: the
-    /// session keeps running and the failure is recorded in diagnostics.
-    /// Returns true when the tree changed.
-    fn splitFocusedPane(self: *Server, context: *const InputContext, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
-        return self.splitFocusedPaneWithLaunch(context.shell, direction, command, cwd);
-    }
-
-    fn splitFocusedPaneWithLaunch(self: *Server, shell: [*:0]const u8, direction: layout.SplitDirection, command: ?[*:0]const u8, cwd: ?[*:0]const u8) !bool {
-        const window = self.session.active();
-        const split_source = window.focused_pane orelse {
-            self.diagnostics.spawn.record(error.NoFocusedPane);
-            return false;
-        };
-        _ = self.splitPaneWithLaunch(self.session.active_window, split_source, direction, .{ .shell = .{ .path = shell, .command = command } }, cwd) catch |err| switch (err) {
-            error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed => {
-                self.diagnostics.spawn.record(err);
-                return false;
-            },
+    fn resizeInteractive(self: *Server, direction: window_mod.Direction, amount: u16, effects: *InputEffects) !void {
+        const target = self.focusedTarget() orelse return;
+        self.executeInteractiveIntent(.{ .pane_resize = .{ .target = target, .direction = direction, .amount = amount } }, effects) catch |err| switch (err) {
+            error.InvalidResize => {}, // At a layout edge: keep the repeat binding active.
             else => return err,
         };
-        return true;
+    }
+
+    fn splitInteractive(self: *Server, direction: layout.SplitDirection, shell: ShellLaunch, cwd: ?[*:0]const u8, effects: *InputEffects) !void {
+        const target = self.focusedTarget() orelse {
+            self.diagnostics.spawn.record(error.NoFocusedPane);
+            return;
+        };
+        self.executeInteractiveIntent(.{ .split = .{ .target = target, .direction = direction, .shell = shell, .cwd = cwd } }, effects) catch |err| switch (err) {
+            error.SplitLaunchFailed => {}, // The launch failure was recorded by the executor.
+            else => return err,
+        };
     }
 
     const SplitLaunch = union(enum) {
-        shell: @FieldType(pane_mod.Handle.Launch, "shell"),
+        shell: ShellLaunch,
         direct: struct { argv: @FieldType(pane_mod.Handle.Launch, "argv"), control: *PendingControl },
     };
 
@@ -2774,12 +2732,12 @@ pub const Server = struct {
         const session = &self.session;
         try session.journal.checkAppendAllowed(false);
         const window = &session.windows[window_id].?;
-        const focus = window.focused_pane orelse return error.PaneNotFound;
+        const direct = launch == .direct;
+        const focus = if (direct) window.focused_pane orelse return error.PaneNotFound else null;
         var candidate = try window.tree.cloneLive(session.allocator);
         defer candidate.deinit();
         const pane = try candidate.splitPane(split_source, direction);
         _ = try @import("mux_geometry.zig").capture(&candidate);
-        const direct = launch == .direct;
         if (direct and !candidate.fits(self.paneBoundsAt(self.size, null))) return error.InvalidResize;
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
@@ -2906,7 +2864,7 @@ fn controlErrorCode(err: anyerror) ?protocol.ControlError.Code {
         error.NotARun => .not_a_run,
         error.CaptureFailed => .capture_failed,
         error.InvalidResize => .invalid_resize,
-        error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed, error.ControlFailed => .spawn_failed,
+        error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed, error.SplitLaunchFailed => .spawn_failed,
         error.TooManyWindows, error.TooManyNodes, error.PaneIdentityExhausted, error.PaneInputBackpressure, error.RunInputClosed, error.InvalidMuxGeometry, error.ResizeFailed => .operation_failed,
         error.RequestConflict => .request_conflict,
         error.RequestExpired => .request_expired,
@@ -2943,13 +2901,6 @@ fn resizeDirection(config: *const config_mod.Config, byte: u8) ?window_mod.Direc
     return null;
 }
 
-fn resizeFocusedPane(session: *session_mod.Session, bounds: layout.Rect, config: *const config_mod.Config, key: u8) !bool {
-    const direction = resizeDirection(config, key) orelse return false;
-    const window = session.active();
-    const pane = window.focused_pane orelse return false;
-    return session.resizePane(pane, direction, bounds, config.pane_resize_step);
-}
-
 fn isPrintable(byte: u8) bool {
     return byte >= 0x20 and byte < 0x7f;
 }
@@ -2958,12 +2909,11 @@ fn ordinaryInputEnd(input: []const u8, start: usize, prefix: u8) usize {
     return std.mem.indexOfScalarPos(u8, input, start, prefix) orelse input.len;
 }
 
-fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
-    const window = session.active();
-    const pane_id = window.focused_pane orelse return;
-    const pane = window.panes.getPtr(pane_id) orelse return;
+fn writePane(session: *session_mod.Session, target: Server.PaneTarget, bytes: []const u8) !void {
+    const window = &session.windows[target.window].?;
+    const pane = window.panes.getPtr(target.pane) orelse return error.PaneNotFound;
     const input = try pane.prepareInput(bytes.len);
-    try session.record(.pane_input_accepted, .{ .window = session.active_window, .pane = pane_id }, .{ .bytes = bytes.len });
+    try session.record(.pane_input_accepted, .{ .window = target.window, .pane = target.pane }, .{ .bytes = bytes.len });
     input.appendPrepared(bytes);
     // A failed write cannot make progress on a later POLLOUT. Its caller
     // reports the error; discard the undeliverable remainder here.
@@ -2971,14 +2921,6 @@ fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
         input.discard();
         return err;
     };
-}
-
-fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
-    const window = session.active();
-    const prepared = journal.Event.Detail.Name.fromSlice(name);
-    try session.record(.window_renamed, .{ .window = session.active_window }, .{ .window_name = prepared });
-    @memset(&window.name, 0);
-    @memcpy(window.name[0..prepared.length], prepared.bytes[0..prepared.length]);
 }
 
 fn terminalSize(fd: c_int) !attachment.Size {
@@ -3076,7 +3018,7 @@ test "render emits the configured terminal title only when the payload changes" 
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;"));
     server.presentation.output.bytes.clearRetainingCapacity();
 
-    try setWindowName(&server.session, "build");
+    try server.session.renameWindow(server.session.active_window, "build");
     try server.render(options);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;work:0 build\x1b\\"));
     try std.testing.expectEqualStrings("work:0 build", server.presentation.title.?.slice());
@@ -3270,7 +3212,7 @@ test "prefix zoom fills the terminal and restores the split view" {
     try server.handleInput(&context, toggle, &effects);
     try std.testing.expect(!window.zoomed);
 
-    try std.testing.expect(try server.splitFocusedPaneWithLaunch(shell, .horizontal, null, null));
+    try testSplit(&server, shell, .horizontal, null);
     try server.setSidebar(24);
     const focused = window.focused_pane.?;
     const left = window.panes.get(0).?;
@@ -3320,7 +3262,7 @@ test "sidebar toggle resizes PTYs without changing split ratios or journaling" {
     const second = try createWindow(&server.session, shell, null, server.size, "logs", null);
     try server.session.selectWindow(first);
     const window = server.session.active();
-    try std.testing.expect(try server.splitFocusedPaneWithLaunch(shell, .horizontal, null, null));
+    try testSplit(&server, shell, .horizontal, null);
     try server.relayout();
     var config: config_mod.Config = .{};
     config_mod.parseLine(&config, "sidebar-width = 34");
@@ -3496,7 +3438,7 @@ test "failed split commit preserves live tree focus and pane identities" {
     const next = tree.next_pane_id;
     const focus = server.session.active().focused_pane;
     try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/nonexistent/yam/events.log"));
-    try std.testing.expectError(error.JournalNeedsRecovery, server.splitFocusedPaneWithLaunch("/bin/sh", .vertical, null, null));
+    try std.testing.expectError(error.JournalNeedsRecovery, testSplit(&server, "/bin/sh", .vertical, null));
     try std.testing.expectEqualDeep(before, tree.nodes.items);
     try std.testing.expectEqual(next, tree.next_pane_id);
     try std.testing.expectEqual(focus, server.session.active().focused_pane);
@@ -3575,7 +3517,7 @@ test "failed input bookkeeping does not enqueue terminal bytes for later deliver
     defer session.deinit();
     _ = try createWindow(&session, "/bin/sh", null, .{ .columns = 80, .rows = 24 }, "work", null);
     try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
-    try std.testing.expectError(error.JournalNeedsRecovery, writeFocused(&session, "must not be delivered"));
+    try std.testing.expectError(error.JournalNeedsRecovery, writePane(&session, .{ .window = session.active_window, .pane = 0 }, "must not be delivered"));
     try std.testing.expect(!session.active().panes.get(0).?.inputPending());
 }
 
@@ -3584,7 +3526,7 @@ test "failed rename commit preserves the prior window name" {
     defer server.deinit();
     _ = try server.session.createWindow("before");
     try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/nonexistent/yam/events.log"));
-    try std.testing.expectError(error.JournalNeedsRecovery, setWindowName(&server.session, "after"));
+    try std.testing.expectError(error.JournalNeedsRecovery, server.session.renameWindow(server.session.active_window, "after"));
     try std.testing.expectEqualStrings("before", server.session.active().nameSlice());
 }
 
@@ -4009,7 +3951,15 @@ fn testInputServer(shell: [*:0]const u8) !Server {
     return server;
 }
 
+fn testSplit(server: *Server, shell: [*:0]const u8, direction: layout.SplitDirection, cwd: ?[*:0]const u8) !void {
+    _ = try server.executeIntent(.{ .split = .{ .target = server.focusedTarget().?, .direction = direction, .shell = .{ .path = shell, .command = null }, .cwd = cwd } });
+}
+
 fn testControl(server: *Server, operation: protocol.Control.Operation, window: u16, pane: u32, payload: []const u8) !void {
+    _ = try testControlReply(server, operation, window, pane, payload, null);
+}
+
+fn testControlReply(server: *Server, operation: protocol.Control.Operation, window: u16, pane: u32, payload: []const u8, retry: ?@import("request_receipt.zig").Request) !protocol.ControlResult {
     server.launch_shell = "/bin/sh";
     var control: PendingControl = .{ .connection = undefined };
     defer control.output.deinit(server.allocator);
@@ -4019,7 +3969,11 @@ fn testControl(server: *Server, operation: protocol.Control.Operation, window: u
         .direction = 0,
         .window_id = window,
         .pane_id = pane,
-    }, payload, null);
+    }, payload, retry);
+    const message = (try protocol.decode(&control.output.bytes)) orelse return error.TestExpectedControlReply;
+    try std.testing.expectEqual(protocol.Tag.control_result, message.tag);
+    try std.testing.expectEqual(@sizeOf(protocol.ControlResult), message.payload.len);
+    return std.mem.bytesAsValue(protocol.ControlResult, message.payload[0..@sizeOf(protocol.ControlResult)]).*;
 }
 
 fn testStartCopy(server: *Server) !pane_mod.Handle {
@@ -4041,7 +3995,7 @@ fn expectCopyCleared(ui: *const UiState) !void {
     try std.testing.expect(ui.mode == .normal);
 }
 
-test "committed control focus clears copy mode but temporary routing does not" {
+test "committed control focus clears copy mode but targeted send does not" {
     var server = try testInputServer("/bin/sh");
     defer server.deinit();
     const first = server.session.active_window;
@@ -4064,6 +4018,103 @@ test "committed control focus clears copy mode but temporary routing does not" {
     try std.testing.expect(!handle.hasSelection());
     try testControl(&server, .pane_focus, first, 0, "");
     try expectCopyCleared(&server.ui);
+}
+
+test "background pane intents use explicit targets and retry without reselection" {
+    const no_pane = std.math.maxInt(layout.PaneId);
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const main = server.session.active_window;
+    const background = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(main);
+    const window = &server.session.windows[background].?;
+    const start = server.session.journal.events.items.len;
+
+    try testControl(&server, .split, background, no_pane, "");
+    try std.testing.expectEqual(@as(?layout.PaneId, 1), window.focused_pane);
+    const width = window.panes.get(0).?.rect.width;
+    const grow_right = &.{ @backingInt(protocol.Control.ResizeDirection.right), 3, 0 };
+    const resize_retry = @import("request_receipt.zig").Request{ .id = @splat(1), .base_sequence = server.session.journal.next_sequence };
+    const resize = try testControlReply(&server, .pane_resize, background, 0, grow_right, resize_retry);
+    try std.testing.expectEqual(background, resize.window_id);
+    try std.testing.expectEqual(@as(layout.PaneId, 0), resize.pane_id);
+    try std.testing.expect(window.panes.get(0).?.rect.width > width);
+    try testControl(&server, .pane_send_keys, background, 0, "echo test\n");
+    try testControl(&server, .window_rename, background, no_pane, "renamed");
+    try std.testing.expectEqualStrings("renamed", window.nameSlice());
+    try std.testing.expectEqualStrings("main", server.session.active().nameSlice());
+    try std.testing.expectEqual(@as(?layout.PaneId, 1), window.focused_pane);
+
+    const close_retry = @import("request_receipt.zig").Request{ .id = @splat(2), .base_sequence = server.session.journal.next_sequence };
+    server.session.journal.limit_reached = true;
+    try std.testing.expectError(error.JournalLimitReached, testControlReply(&server, .pane_close, background, no_pane, "", close_retry));
+    try std.testing.expectEqual(@as(?layout.PaneId, 1), window.focused_pane);
+    try std.testing.expectEqual(main, server.session.active_window);
+    try std.testing.expectEqual(close_retry.base_sequence, server.session.journal.next_sequence);
+    try std.testing.expectEqual(null, server.session.journal.pending_receipt);
+    server.session.journal.limit_reached = false;
+
+    try testControl(&server, .split, background, 0, "");
+    try std.testing.expectEqual(@as(?layout.PaneId, 2), window.focused_pane);
+    const legacy_close = try testControlReply(&server, .pane_close, background, 0, "", null);
+    try std.testing.expectEqual(main, legacy_close.window_id);
+    try std.testing.expectEqual(@as(layout.PaneId, 0), legacy_close.pane_id);
+    try testControl(&server, .pane_close, background, 1, "");
+    const closed = try testControlReply(&server, .pane_close, background, no_pane, "", close_retry);
+    try std.testing.expectEqual(background, closed.window_id);
+    try std.testing.expectEqual(no_pane, closed.pane_id);
+    try std.testing.expectEqual(null, server.session.windows[background]);
+    try std.testing.expectEqual(main, server.session.active_window);
+
+    const events = server.session.journal.events.items[start..];
+    const kinds = [_]journal.Kind{ .pane_split, .pane_resized, .pane_input_accepted, .window_renamed, .pane_split, .pane_closed, .pane_closed, .pane_closed, .window_closed };
+    try std.testing.expectEqual(kinds.len, events.len);
+    for (events, kinds) |event, kind| {
+        try std.testing.expectEqual(kind, event.kind);
+        try std.testing.expectEqual(@as(?session_mod.WindowId, background), event.target.window);
+    }
+    try std.testing.expectEqual(@as(?layout.PaneId, 0), events[1].target.pane);
+    try std.testing.expectEqual(@as(?layout.PaneId, 0), events[2].target.pane);
+    try std.testing.expectEqual(@as(?layout.PaneId, 0), events[4].split_source);
+    const sequence = server.session.journal.next_sequence;
+    try std.testing.expectEqualDeep(closed, try testControlReply(&server, .pane_close, background, no_pane, "", close_retry));
+    try std.testing.expectEqualDeep(resize, try testControlReply(&server, .pane_resize, background, 0, grow_right, resize_retry));
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
+}
+
+test "interactive focus and repeat resize commit the resolved pane" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    try testSplit(&server, "/bin/sh", .horizontal, null);
+    try server.relayout();
+    const window = server.session.active();
+    const config: config_mod.Config = .{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const focus_left = config.binding(.focus_left).keys[0];
+    const resize_right = config.binding(.resize_right).keys[0];
+    var effects: Server.InputEffects = .{};
+    const start = server.session.journal.events.items.len;
+    try server.handleInput(&context, &.{ config.prefix, focus_left, config.prefix, resize_right, resize_right }, &effects);
+    try std.testing.expect(effects.layout_changed);
+    try std.testing.expectEqual(@as(?layout.PaneId, 0), window.focused_pane);
+    const events = server.session.journal.events.items[start..];
+    const kinds = [_]journal.Kind{ .pane_focused, .pane_resized, .pane_resized };
+    try std.testing.expectEqual(kinds.len, events.len);
+    for (events, kinds) |event, kind| {
+        try std.testing.expectEqual(kind, event.kind);
+        try std.testing.expectEqual(@as(?layout.PaneId, 0), event.target.pane);
+    }
+
+    // Without a separator on this axis, control rejects the resize while
+    // interactive input consumes it and still arms repeat.
+    const resize_up = config.binding(.resize_up).keys[0];
+    const sequence = server.session.journal.next_sequence;
+    try std.testing.expectError(error.InvalidResize, testControl(&server, .pane_resize, server.session.active_window, 0, &.{ @backingInt(protocol.Control.ResizeDirection.up), 1, 0 }));
+    effects = .{};
+    try server.handleInput(&context, &.{ config.prefix, resize_up, resize_up }, &effects);
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expect(server.ui.repeat != null);
 }
 
 test "control closures release copy state only after successful commit" {
@@ -4539,7 +4590,7 @@ test "prefix split inherits the focused shell cwd without an OSC report" {
     try std.testing.expect(effects.layout_changed);
     try waitForPaneCwd(window.panes.get(window.focused_pane.?).?.handle.?, "/dev");
 
-    try std.testing.expect(try server.splitFocusedPaneWithLaunch(shell, .vertical, null, "/"));
+    try testSplit(&server, shell, .vertical, "/");
     try waitForPaneCwd(window.panes.get(window.focused_pane.?).?.handle.?, "/");
 }
 
