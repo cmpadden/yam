@@ -1,5 +1,6 @@
 const std = @import("std");
 const transport = @import("transport.zig");
+const durability = @import("durability.zig");
 
 const c = @import("c");
 
@@ -227,8 +228,26 @@ pub fn discover(allocator: std.mem.Allocator) ![]Discovery {
         const paths = Paths.init(record.id) catch continue;
         const state = liveness(&paths, record);
         if (state == .stale) {
-            transport.removeStaleSocket(paths.socketPath().ptr) catch continue;
-            remove(paths.metadataPath().ptr) catch continue;
+            const state_paths = durability.Paths.init(record.id) catch continue;
+            var owner = durability.Owner.acquire(state_paths.ownerPath().ptr) catch |err| {
+                if (err == error.SessionAlreadyLive) {
+                    const current = read(paths.metadataPath().ptr) catch continue;
+                    if (std.mem.eql(u8, current.id.slice(), record.id.slice()))
+                        try results.append(allocator, .{ .record = current, .liveness = .indeterminate });
+                }
+                continue;
+            };
+            defer owner.deinit();
+            // The initial snapshot may have been replaced while we probed it.
+            const current = read(paths.metadataPath().ptr) catch continue;
+            if (!std.mem.eql(u8, current.id.slice(), record.id.slice())) continue;
+            const current_state = liveness(&paths, current);
+            if (current_state == .stale) {
+                transport.removeStaleSocket(paths.socketPath().ptr) catch continue;
+                remove(paths.metadataPath().ptr) catch continue;
+            } else {
+                try results.append(allocator, .{ .record = current, .liveness = current_state });
+            }
             continue;
         }
         try results.append(allocator, .{ .record = record, .liveness = state });
@@ -312,6 +331,27 @@ test "registry discovery removes only a confirmed stale record" {
     try publish(paths.metadataPath().ptr, .{ .id = paths.id, .pid = 0, .created_unix_seconds = 1, .window_count = 0, .attached = false, .name = [_]u8{ 't', 'e', 's', 't' } ++ @as([59]u8, @splat(0)), .name_len = 4 });
     const records = try discover(std.testing.allocator);
     defer std.testing.allocator.free(records);
+    try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
+}
+
+test "discovery cannot remove stale metadata while the owner lock is held" {
+    const id = try transport.SessionId.generate();
+    const paths = try Paths.init(id);
+    const state_paths = try durability.Paths.init(id);
+    defer durability.removeSession(state_paths.eventsPath().ptr);
+    defer remove(paths.metadataPath().ptr) catch {};
+    var owner = try durability.Owner.acquire(state_paths.ownerPath().ptr);
+    defer owner.deinit();
+    var record = Record.current(id, 0, false);
+    record.pid = 0;
+    try record.setName("stale");
+    try publish(paths.metadataPath().ptr, record);
+    const first = try discover(std.testing.allocator);
+    std.testing.allocator.free(first);
+    _ = try read(paths.metadataPath().ptr);
+    owner.deinit();
+    const second = try discover(std.testing.allocator);
+    std.testing.allocator.free(second);
     try std.testing.expectError(error.RegistryReadFailed, read(paths.metadataPath().ptr));
 }
 
