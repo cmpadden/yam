@@ -12,9 +12,6 @@ yam (yet another multiplexer) is a terminal multiplexer with persistent sessions
 curl -fsSL https://raw.githubusercontent.com/cmpadden/yam/main/scripts/install.sh | sh
 ```
 
-If you have live sessions on 0.2.0, see
-[Upgrading from 0.2.0](docs/usage.md#upgrading-from-020) before upgrading.
-
 ## Quick start
 
 ```sh
@@ -27,8 +24,7 @@ Use `yam --help` or `yam <command> --help` for CLI usage.
 
 ## Agent skills
 
-yam ships a skill for running commands in a visible split without stealing
-focus, waiting for the real exit result, and reading pane output.
+yam ships a skill for agents to manage sessions and task delegation.
 
 ```sh
 yam skills list
@@ -38,12 +34,6 @@ yam skills install claude --project --dry-run
 ```
 
 Add `--project` to install locally. See the [agent guide](docs/usage.md#coding-agents).
-
-## Architecture
-
-Leave your shells running and [reconnect locally or over SSH](ARCHITECTURE.md#attaching-locally-or-over-ssh).
-If the daemon crashes, yam [restores your windows and panes](ARCHITECTURE.md#durability-and-recovery)
-with fresh shells.
 
 ## Bindings
 
