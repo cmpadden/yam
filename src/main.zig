@@ -365,30 +365,89 @@ fn sendMutation(path: [*:0]const u8, request: protocol.Control, payload: []const
     return if (retry) |value| client.requestControlRetry(path, request, payload, value) else client.requestControl(path, request, payload);
 }
 
+const CliTarget = struct {
+    session: ?[]const u8 = null,
+    window: ?u16 = null,
+    pane: ?u32 = null,
+
+    fn parseId(comptime T: type, text: []const u8) !T {
+        const id = std.fmt.parseInt(T, text, 10) catch return error.InvalidCommand;
+        if (id == std.math.maxInt(T)) return error.InvalidCommand;
+        return id;
+    }
+
+    fn option(self: *CliTarget, value: []const u8, args: anytype, allow_pane: bool) !bool {
+        if (std.mem.eql(u8, value, "--session")) {
+            if (self.session != null) return error.InvalidCommand;
+            self.session = args.next() orelse return error.InvalidCommand;
+        } else if (std.mem.eql(u8, value, "--window")) {
+            if (self.window != null) return error.InvalidCommand;
+            self.window = try parseId(u16, args.next() orelse return error.InvalidCommand);
+        } else if (allow_pane and std.mem.eql(u8, value, "--pane")) {
+            if (self.pane != null) return error.InvalidCommand;
+            self.pane = try parseId(u32, args.next() orelse return error.InvalidCommand);
+        } else return false;
+        return true;
+    }
+};
+
+const TestArgs = struct {
+    values: []const []const u8,
+    index: usize = 0,
+
+    fn next(self: *TestArgs) ?[]const u8 {
+        if (self.index == self.values.len) return null;
+        defer self.index += 1;
+        return self.values[self.index];
+    }
+};
+
+test "CLI targets reject reserved IDs and duplicate arguments" {
+    for ([_][]const []const u8{
+        &.{ "list", "--window", "65535" },
+        &.{ "close", "--window", "65535" },
+        &.{ "focus", "65535" },
+        &.{ "list", "--window", "1", "--window", "2" },
+    }) |values| {
+        var args: TestArgs = .{ .values = values };
+        try std.testing.expectError(error.InvalidCommand, windowCommand(&args, null));
+    }
+    for ([_][]const []const u8{
+        &.{ "list", "--window", "65535" },
+        &.{ "close", "4294967295" },
+        &.{ "focus", "--pane", "4294967295" },
+        &.{ "resize", "left", "--window", "65535" },
+        &.{ "resize", "left", "5", "6" },
+        &.{ "send-keys", "--pane", "4294967295" },
+        &.{ "split", "-v", "--pane", "4294967295" },
+        &.{ "close", "1", "--pane", "2" },
+        &.{ "close", "--session" },
+    }) |values| {
+        var args: TestArgs = .{ .values = values };
+        try std.testing.expectError(error.InvalidCommand, paneCommand(&args, undefined, null));
+    }
+    try std.testing.expectEqual(@as(u16, 65534), try CliTarget.parseId(u16, "65534"));
+    try std.testing.expectEqual(@as(u32, 4294967294), try CliTarget.parseId(u32, "4294967294"));
+}
+
 fn windowCommand(args: anytype, retry: ?@import("request_receipt.zig").Request) !void {
     const action = args.next() orelse return error.InvalidCommand;
     const operation: protocol.Control.Operation = if (std.mem.eql(u8, action, "list")) .window_list else if (std.mem.eql(u8, action, "create")) .window_create else if (std.mem.eql(u8, action, "focus")) .window_select else if (std.mem.eql(u8, action, "rename")) .window_rename else if (std.mem.eql(u8, action, "close")) .window_close else return error.UnknownSubcommand;
     var argument: ?[]const u8 = null;
-    var session_name: ?[]const u8 = null;
-    var target_window: ?u16 = null;
+    var target: CliTarget = .{};
     while (args.next()) |value| {
-        if (std.mem.eql(u8, value, "--session")) {
-            if (session_name != null) return error.InvalidCommand;
-            session_name = args.next() orelse return error.InvalidCommand;
-        } else if (std.mem.eql(u8, value, "--window")) {
-            if (target_window != null) return error.InvalidCommand;
-            target_window = try std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10);
-        } else if (argument == null) {
-            argument = value;
-        } else return error.InvalidCommand;
+        if (try target.option(value, args, false)) continue;
+        if (argument == null) argument = value else return error.InvalidCommand;
     }
+    const session_name = target.session;
+    const target_window = target.window;
     var id_bytes: [2]u8 = undefined;
     if (operation == .window_create and target_window != null) return error.InvalidCommand;
     if (operation == .window_select and target_window != null) return error.InvalidCommand;
     const payload: []const u8 = switch (operation) {
         .window_create, .window_rename => argument orelse return error.InvalidCommand,
         .window_select => value: {
-            const id = try std.fmt.parseInt(u16, argument orelse return error.InvalidCommand, 10);
+            const id = try CliTarget.parseId(u16, argument orelse return error.InvalidCommand);
             std.mem.writeInt(u16, &id_bytes, id, .little);
             break :value &id_bytes;
         },
@@ -525,106 +584,68 @@ fn paneCommand(args: anytype, environ: std.process.Environ, retry: ?@import("req
     }
     if (std.mem.eql(u8, action, "list")) {
         if (retry != null) return error.RequestUnsupported;
-        var session_name: ?[]const u8 = null;
-        var window_id: ?u16 = null;
+        var target: CliTarget = .{};
         while (args.next()) |value| {
-            if (std.mem.eql(u8, value, "--session")) {
-                if (session_name != null) return error.InvalidCommand;
-                session_name = args.next() orelse return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--window")) {
-                if (window_id != null) return error.InvalidCommand;
-                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else return error.InvalidCommand;
+            if (!try target.option(value, args, false)) return error.InvalidCommand;
         }
-        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        const record = if (target.session) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const output = try client.requestPaneList(paths.socketPath().ptr, window_id, std.heap.c_allocator);
+        const output = try client.requestPaneList(paths.socketPath().ptr, target.window, std.heap.c_allocator);
         defer std.heap.c_allocator.free(output);
         return writeStdout(output);
     }
     if (std.mem.eql(u8, action, "close") or std.mem.eql(u8, action, "focus")) {
-        var session_name: ?[]const u8 = null;
-        var window_id: ?u16 = null;
-        var pane_id: ?u32 = null;
+        var target: CliTarget = .{};
         while (args.next()) |value| {
-            if (std.mem.eql(u8, value, "--session")) {
-                if (session_name != null) return error.InvalidCommand;
-                session_name = args.next() orelse return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--window")) {
-                if (window_id != null) return error.InvalidCommand;
-                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--pane")) {
-                if (pane_id != null) return error.InvalidCommand;
-                pane_id = std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else if (pane_id == null) pane_id = std.fmt.parseInt(u32, value, 10) catch return error.InvalidCommand else return error.InvalidCommand;
+            if (try target.option(value, args, true)) continue;
+            if (target.pane != null) return error.InvalidCommand;
+            target.pane = try CliTarget.parseId(u32, value);
         }
-        if (std.mem.eql(u8, action, "focus") and pane_id == null) return error.InvalidCommand;
-        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        if (std.mem.eql(u8, action, "focus") and target.pane == null) return error.InvalidCommand;
+        const record = if (target.session) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(if (std.mem.eql(u8, action, "focus")) protocol.Control.Operation.pane_focus else .pane_close), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(if (std.mem.eql(u8, action, "focus")) protocol.Control.Operation.pane_focus else .pane_close), .direction = 0, .window_id = target.window orelse std.math.maxInt(u16), .pane_id = target.pane orelse std.math.maxInt(u32) };
         _ = try sendMutation(paths.socketPath().ptr, request, "", retry);
         return;
     }
     if (std.mem.eql(u8, action, "resize")) {
         const direction_text = args.next() orelse return error.InvalidCommand;
         const direction: protocol.Control.ResizeDirection = if (std.mem.eql(u8, direction_text, "left")) .left else if (std.mem.eql(u8, direction_text, "right")) .right else if (std.mem.eql(u8, direction_text, "up")) .up else if (std.mem.eql(u8, direction_text, "down")) .down else return error.InvalidCommand;
-        var amount: u16 = 5;
-        var session_name: ?[]const u8 = null;
-        var window_id: ?u16 = null;
-        var pane_id: ?u32 = null;
+        var amount: ?u16 = null;
+        var target: CliTarget = .{};
         while (args.next()) |value| {
-            if (std.mem.eql(u8, value, "--session")) {
-                if (session_name != null) return error.InvalidCommand;
-                session_name = args.next() orelse return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--window")) {
-                if (window_id != null) return error.InvalidCommand;
-                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--pane")) {
-                if (pane_id != null) return error.InvalidCommand;
-                pane_id = std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else if (amount == 5) amount = std.fmt.parseInt(u16, value, 10) catch return error.InvalidCommand else return error.InvalidCommand;
+            if (try target.option(value, args, true)) continue;
+            if (amount != null) return error.InvalidCommand;
+            amount = std.fmt.parseInt(u16, value, 10) catch return error.InvalidCommand;
         }
-        if (amount == 0) return error.InvalidCommand;
+        if (amount != null and amount.? == 0) return error.InvalidCommand;
         var payload: [3]u8 = undefined;
         payload[0] = @backingInt(direction);
-        std.mem.writeInt(u16, payload[1..3], amount, .little);
-        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        std.mem.writeInt(u16, payload[1..3], amount orelse 5, .little);
+        const record = if (target.session) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_resize), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_resize), .direction = 0, .window_id = target.window orelse std.math.maxInt(u16), .pane_id = target.pane orelse std.math.maxInt(u32) };
         _ = try sendMutation(paths.socketPath().ptr, request, &payload, retry);
         return;
     }
     if (std.mem.eql(u8, action, "send-keys")) {
         if (retry != null) return error.RequestUnsupported;
-        var session_name: ?[]const u8 = null;
-        var window_id: ?u16 = null;
-        var pane_id: ?u32 = null;
+        var target: CliTarget = .{};
         while (args.next()) |value| {
-            if (std.mem.eql(u8, value, "--session")) {
-                if (session_name != null) return error.InvalidCommand;
-                session_name = args.next() orelse return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--window")) {
-                if (window_id != null) return error.InvalidCommand;
-                window_id = std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else if (std.mem.eql(u8, value, "--pane")) {
-                if (pane_id != null) return error.InvalidCommand;
-                pane_id = std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) catch return error.InvalidCommand;
-            } else return error.InvalidCommand;
+            if (!try target.option(value, args, true)) return error.InvalidCommand;
         }
         const input = try readStdin(std.heap.c_allocator, protocol.max_payload_bytes - @sizeOf(protocol.Control));
         defer std.heap.c_allocator.free(input);
         if (input.len == 0) return error.InvalidCommand;
-        const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+        const record = if (target.session) |name| try resolveSession(name) else try resolveDefaultSession();
         const paths = try registry.Paths.init(record.id);
-        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_send_keys), .direction = 0, .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+        const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_send_keys), .direction = 0, .window_id = target.window orelse std.math.maxInt(u16), .pane_id = target.pane orelse std.math.maxInt(u32) };
         _ = try client.requestControl(paths.socketPath().ptr, request, input);
         return;
     }
     if (!std.mem.eql(u8, action, "split")) return error.UnknownSubcommand;
     var direction: ?protocol.Control.Direction = null;
-    var session_name: ?[]const u8 = null;
-    var window_id: ?u16 = null;
-    var pane_id: ?u32 = null;
+    var target: CliTarget = .{};
     var cwd: ?[]const u8 = null;
     var command_mode = false;
     var command_bytes: std.ArrayListUnmanaged(u8) = .empty;
@@ -641,24 +662,17 @@ fn paneCommand(args: anytype, environ: std.process.Environ, retry: ?@import("req
         } else if (std.mem.eql(u8, argument, "-h") or std.mem.eql(u8, argument, "--horizontal")) {
             if (direction != null) return error.InvalidCommand;
             direction = .horizontal;
-        } else if (std.mem.eql(u8, argument, "--session")) {
-            if (session_name != null) return error.InvalidCommand;
-            session_name = args.next() orelse return error.InvalidCommand;
-        } else if (std.mem.eql(u8, argument, "--window")) {
-            if (window_id != null) return error.InvalidCommand;
-            window_id = try std.fmt.parseInt(u16, args.next() orelse return error.InvalidCommand, 10);
-        } else if (std.mem.eql(u8, argument, "--pane")) {
-            if (pane_id != null) return error.InvalidCommand;
-            pane_id = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10);
+        } else if (try target.option(argument, args, true)) {
+            continue;
         } else if (std.mem.eql(u8, argument, "--cwd")) {
             if (cwd != null) return error.InvalidCommand;
             cwd = args.next() orelse return error.InvalidCommand;
         } else return error.InvalidCommand;
     }
     if (command_bytes.items.len > config_mod.Config.MaxLaunchText or (cwd != null and cwd.?.len > config_mod.Config.MaxLaunchText)) return error.InvalidCommand;
-    const record = if (session_name) |name| try resolveSession(name) else try resolveDefaultSession();
+    const record = if (target.session) |name| try resolveSession(name) else try resolveDefaultSession();
     const paths = try registry.Paths.init(record.id);
-    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.split), .direction = @backingInt(direction orelse return error.InvalidCommand), .window_id = window_id orelse std.math.maxInt(u16), .pane_id = pane_id orelse std.math.maxInt(u32) };
+    const request = protocol.Control{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.split), .direction = @backingInt(direction orelse return error.InvalidCommand), .window_id = target.window orelse std.math.maxInt(u16), .pane_id = target.pane orelse std.math.maxInt(u32) };
     var payload: std.ArrayListUnmanaged(u8) = .empty;
     defer payload.deinit(std.heap.page_allocator);
     try payload.appendSlice(std.heap.page_allocator, command_bytes.items);
