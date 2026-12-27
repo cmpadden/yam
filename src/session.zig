@@ -76,8 +76,9 @@ pub const Session = struct {
     /// Resize a copied tree, commit its resulting proportions, then transfer
     /// ownership. Allocation, geometry validation and journaling cannot expose
     /// a partially changed live layout.
-    pub fn resizePane(self: *Session, pane: PaneId, direction: window_mod.Direction, bounds: @import("layout.zig").Rect, amount: u16) !bool {
-        const window = self.active();
+    pub fn resizePane(self: *Session, id: WindowId, pane: PaneId, direction: window_mod.Direction, bounds: layout.Rect, amount: u16) !bool {
+        if (id >= self.windows.len or self.windows[id] == null) return error.WindowNotFound;
+        const window = &self.windows[id].?;
         if (!window.panes.contains(pane)) return error.PaneNotFound;
         var candidate = try window.tree.cloneLive(self.allocator);
         errdefer candidate.deinit();
@@ -92,10 +93,19 @@ pub const Session = struct {
             return false;
         }
         const geometry = try @import("mux_geometry.zig").capture(&candidate);
-        _ = try self.journal.appendBatch(&.{.{ .kind = .pane_resized, .target = .{ .window = self.active_window, .pane = pane }, .geometry = geometry }});
+        _ = try self.journal.appendBatch(&.{.{ .kind = .pane_resized, .target = .{ .window = id, .pane = pane }, .geometry = geometry }});
         window.tree.deinit();
         window.tree = candidate;
         return true;
+    }
+
+    pub fn renameWindow(self: *Session, id: WindowId, name: []const u8) !void {
+        if (id >= self.windows.len or self.windows[id] == null) return error.WindowNotFound;
+        const window = &self.windows[id].?;
+        const prepared = journal.Event.Detail.Name.fromSlice(name);
+        try self.record(.window_renamed, .{ .window = id }, .{ .window_name = prepared });
+        @memset(&window.name, 0);
+        @memcpy(window.name[0..prepared.length], prepared.bytes[0..prepared.length]);
     }
 
     pub fn applyLayout(self: *Session, preset: layout.Preset, bounds: layout.Rect) !void {
@@ -370,7 +380,7 @@ test "failed resize commit leaves live geometry and focus unchanged" {
     const before = try @import("mux_geometry.zig").capture(&session.active().tree);
     const focus = session.active().focused_pane;
     try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
-    try std.testing.expectError(error.JournalNeedsRecovery, session.resizePane(0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2));
+    try std.testing.expectError(error.JournalNeedsRecovery, session.resizePane(session.active_window, 0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2));
     try std.testing.expectEqualDeep(before, try @import("mux_geometry.zig").capture(&session.active().tree));
     try std.testing.expectEqual(focus, session.active().focused_pane);
 }

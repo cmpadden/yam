@@ -486,14 +486,14 @@ test "resize replay preserves geometry across checkpoint node compaction" {
     const geometry_mod = @import("mux_geometry.zig");
     var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     const id = original.paths.id;
-    _ = try original.server.session.createWindow("main");
-    const window = original.server.session.active();
+    const window_id = try original.server.session.createWindow("main");
+    const window = &original.server.session.windows[window_id].?;
     const removed = try window.splitFocused(.vertical);
     try std.testing.expect(window.removePane(removed));
     _ = try window.splitFocused(.vertical);
     try original.publish();
     const runtime_nodes = window.tree.nodes.items.len;
-    try std.testing.expect(try original.server.session.resizePane(0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2));
+    try std.testing.expect(try original.server.session.resizePane(window_id, 0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2));
     const expected = try geometry_mod.capture(&window.tree);
     try registry.remove(original.paths.metadataPath().ptr);
     original.listener.deinit();

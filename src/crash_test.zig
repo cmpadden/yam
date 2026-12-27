@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
         const pane = try window.splitFocused(.vertical);
         _ = try daemon.server.session.journal.appendBatch(&.{.{ .kind = .pane_split, .target = .{ .window = late, .pane = pane }, .detail = .{ .split = .vertical }, .split_source = 0 }});
         try daemon.server.session.focusPane(late, 0);
-        if (!try daemon.server.session.resizePane(0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2)) return error.TestExpectedResize;
+        if (!try daemon.server.session.resizePane(late, 0, .down, .{ .x = 0, .y = 0, .width = 80, .height = 24 }, 2)) return error.TestExpectedResize;
         if (std.mem.startsWith(u8, scenario, "checkpoint-")) try daemon.publish();
         if (!interrupted) try ready(daemon.paths.id);
         while (true) _ = c.pause();
