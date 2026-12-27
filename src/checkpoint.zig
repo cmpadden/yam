@@ -8,7 +8,8 @@ const c = @import("c");
 
 const MaxNodes = layout.max_nodes;
 const LegacyHeader = "yam-checkpoint-v1";
-const Header = "yam-checkpoint-v2";
+const V2Header = "yam-checkpoint-v2";
+const Header = "yam-checkpoint-v3";
 
 pub const Summary = struct {
     name: [63]u8 = @splat(0),
@@ -26,12 +27,18 @@ pub const Summary = struct {
 /// Serializes yam-owned mux metadata into a caller-owned buffer without
 /// touching the filesystem or ambient clock.
 pub fn encode(allocator: std.mem.Allocator, session: *const session_mod.Session, snapshotted_at: i64) ![]u8 {
+    return encodeVersion(allocator, session, snapshotted_at, false);
+}
+
+fn encodeVersion(allocator: std.mem.Allocator, session: *const session_mod.Session, snapshotted_at: i64, legacy: bool) ![]u8 {
     if (session.name == null) return error.InvalidSessionName;
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     errdefer bytes.deinit(allocator);
-    try bytes.appendSlice(allocator, Header ++ "\nname\t");
+    try bytes.appendSlice(allocator, if (legacy) LegacyHeader ++ "\nname\t" else Header ++ "\nname\t");
     try bytes.appendSlice(allocator, session.nameSlice());
-    try appendPrintAlloc(allocator, &bytes, "\nsnapshotted_at\t{d}\napplied_sequence\t{d}\nactive\t", .{ snapshotted_at, session.journal.next_sequence - 1 });
+    try appendPrintAlloc(allocator, &bytes, "\nsnapshotted_at\t{d}\n", .{snapshotted_at});
+    if (!legacy) try appendPrintAlloc(allocator, &bytes, "applied_sequence\t{d}\n", .{session.journal.next_sequence - 1});
+    try bytes.appendSlice(allocator, "active\t");
     try appendPrintAlloc(allocator, &bytes, "{d}\n", .{session.active_window});
     for (0..session.order_len) |position| {
         const id = session.order[position];
@@ -45,13 +52,18 @@ pub fn encode(allocator: std.mem.Allocator, session: *const session_mod.Session,
             .split => |split| try appendPrintAlloc(allocator, &bytes, "node\t{d}\t{d}\ts\t{s}\t{d}\t{d}\t{d}\n", .{ id, node_id, @tagName(split.direction), split.first_per_mille, split.first, split.second }),
         };
     }
+    if (!legacy) try appendPrintAlloc(allocator, &bytes, "end\t{d}\n", .{session.order_len});
     return bytes.toOwnedSlice(allocator);
 }
 
 /// Persists only yam-owned mux metadata. Pane processes and terminal contents
 /// are deliberately absent: recovery creates fresh interactive shells.
 pub fn write(path: [*:0]const u8, session: *const session_mod.Session) !void {
-    const bytes = try encode(std.heap.c_allocator, session, c.time(null));
+    return writeVersion(path, session, false);
+}
+
+pub fn writeVersion(path: [*:0]const u8, session: *const session_mod.Session, legacy: bool) !void {
+    const bytes = try encodeVersion(std.heap.c_allocator, session, c.time(null), legacy);
     defer std.heap.c_allocator.free(bytes);
     try durability.writeCheckpoint(path, bytes);
 }
@@ -59,12 +71,9 @@ pub fn write(path: [*:0]const u8, session: *const session_mod.Session) !void {
 pub fn summary(path: [*:0]const u8) !Summary {
     const content = try durability.readCheckpoint(path, std.heap.c_allocator);
     defer std.heap.c_allocator.free(content);
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    var value = try decodeHeader(&lines);
-    while (lines.next()) |candidate| {
-        if (std.mem.startsWith(u8, candidate, "window\t")) value.windows += 1;
-    }
-    return value;
+    var value = try decode(content, std.heap.c_allocator);
+    defer deinitDecoded(&value, std.heap.c_allocator);
+    return value.summary;
 }
 
 pub fn restore(path: [*:0]const u8, session: *session_mod.Session) !Summary {
@@ -106,14 +115,22 @@ fn deinitDecoded(value: *Decoded, allocator: std.mem.Allocator) void {
 }
 
 fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
+    const v3 = std.mem.startsWith(u8, content, Header ++ "\n");
     var lines = std.mem.splitScalar(u8, content, '\n');
     var result = Decoded{ .summary = try decodeHeader(&lines) };
     errdefer deinitDecoded(&result, allocator);
     result.active = try parseInt(session_mod.WindowId, try field(lines.next() orelse return error.InvalidCheckpoint, "active", 1));
     var seen_window_ids: [session_mod.MaxWindows]bool = @splat(false);
+    var end_buffer: [32]u8 = undefined;
+    var ended = false;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        if (!std.mem.startsWith(u8, line, "window\t")) return error.InvalidCheckpoint;
+        if (v3 and std.mem.startsWith(u8, line, "end\t")) {
+            if (ended or !std.mem.eql(u8, line, try std.fmt.bufPrint(&end_buffer, "end\t{d}", .{result.count}))) return error.InvalidCheckpoint;
+            ended = true;
+            continue;
+        }
+        if (ended or !std.mem.startsWith(u8, line, "window\t")) return error.InvalidCheckpoint;
         if (result.count == session_mod.MaxWindows) return error.InvalidCheckpoint;
         const position = try parseInt(usize, try field(line, "window", 1));
         const id = try parseInt(session_mod.WindowId, try field(line, "window", 2));
@@ -149,7 +166,7 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
         result.windows[result.count] = .{ .id = id, .position = position, .window = window };
         result.count += 1;
     }
-    if (result.count == 0 or result.active >= session_mod.MaxWindows) return error.InvalidCheckpoint;
+    if ((v3 and (!ended or !std.mem.endsWith(u8, content, "\n"))) or result.count == 0 or result.active >= session_mod.MaxWindows) return error.InvalidCheckpoint;
     var active_found = false;
     for (result.windows[0..result.count]) |entry| {
         if (entry.id == result.active) active_found = true;
@@ -162,7 +179,7 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
 fn decodeHeader(lines: *std.mem.SplitIterator(u8, .scalar)) !Summary {
     const header = lines.next() orelse return error.InvalidCheckpoint;
     const legacy = std.mem.eql(u8, header, LegacyHeader);
-    if (!legacy and !std.mem.eql(u8, header, Header)) return error.InvalidCheckpoint;
+    if (!legacy and !std.mem.eql(u8, header, V2Header) and !std.mem.eql(u8, header, Header)) return error.InvalidCheckpoint;
     const name = try field(lines.next() orelse return error.InvalidCheckpoint, "name", 1);
     if (name.len == 0 or name.len > 63 or !std.unicode.utf8ValidateSlice(name) or std.mem.indexOfAny(u8, name, "\r\n\x00") != null) return error.InvalidCheckpoint;
     var result: Summary = .{};
@@ -213,6 +230,17 @@ fn expectInvalidCheckpoint(content: []const u8) !void {
     try std.testing.expectError(error.InvalidCheckpoint, decode(content, std.testing.allocator));
 }
 
+test "version three requires a complete matching terminator" {
+    const prefix = Header ++ "\nname\tprototype\nsnapshotted_at\t0\napplied_sequence\t1\nactive\t0\n";
+    const window = "window\t0\t0\twork\nfocus\t0\t0\ntree\t0\t0\t1\t1\nnode\t0\t0\tp\t0\n";
+    try expectInvalidCheckpoint(prefix ++ window);
+    try expectInvalidCheckpoint(prefix ++ window ++ "end\t2\n");
+    try expectInvalidCheckpoint(prefix ++ window ++ "end\t1");
+    var value = try decode(prefix ++ window ++ "end\t1\n", std.testing.allocator);
+    defer deinitDecoded(&value, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), value.count);
+}
+
 test "checkpoint rejects malformed tree graphs and duplicate windows" {
     const prefix = LegacyHeader ++ "\nname\tprototype\nsnapshotted_at\t0\nactive\t0\n";
     try expectInvalidCheckpoint(prefix ++ "window\t0\t0\tcycle\nfocus\t0\t0\ntree\t0\t0\t1\t2\nnode\t0\t0\ts\tvertical\t500\t1\t0\nnode\t0\t1\tp\t0\n");
@@ -224,7 +252,7 @@ test "checkpoint rejects malformed tree graphs and duplicate windows" {
 
 test "version two checkpoints require a valid sequence watermark" {
     const body = "active\t0\nwindow\t0\t0\twork\nfocus\t0\t0\ntree\t0\t0\t1\t1\nnode\t0\t0\tp\t0\n";
-    const prefix = Header ++ "\nname\tprototype\nsnapshotted_at\t0\n";
+    const prefix = V2Header ++ "\nname\tprototype\nsnapshotted_at\t0\n";
     try expectInvalidCheckpoint(prefix ++ body);
     try expectInvalidCheckpoint(prefix ++ "applied_sequence\t-1\n" ++ body);
     var value = try decode(prefix ++ "applied_sequence\t42\n" ++ body, std.testing.allocator);
