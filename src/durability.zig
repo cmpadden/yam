@@ -43,9 +43,7 @@ pub const Paths = struct {
         value.session_len = std.mem.indexOfScalar(u8, &value.session, 0) orelse return error.StatePathFailed;
         value.events_len = std.mem.indexOfScalar(u8, &value.events, 0) orelse return error.StatePathFailed;
         value.checkpoint_len = std.mem.indexOfScalar(u8, &value.checkpoint, 0) orelse return error.StatePathFailed;
-        // The lock inode outlives session cleanup, so waiters can never lock
-        // different generations of the same identity concurrently.
-        value.owner_len = (try std.fmt.bufPrintSentinel(&value.owner, "{s}/{s}.lock", .{ value.root[0..value.root_len], id.slice() }, 0)).len;
+        value.owner_len = (try std.fmt.bufPrintSentinel(&value.owner, "{s}/owner.lock", .{value.session[0..value.session_len]}, 0)).len;
         return value;
     }
 
