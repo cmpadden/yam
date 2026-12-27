@@ -19,7 +19,7 @@ pub const Daemon = struct {
     created_unix_seconds: i64,
     durability_paths: durability.Paths,
     owner: durability.Owner,
-    publish_pending: bool = false,
+    publish_pending: server_mod.Publication = .{},
     last_publish_error: ?anyerror = null,
 
     pub const PersistenceHealth = struct { pending: bool, last_error: ?anyerror };
@@ -138,30 +138,39 @@ pub const Daemon = struct {
         }
     }
 
-    fn publishLifecycle(context: *anyopaque, _: *const server_mod.Server) bool {
+    fn publishLifecycle(context: *anyopaque, requested: server_mod.Publication) bool {
         const self: *Daemon = @ptrCast(@alignCast(context));
-        self.publish_pending = true;
+        self.publish_pending.checkpoint = self.publish_pending.checkpoint or requested.checkpoint;
+        self.publish_pending.registry = self.publish_pending.registry or requested.registry;
         self.retryPublication();
-        return !self.publish_pending;
+        return !(requested.checkpoint and self.publish_pending.checkpoint) and
+            !(requested.registry and self.publish_pending.registry);
     }
 
-    fn retryPublicationLifecycle(context: *anyopaque, _: *const server_mod.Server) void {
+    fn retryPublicationLifecycle(context: *anyopaque) void {
         const self: *Daemon = @ptrCast(@alignCast(context));
         self.retryPublication();
     }
 
     pub fn persistenceHealth(self: *const Daemon) PersistenceHealth {
-        return .{ .pending = self.publish_pending, .last_error = self.last_publish_error };
+        return .{ .pending = self.publish_pending.checkpoint or self.publish_pending.registry, .last_error = self.last_publish_error };
     }
 
     pub fn retryPublication(self: *Daemon) void {
-        if (!self.publish_pending) return;
-        self.publish() catch |err| {
-            self.last_publish_error = err;
-            return;
-        };
-        self.publish_pending = false;
-        self.last_publish_error = null;
+        var failure: ?anyerror = null;
+        if (self.publish_pending.checkpoint) {
+            if (self.writeCheckpoint()) |_| {
+                self.publish_pending.checkpoint = false;
+            } else |err| failure = err;
+        }
+        // Discovery describes live state, not checkpoint health. Neither a
+        // failed snapshot nor a failed registry write should replay successful work.
+        if (self.publish_pending.registry) {
+            if (self.publishRegistry()) |_| {
+                self.publish_pending.registry = false;
+            } else |err| failure = err;
+        }
+        self.last_publish_error = failure;
     }
 
     /// Advances listener-side lifecycle work. The later server tick will call
@@ -172,7 +181,7 @@ pub const Daemon = struct {
         _ = try self.server.acceptPending(&self.listener);
         _ = self.server.expirePendingHandshake(now_ms);
         if (self.server.pending_attachment != null) _ = self.server.advanceHandshake() catch {};
-        if (was_attached != self.server.attachment.attached()) try self.publish();
+        if (was_attached != self.server.attachment.attached()) try self.publishRegistry();
     }
 
     /// Advances an attached client's framed command stream. It is deliberately
@@ -182,13 +191,21 @@ pub const Daemon = struct {
         if (!self.server.attachment.attached() or self.server.socket_client == null) return null;
         const was_attached = self.server.attachment.attached();
         const input = try self.server.advanceSocket();
-        if (was_attached != self.server.attachment.attached()) try self.publish();
+        if (was_attached != self.server.attachment.attached()) try self.publishRegistry();
         return input;
     }
 
     pub fn publish(self: *Daemon) !void {
+        try self.writeCheckpoint();
+        try self.publishRegistry();
+    }
+
+    fn writeCheckpoint(self: *Daemon) !void {
         try self.server.session.journal.flush();
         try checkpoint.write(self.durability_paths.checkpointPath().ptr, &self.server.session);
+    }
+
+    fn publishRegistry(self: *Daemon) !void {
         try registry.publish(self.paths.metadataPath().ptr, .{
             .id = self.paths.id,
             .pid = registry.currentPid(),
@@ -286,16 +303,41 @@ test "durable owner lock protects live history even without registry metadata" {
     try std.testing.expect(durability.hasJournal(daemon.durability_paths.eventsPath().ptr));
 }
 
-test "pending persistence publication is observable and retryable" {
+test "checkpoint failure leaves only checkpoint work pending" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
-    daemon.publish_pending = true;
-    daemon.last_publish_error = error.CheckpointWriteFailed;
+    _ = try daemon.server.session.createWindow("main");
+    const before = (try checkpoint.summary(daemon.durability_paths.checkpointPath().ptr)).applied_sequence;
+    durability.injectTestFailure(.checkpoint_before_rename);
+    defer durability.injectTestFailure(.none);
+    try std.testing.expect(!Daemon.publishLifecycle(&daemon, .{ .checkpoint = true, .registry = true }));
     try std.testing.expect(daemon.persistenceHealth().pending);
     try std.testing.expectEqual(error.CheckpointWriteFailed, daemon.persistenceHealth().last_error.?);
+    try std.testing.expectEqual(before, (try checkpoint.summary(daemon.durability_paths.checkpointPath().ptr)).applied_sequence);
+    try std.testing.expectEqual(@as(usize, 1), (try registry.read(daemon.paths.metadataPath().ptr)).window_count);
+
+    // Retrying a failed checkpoint must not repeat the successful registry write.
+    try registry.remove(daemon.paths.metadataPath().ptr);
     daemon.retryPublication();
     try std.testing.expect(!daemon.persistenceHealth().pending);
     try std.testing.expect(daemon.persistenceHealth().last_error == null);
+    try std.testing.expectEqual(daemon.server.session.journal.next_sequence - 1, (try checkpoint.summary(daemon.durability_paths.checkpointPath().ptr)).applied_sequence.?);
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+}
+
+test "attachment changes publish discovery without advancing the checkpoint" {
+    const size: attachment.Size = .{ .columns = 80, .rows = 24 };
+    var daemon = try Daemon.create(std.testing.allocator, size);
+    defer daemon.deinit();
+    daemon.server.observeLifecycle(&daemon, Daemon.publishLifecycle, Daemon.retryPublicationLifecycle);
+    const path = daemon.durability_paths.checkpointPath().ptr;
+    const before = (try checkpoint.summary(path)).applied_sequence;
+    try daemon.server.attach(.{ .input_fd = 0, .output_fd = 1, .resize_fd = 0, .size = size });
+    try std.testing.expect((try registry.read(daemon.paths.metadataPath().ptr)).attached);
+    try std.testing.expectEqual(before, (try checkpoint.summary(path)).applied_sequence);
+    try daemon.server.detach();
+    try std.testing.expect(!(try registry.read(daemon.paths.metadataPath().ptr)).attached);
+    try std.testing.expectEqual(before, (try checkpoint.summary(path)).applied_sequence);
 }
 
 test "checkpoint publication never outruns a failed journal flush" {
@@ -686,6 +728,49 @@ test "control pane target is window-scoped and preserves active window" {
     var missing = request;
     missing.pane_id = 99;
     try std.testing.expectError(error.ControlPaneNotFound, client_mod.requestControl(daemon.paths.socketPath().ptr, missing, "\x00"));
+}
+
+test "control send and receipt-only focus do not publish either projection" {
+    const protocol = @import("protocol.zig");
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const target = try daemon.server.session.createWindow("main");
+    try daemon.publish();
+    const path = daemon.durability_paths.checkpointPath().ptr;
+    const before = (try checkpoint.summary(path)).applied_sequence.?;
+    const retry: @import("request_receipt.zig").Request = .{ .id = @splat(1), .base_sequence = before + 1 };
+    try registry.remove(daemon.paths.metadataPath().ptr);
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start("/bin/sh");
+    defer runner.stopAndJoin();
+
+    var request: protocol.Control = .{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_send_keys), .direction = 0, .window_id = target, .pane_id = 0 };
+    const sent = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "x");
+    try std.testing.expectEqual(target, sent.window_id);
+    try std.testing.expectEqual(@as(u32, 0), sent.pane_id);
+    try std.testing.expectEqual(before, (try checkpoint.summary(path)).applied_sequence.?);
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+
+    request.operation = @backingInt(protocol.Control.Operation.pane_focus);
+    const first = try client_mod.requestControlRetry(daemon.paths.socketPath().ptr, request, "", retry);
+    const second = try client_mod.requestControlRetry(daemon.paths.socketPath().ptr, request, "", retry);
+    try std.testing.expectEqualDeep(first, second);
+    try std.testing.expectEqual(before, (try checkpoint.summary(path)).applied_sequence.?);
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+
+    request.operation = @backingInt(protocol.Control.Operation.window_rename);
+    _ = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "renamed");
+    try std.testing.expectEqual(before + 3, (try checkpoint.summary(path)).applied_sequence.?);
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
+
+    request.operation = @backingInt(protocol.Control.Operation.window_create);
+    _ = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "second");
+    runner.stopAndJoin();
+    try std.testing.expectEqual(@as(usize, 2), (try registry.read(daemon.paths.metadataPath().ptr)).window_count);
+    const facts = daemon.server.session.journal.eventsSince(before + 1);
+    try std.testing.expectEqual(.pane_input_accepted, facts[0].kind);
+    try std.testing.expectEqual(.request_recorded, facts[1].kind);
+    try std.testing.expectEqual(.window_renamed, facts[2].kind);
 }
 
 test "durable control retry returns its original outcome before and after restart" {

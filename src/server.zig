@@ -58,6 +58,8 @@ pub const Presentation = struct {
     /// Last paste mode queued for this attachment, derived from the focused pane.
     bracketed_paste_enabled: bool = false,
     frame_dirty: bool = false,
+    /// Mux chrome can change even when every terminal cell stays clean.
+    sidebar_dirty: bool = false,
     /// A structural layout change must not fall back to a damaged update when
     /// an earlier output transaction delays its presentation.
     full_redraw_pending: bool = false,
@@ -330,6 +332,13 @@ pub const Diagnostics = struct {
     }
 };
 
+/// Independent projections of committed session state. Attachment changes
+/// only invalidate discovery; mux edits can invalidate the checkpoint too.
+pub const Publication = struct {
+    checkpoint: bool = false,
+    registry: bool = false,
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
@@ -354,12 +363,10 @@ pub const Server = struct {
     /// `.session_delete` replies via `pending_control` and must never block
     /// shutdown waiting for an unread terminal attachment buffer to drain.
     delete_ack_on_attachment: bool = false,
-    /// Daemon-only observer for registry metadata. The callback receives an
-    /// opaque owner pointer because Server itself must remain transport- and
-    /// registry-independent.
+    /// Daemon-only observer for derived state; the server does not own the files.
     lifecycle_context: ?*anyopaque = null,
-    lifecycle_callback: ?*const fn (*anyopaque, *const Server) bool = null,
-    lifecycle_retry_callback: ?*const fn (*anyopaque, *const Server) void = null,
+    lifecycle_callback: ?*const fn (*anyopaque, Publication) bool = null,
+    lifecycle_retry_callback: ?*const fn (*anyopaque) void = null,
     presentation: Presentation,
     terminal_input: bracketed_paste.Decoder = .{},
     appearance_input: terminal_appearance.Decoder = .{},
@@ -477,7 +484,7 @@ pub const Server = struct {
             self.presentation.title = null;
             self.presentation.frame_dirty = true;
         }
-        _ = self.notifyLifecycle();
+        _ = self.notifyLifecycle(.{ .registry = true });
     }
 
     pub fn detach(self: *Server) !void {
@@ -498,8 +505,9 @@ pub const Server = struct {
         self.presentation.images = kitty_output.empty;
         self.presentation.clipboard_bytes.clearRetainingCapacity();
         self.presentation.clipboard_start = 0;
+        // Discovery follows the actual attachment even if bookkeeping fails.
+        defer _ = self.notifyLifecycle(.{ .registry = true });
         try self.recordClientEvent(.client_detached, .{}, .none);
-        _ = self.notifyLifecycle();
     }
 
     /// Client/presentation bookkeeping is not replayed. At capacity the
@@ -514,16 +522,16 @@ pub const Server = struct {
 
     /// Installs a daemon-owned observer after Daemon has reached its stable
     /// address. In-process runtime callers leave it unset.
-    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, *const Server) bool, retry_callback: *const fn (*anyopaque, *const Server) void) void {
+    pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, Publication) bool, retry_callback: *const fn (*anyopaque) void) void {
         self.lifecycle_context = context;
         self.lifecycle_callback = callback;
         self.lifecycle_retry_callback = retry_callback;
     }
 
-    fn notifyLifecycle(self: *const Server) bool {
+    fn notifyLifecycle(self: *const Server, publication: Publication) bool {
         const context = self.lifecycle_context orelse return false;
         const callback = self.lifecycle_callback orelse return false;
-        return callback(context, self);
+        return callback(context, publication);
     }
 
     /// Applies the transport policy at a client boundary. A daemon preserves
@@ -845,11 +853,11 @@ pub const Server = struct {
             return;
         }
         const shell = self.controlShell() orelse return error.ControlUnavailable;
-        const digest = requestDigest(request, payload);
+        const digest = if (retry != null) requestDigest(request, payload) else null;
         if (retry) |key| {
             if (!operation.retrySupported()) return error.RequestUnsupported;
             if (key.base_sequence == 0 or key.base_sequence > self.session.journal.next_sequence or std.mem.allEqual(u8, &key.id, 0)) return error.InvalidControl;
-            if (try self.session.journal.requests.lookup(key, digest)) |outcome| {
+            if (try self.session.journal.requests.lookup(key, digest.?)) |outcome| {
                 const result = protocol.ControlResult{ .operation = outcome.operation, .window_id = outcome.window_id, .pane_id = outcome.pane_id };
                 try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
                 return;
@@ -919,6 +927,7 @@ pub const Server = struct {
         const targeted_window = if (request.window_id == std.math.maxInt(u16)) self.session.active_window else request.window_id;
         if (targeted_window >= self.session.windows.len or self.session.windows[targeted_window] == null) return error.WindowNotFound;
         const original_active_window = self.session.active_window;
+        const original_window_count = self.session.order_len;
         if (operation == .pane_focus and (request.pane_id == std.math.maxInt(u32) or !self.session.windows[targeted_window].?.panes.contains(request.pane_id))) return error.PaneNotFound;
         const original_target_focus = self.session.windows[targeted_window].?.focused_pane;
         var routing_uncommitted = true;
@@ -980,12 +989,18 @@ pub const Server = struct {
             .window_list, .pane_list, .session_inspect, .session_delete, .pane_resolve, .pane_run, .pane_run_status, .pane_capture => unreachable,
         };
         const retry_outcome = if (retry != null) try self.retryOutcome(request, intent, targeted_window) else null;
-        if (retry) |key| try self.session.journal.beginRequest(.{ .request = key, .digest = digest, .outcome = retry_outcome.? });
+        if (retry) |key| try self.session.journal.beginRequest(.{ .request = key, .digest = digest.?, .outcome = retry_outcome.? });
         defer self.session.journal.pending_receipt = null;
         const result_value = result: {
             if (operation == .pane_focus) {
+                const switched = targeted_window != original_active_window;
+                const changed = switched or original_target_focus != request.pane_id;
                 try self.session.focusPane(targeted_window, request.pane_id);
-                break :result IntentResult{ .window_id = targeted_window, .pane_id = request.pane_id };
+                break :result IntentResult{
+                    .window_id = targeted_window,
+                    .pane_id = request.pane_id,
+                    .effects = if (!changed) .{} else if (switched or self.session.active().zoomed) .layout_and_labels else .redraw_and_labels,
+                };
             }
             if (operation == .pane_close) {
                 // Restore the real selection before deciding which window
@@ -993,7 +1008,7 @@ pub const Server = struct {
                 self.session.active_window = original_active_window;
                 const pane = intent.pane_close;
                 try self.session.closePane(targeted_window, pane, false, self.beforePaneDestroy());
-                break :result IntentResult{ .window_id = self.session.active_window, .pane_id = if (self.session.openCount() == 0) std.math.maxInt(u32) else self.session.active().focused_pane orelse std.math.maxInt(u32) };
+                break :result self.intentResult(.layout_and_labels);
             }
             break :result self.executeIntent(shell, self.launch_command, intent) catch |err| {
                 self.session.active_window = original_active_window;
@@ -1004,22 +1019,36 @@ pub const Server = struct {
         if (operation != .window_select and operation != .window_create and operation != .pane_focus and self.session.windows[original_active_window] != null) self.session.active_window = original_active_window;
         if ((operation == .pane_send_keys or operation == .pane_resize) and self.session.windows[targeted_window] != null) self.session.windows[targeted_window].?.focused_pane = original_target_focus;
         routing_uncommitted = false;
-        _ = self.reconcileInputFocus();
+        // A no-op can still need a durable receipt, but it does not invalidate
+        // the checkpoint: receipts are recovered from the journal itself.
+        if (retry != null) try self.session.journal.finishRequest();
+        const effects = result_value.effects;
+        const registry_changed = self.session.order_len != original_window_count;
+        if (effects.checkpoint or registry_changed) {
+            _ = self.notifyLifecycle(.{ .checkpoint = effects.checkpoint, .registry = registry_changed });
+        }
         // Dismiss instead of rebinding keys while the client may still see
         // the old overlay. The next activation uses the new layout.
         if (self.session.active_window != original_active_window or
-            (targeted_window == original_active_window and (operation == .split or operation == .pane_focus or operation == .pane_close or operation == .window_close)))
-        {
-            self.ui.clearLabels();
+            (effects.labels_changed and targeted_window == original_active_window)) self.ui.clearLabels();
+        if (effects.view != .none and self.session.order_len != 0) {
+            if (effects.view == .layout) {
+                try self.relayout();
+            } else {
+                _ = self.reconcileInputFocus();
+            }
+            if (self.attachment.attached()) {
+                self.presentation.frame_dirty = true;
+                if (effects.view == .layout) {
+                    self.presentation.full_redraw_pending = true;
+                } else {
+                    self.presentation.sidebar_dirty = self.ui.sidebar_width != null;
+                }
+            }
         }
-        if (retry != null) try self.session.journal.finishRequest();
-        if (self.session.openCount() != 0) try self.relayout();
-        self.presentation.frame_dirty = self.attachment.attached() and self.session.openCount() != 0;
-        self.presentation.full_redraw_pending = self.attachment.attached() and self.session.openCount() != 0;
-        _ = self.notifyLifecycle();
         const result = protocol.ControlResult{ .operation = request.operation, .window_id = if (retry_outcome) |value| value.window_id else result_value.window_id, .pane_id = if (retry_outcome) |value| value.pane_id else result_value.pane_id };
         try output.enqueue(self.allocator, .control_result, std.mem.asBytes(&result));
-        if (self.session.openCount() == 0) self.stop();
+        if (self.session.order_len == 0) self.stop();
     }
 
     fn launchPaneRun(self: *Server, control: *PendingControl, request: protocol.Control, payload: []const u8) !void {
@@ -1036,7 +1065,7 @@ pub const Server = struct {
         self.ui.clearLabels();
         self.presentation.frame_dirty = self.attachment.attached();
         self.presentation.full_redraw_pending = self.attachment.attached();
-        _ = self.notifyLifecycle();
+        _ = self.notifyLifecycle(.{ .checkpoint = true });
         // Once committed, the returned reference is useful even if the child
         // died before release. Its actual waitpid outcome remains observable.
         handle.start() catch |err| self.diagnostics.spawn.record(err);
@@ -1687,6 +1716,10 @@ pub const Server = struct {
             };
         };
         const now_ms = monotonicMilliseconds();
+        if (self.presentation.sidebar_dirty) {
+            if (sidebar) |view| self.presentation.damage.markRange(view.rect.y, view.rect.height);
+            self.presentation.sidebar_dirty = false;
+        }
         try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, now_ms);
         const previous_images = self.presentation.images;
         const scene = try compositor.composeImages(self.session.active(), self.size, &self.presentation.overlay_damage, if (full) &.{} else &previous_images, now_ms);
@@ -1765,7 +1798,7 @@ pub const Server = struct {
         if (session.openCount() == 0) {
             const first_window = try createWindow(session, context.shell, context.command, self.size, "main", self.sessionId());
             try session.selectWindow(first_window);
-            _ = self.notifyLifecycle();
+            _ = self.notifyLifecycle(.{ .checkpoint = true, .registry = true });
         }
         // A recovered checkpoint restores yam's tree and panes, but never the
         // former processes. Give each restored pane a fresh shell before it
@@ -1788,7 +1821,7 @@ pub const Server = struct {
 
             const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
             if (poll_result < 0) continue;
-            if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx, self);
+            if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx);
             const now_ms = monotonicMilliseconds();
             if (poll_result == 0 and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
             self.expireRepeat(now_ms);
@@ -1796,6 +1829,7 @@ pub const Server = struct {
             if (self.expireRenderHolds(now_ms)) effects.redraw = true;
 
             self.serviceListener(listener, poll_set);
+            const original_window_count = session.order_len;
             // Observe ready pane mode changes before routing a framed paste.
             if (self.drainPanes(now_ms)) effects.redraw = true;
 
@@ -1858,10 +1892,10 @@ pub const Server = struct {
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
-                _ = self.notifyLifecycle();
+                _ = self.notifyLifecycle(.{ .checkpoint = true, .registry = session.order_len != original_window_count });
             }
             if (effects.snapshot_requested) {
-                self.ui.snapshot_notice_saved = self.notifyLifecycle();
+                self.ui.snapshot_notice_saved = self.notifyLifecycle(.{ .checkpoint = true });
                 self.ui.snapshot_notice_until_ms = monotonicMilliseconds() + snapshot_notice_timeout_ms;
                 effects.redraw = true;
             }
@@ -2215,7 +2249,18 @@ pub const Server = struct {
         session_detach,
     };
 
-    const IntentResult = struct { window_id: session_mod.WindowId, pane_id: layout.PaneId };
+    const MutationEffects = struct {
+        view: enum { none, damage, layout } = .none,
+        checkpoint: bool = false,
+        labels_changed: bool = false,
+
+        const redraw: MutationEffects = .{ .view = .damage, .checkpoint = true };
+        const layout: MutationEffects = .{ .view = .layout, .checkpoint = true };
+        const redraw_and_labels: MutationEffects = .{ .view = .damage, .checkpoint = true, .labels_changed = true };
+        const layout_and_labels: MutationEffects = .{ .view = .layout, .checkpoint = true, .labels_changed = true };
+    };
+
+    const IntentResult = struct { window_id: session_mod.WindowId, pane_id: layout.PaneId, effects: MutationEffects };
 
     /// Retry replies name the affected target, not incidental post-command
     /// selection. Closures return the closed window and a no-pane sentinel.
@@ -2241,39 +2286,70 @@ pub const Server = struct {
     }
 
     fn executeIntent(self: *Server, shell: [*:0]const u8, command: ?[*:0]const u8, intent: Intent) !IntentResult {
-        switch (intent) {
-            .split => |split| if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed,
-            .window_create => |name| {
+        const effects: MutationEffects = switch (intent) {
+            .split => |split| changed: {
+                if (!try self.splitFocusedPaneWithLaunch(shell, split.direction, split.command orelse command, split.cwd)) return error.ControlFailed;
+                break :changed .layout_and_labels;
+            },
+            .window_create => |name| changed: {
                 const bounds = self.paneBounds();
                 const id = try createWindow(&self.session, shell, command, .{ .columns = bounds.width, .rows = bounds.height }, name, self.sessionId());
                 var panes = self.session.windows[id].?.panes.valueIterator();
                 while (panes.next()) |pane| if (pane.handle) |handle| handle.setAppearance(self.appearance);
+                break :changed .layout;
             },
-            .window_select => |id| try self.session.selectWindow(id),
-            .window_rename => |name| try setWindowName(&self.session, name),
-            .window_close => |id| try self.session.closeWindow(id, self.beforePaneDestroy()),
-            .pane_send_keys => |bytes| try writeFocused(&self.session, bytes),
-            .pane_focus => |pane_id| {
+            .window_select => |id| changed: {
+                const previous = self.session.active_window;
+                try self.session.selectWindow(id);
+                break :changed if (previous != self.session.active_window) .layout else .{};
+            },
+            .window_rename => |name| changed: {
+                try setWindowName(&self.session, name);
+                break :changed .redraw;
+            },
+            .window_close => |id| changed: {
+                try self.session.closeWindow(id, self.beforePaneDestroy());
+                break :changed .layout_and_labels;
+            },
+            .pane_send_keys => |bytes| input: {
+                try writeFocused(&self.session, bytes);
+                // The PTY poll path will dirty the frame if output arrives.
+                break :input .{};
+            },
+            .pane_focus => |pane_id| changed: {
                 const window = self.session.active();
                 if (!window.panes.contains(pane_id)) return error.PaneNotFound;
                 if (window.focused_pane != pane_id) {
                     try self.session.record(.pane_focused, .{ .window = self.session.active_window, .pane = pane_id }, .none);
                     window.focused_pane = pane_id;
+                    break :changed if (window.zoomed) .layout_and_labels else .redraw_and_labels;
                 }
+                break :changed .{};
             },
-            .pane_resize => |change| {
+            .pane_resize => |change| changed: {
                 const window = self.session.active();
                 const pane = change.pane orelse window.focused_pane orelse return error.PaneNotFound;
                 if (!try self.session.resizePane(pane, change.direction, self.paneBounds(), change.amount)) return error.InvalidResize;
+                break :changed .layout;
             },
-            .pane_close => |pane_id| {
+            .pane_close => |pane_id| changed: {
                 try self.session.closePane(self.session.active_window, pane_id, false, self.beforePaneDestroy());
+                break :changed .layout_and_labels;
             },
-            .session_detach => try self.detach(),
-        }
-        if (self.session.openCount() == 0) return .{ .window_id = self.session.active_window, .pane_id = std.math.maxInt(layout.PaneId) };
-        const window = self.session.active();
-        return .{ .window_id = self.session.active_window, .pane_id = window.focused_pane orelse std.math.maxInt(layout.PaneId) };
+            .session_detach => detached: {
+                try self.detach(); // Publishes the attachment change itself.
+                break :detached .{};
+            },
+        };
+        return self.intentResult(effects);
+    }
+
+    fn intentResult(self: *const Server, effects: MutationEffects) IntentResult {
+        return .{
+            .window_id = self.session.active_window,
+            .pane_id = if (self.session.windows[self.session.active_window]) |window| window.focused_pane orelse std.math.maxInt(layout.PaneId) else std.math.maxInt(layout.PaneId),
+            .effects = effects,
+        };
     }
 
     fn cancelCopyMode(self: *Server) void {
@@ -3650,6 +3726,25 @@ test "sidebar format uses the pane count and focus of each window" {
     try std.testing.expect(!target.cell(1, 1).style.inverse);
 }
 
+test "control rename updates sidebar with an incremental frame and no relayout" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    try server.setSidebar(config_mod.Config.default_sidebar_width);
+    var config: config_mod.Config = .{};
+    config_mod.parseLine(&config, "sidebar-format = #{window_name}");
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+    server.presentation.full_redraw_pending = false;
+    server.presentation.frame_dirty = false;
+    server.session.active().viewport.width = 0;
+
+    try testControl(&server, .window_rename, server.session.active_window, 0, "renamed");
+    try std.testing.expectEqual(@as(u16, 0), server.session.active().viewport.width);
+    try std.testing.expect(server.presentation.frame_dirty and !server.presentation.full_redraw_pending);
+    try server.render(Server.RenderOptions.fromConfig(&config, false));
+    const target = &server.presentation.desired;
+    for ("renamed", 1..) |byte, x| try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, 0).*, 0));
+}
+
 test "window activity comes from unfocused panes and damages sidebar rows on report-only updates" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
@@ -4244,8 +4339,14 @@ test "committed control focus clears copy mode but temporary routing does not" {
     const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
     try server.session.selectWindow(first);
     const handle = try testStartCopy(&server);
+    // Relayout would rewrite the retained viewport for the background window.
+    server.session.windows[second].?.viewport.width = 0;
+    server.presentation.frame_dirty = false;
+    server.presentation.full_redraw_pending = false;
 
     try testControl(&server, .pane_send_keys, second, 0, "x");
+    try std.testing.expectEqual(@as(u16, 0), server.session.windows[second].?.viewport.width);
+    try std.testing.expect(!server.presentation.frame_dirty and !server.presentation.full_redraw_pending);
     try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
     try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
 
