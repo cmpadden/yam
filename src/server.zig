@@ -4484,7 +4484,7 @@ test "active modes consume prefix bytes until dismissed in the same input batch"
 
     try server.handleInput(&context, &.{ '\r', 'q', config.prefix, '?' }, &effects);
     try std.testing.expect(server.ui.mode == .details);
-    try std.testing.expectEqual(@as(usize, 0), server.session.active().panes.get(0).?.pending_input.items.len);
+    try std.testing.expect(!server.session.active().panes.get(0).?.inputPending());
 }
 
 test "prefix split creates a pane with its own process and prefix close removes it" {
