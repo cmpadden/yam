@@ -1,146 +1,34 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
-const ansi = @import("ansi.zig");
 const bracketed_paste = @import("bracketed_paste.zig");
-const compositor = @import("compositor.zig");
 const config_mod = @import("config.zig");
 const copy_mode = @import("copy_mode.zig");
-const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
+const pane_runtime = @import("pane_runtime.zig");
 const pane_mod = @import("pane.zig");
 const pane_label = @import("pane_label.zig");
-const paste_history = @import("paste_history.zig");
+const presentation_mod = @import("presentation.zig");
 const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 const transport = @import("transport.zig");
 const journal = @import("journal.zig");
-const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 
 const terminal_appearance = @import("terminal_appearance.zig");
 const c = @import("c");
 
 const handshake_timeout_ms: u64 = 5_000;
-const render_interval_ms: u64 = 8;
 const snapshot_notice_timeout_ms: u64 = 2_000;
 const repeat_time_ms: u64 = 500;
-const kitty_output = @import("kitty_output.zig");
 const max_pane_labels = pane_label.keys.len;
-
-pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
-pub const CloseTarget = PollTarget;
 
 /// Selects whether an in-process terminal disconnect tears down this server
 /// or merely removes its attachment. Socket daemon clients always retain it.
 pub const DisconnectPolicy = enum { stop_session, retain_session };
 
-/// The durable side of the daemon/client boundary. A Server owns session state
-/// and the currently attached client slot independently. No caller may own a
-/// Session and attachment independently; terminal setup remains in runtime.
-pub const Presentation = struct {
-    desired: frame.Frame,
-    presented: frame.Frame,
-    separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
-    /// One ANSI transaction retained while bounded output slices drain.
-    render_bytes: ansi.Buffer = .empty,
-    images: kitty_output.State = kitty_output.empty,
-    render_start: usize = 0,
-    /// OSC 52 is retained separately so its protocol chunks cannot interleave
-    /// with a frame transaction in the outer terminal stream.
-    clipboard_bytes: ansi.Buffer = .empty,
-    clipboard_start: usize = 0,
-    output: output_queue.Queue = .{},
-    damage: frame.Damage,
-    overlay_damage: frame.Damage,
-    title: ?ansi.Title = null,
-    /// Last paste mode queued for this attachment, derived from the focused pane.
-    bracketed_paste_enabled: bool = false,
-    frame_dirty: bool = false,
-    /// Mux chrome can change even when every terminal cell stays clean.
-    sidebar_dirty: bool = false,
-    /// A structural layout change must not fall back to a damaged update when
-    /// an earlier output transaction delays its presentation.
-    full_redraw_pending: bool = false,
-    last_render_ms: u64 = 0,
-
-    pub fn init(allocator: std.mem.Allocator, size: attachment.Size) !Presentation {
-        var desired = try frame.Frame.init(allocator, size.columns, size.rows);
-        errdefer desired.deinit();
-        var presented = try frame.Frame.init(allocator, size.columns, size.rows);
-        errdefer presented.deinit();
-        var damage = try frame.Damage.init(allocator, size.rows);
-        errdefer damage.deinit();
-        return .{
-            .desired = desired,
-            .presented = presented,
-            .damage = damage,
-            .overlay_damage = try frame.Damage.init(allocator, size.rows),
-        };
-    }
-
-    pub fn deinit(self: *Presentation, allocator: std.mem.Allocator) void {
-        self.desired.deinit();
-        self.presented.deinit();
-        self.separators.deinit(allocator);
-        self.render_bytes.deinit(allocator);
-        self.clipboard_bytes.deinit(allocator);
-        self.output.deinit(allocator);
-        self.damage.deinit();
-        self.overlay_damage.deinit();
-        self.* = undefined;
-    }
-
-    pub const PreparedResize = struct {
-        desired: frame.Frame,
-        presented: frame.Frame,
-        damage: frame.Damage,
-        overlay_damage: frame.Damage,
-        separators: std.ArrayListUnmanaged(layout.Separator) = .empty,
-
-        pub fn deinit(self: *PreparedResize, allocator: std.mem.Allocator) void {
-            self.desired.deinit();
-            self.presented.deinit();
-            self.damage.deinit();
-            self.overlay_damage.deinit();
-            self.separators.deinit(allocator);
-            self.* = undefined;
-        }
-    };
-
-    pub fn prepareResize(allocator: std.mem.Allocator, size: attachment.Size) !PreparedResize {
-        var desired = try frame.Frame.init(allocator, size.columns, size.rows);
-        errdefer desired.deinit();
-        var presented = try frame.Frame.init(allocator, size.columns, size.rows);
-        errdefer presented.deinit();
-        var damage = try frame.Damage.init(allocator, size.rows);
-        errdefer damage.deinit();
-        return .{
-            .desired = desired,
-            .presented = presented,
-            .damage = damage,
-            .overlay_damage = try frame.Damage.init(allocator, size.rows),
-        };
-    }
-
-    pub fn commitResize(self: *Presentation, allocator: std.mem.Allocator, prepared: *PreparedResize) void {
-        self.desired.deinit();
-        self.presented.deinit();
-        self.damage.deinit();
-        self.overlay_damage.deinit();
-        self.separators.deinit(allocator);
-        self.desired = prepared.desired;
-        self.presented = prepared.presented;
-        self.damage = prepared.damage;
-        self.overlay_damage = prepared.overlay_damage;
-        self.separators = prepared.separators;
-        prepared.* = undefined;
-        self.title = null;
-        self.frame_dirty = true;
-        self.full_redraw_pending = true;
-    }
-};
+pub const Presentation = presentation_mod.Presentation;
 
 pub const RepeatTable = enum { resize };
 
@@ -252,15 +140,7 @@ pub const PendingAttachment = struct {
 /// user's terminal, so instead of logging, the loop records the most recent
 /// failure here and surfaces it in the session-details modal.
 pub const Diagnostics = struct {
-    pub const Failure = struct {
-        count: u32 = 0,
-        last_error: ?anyerror = null,
-
-        fn record(self: *Failure, err: anyerror) void {
-            self.count +|= 1;
-            self.last_error = err;
-        }
-    };
+    pub const Failure = pane_runtime.Failure;
 
     /// Listener accept or handshake advancement failed.
     handshake: Failure = .{},
@@ -319,15 +199,9 @@ pub const Server = struct {
     appearance: terminal_appearance.Appearance = .{},
     paste_target: ?pane_mod.LiveRef = null,
     ui: UiState = .{},
-    /// The daemon loop's lifecycle and render cadence survive attachment
-    /// replacement. Runtime supplies terminal setup only.
     running: bool = true,
-    last_render_ms: u64 = 0,
-    /// Reused each server tick. Poll ownership belongs to the durable server,
-    /// even though socket-listener registration is added in the next slice.
-    poll_fds: std.ArrayListUnmanaged(c.pollfd) = .empty,
-    poll_targets: std.ArrayListUnmanaged(?PollTarget) = .empty,
-    closed_panes: std.ArrayListUnmanaged(CloseTarget) = .empty,
+    poll: pane_runtime.Poll = .{},
+    pane_exits: pane_runtime.Exits = .{},
     /// Session geometry is retained while detached. An attachment replacement
     /// updates it before the runtime recomputes pane rectangles and emits its
     /// mandatory full redraw.
@@ -394,10 +268,9 @@ pub const Server = struct {
         if (self.pending_control) |*pending| pending.deinit(self.allocator);
         if (self.socket_client) |*client| client.deinit();
         self.ui.deinit();
-        self.poll_fds.deinit(self.allocator);
-        self.poll_targets.deinit(self.allocator);
+        self.poll.deinit(self.allocator);
         self.active_received.deinit(self.allocator);
-        self.closed_panes.deinit(self.allocator);
+        self.pane_exits.deinit(self.allocator);
         self.terminal_input.deinit(self.allocator);
         self.presentation.deinit(self.allocator);
         self.session.deinit();
@@ -413,11 +286,7 @@ pub const Server = struct {
         if (size_changed) _ = try self.transitionGeometry(client.size);
         try self.recordClientEvent(.client_attached, .{}, .none);
         self.attachment.attach(client, &self.presentation.output);
-        self.presentation.render_bytes.clearRetainingCapacity();
-        self.presentation.render_start = 0;
-        self.presentation.images = kitty_output.empty;
-        self.presentation.clipboard_bytes.clearRetainingCapacity();
-        self.presentation.clipboard_start = 0;
+        self.presentation.resetAttachment();
         self.cancelCopyMode();
         self.ui.resetForAttach();
         if (!size_changed) {
@@ -442,12 +311,7 @@ pub const Server = struct {
         self.appearance_input = .{};
         self.appearance_probe = .{};
         self.paste_target = null;
-        self.presentation.bracketed_paste_enabled = false;
-        self.presentation.render_bytes.clearRetainingCapacity();
-        self.presentation.render_start = 0;
-        self.presentation.images = kitty_output.empty;
-        self.presentation.clipboard_bytes.clearRetainingCapacity();
-        self.presentation.clipboard_start = 0;
+        self.presentation.resetAttachment();
         // Discovery follows the actual attachment even if bookkeeping fails.
         defer _ = self.notifyLifecycle(.{ .registry = true });
         try self.recordClientEvent(.client_detached, .{}, .none);
@@ -743,7 +607,7 @@ pub const Server = struct {
     /// Executes a bounded daemon control request without acquiring a terminal
     /// attachment. State changes use the same split operation and journal path
     /// as their interactive binding counterparts.
-    fn resolveLivePane(self: *const Server, ref: pane_mod.LiveRef, scope: enum { running, retained }) ?PollTarget {
+    fn resolveLivePane(self: *const Server, ref: pane_mod.LiveRef, scope: enum { running, retained }) ?pane_runtime.Location {
         for (&self.session.windows, 0..) |*maybe_window, index| {
             const window = if (maybe_window.*) |*value| value else continue;
             var panes = window.panes.iterator();
@@ -1007,19 +871,15 @@ pub const Server = struct {
     pub fn pollTimeout(self: *const Server) c_int {
         if (self.activeFrameReady()) return 0;
         const now_ms = monotonicMilliseconds();
-        var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
+        var timeout_ms = self.presentation.pollDelay(now_ms);
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.notification_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
         if (self.ui.repeat) |value| timeout_ms = @min(timeout_ms, value.deadline_ms -| now_ms);
         if (self.terminal_input.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
         if (self.appearance_input.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
         if (self.appearance_probe.deadline) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
-        if (self.session.windows[self.session.active_window]) |*window| {
-            var panes = window.panes.valueIterator();
-            while (panes.next()) |pane| {
-                if (pane.renderHoldDeadline()) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
-            }
-        }
+        const active = if (self.session.windows[self.session.active_window]) |*window| window else null;
+        if (pane_runtime.renderHoldDeadline(active)) |deadline| timeout_ms = @min(timeout_ms, deadline -| now_ms);
         return @intCast(timeout_ms);
     }
 
@@ -1027,16 +887,6 @@ pub const Server = struct {
         if (self.socket_client == null) return false;
         // Malformed buffered headers are also work: reject them promptly.
         return (protocol.decode(&self.active_received) catch return true) != null;
-    }
-
-    pub fn expireRenderHolds(self: *Server, now_ms: u64) bool {
-        if (self.session.openCount() == 0) return false;
-        var expired = false;
-        var panes = self.session.active().panes.valueIterator();
-        while (panes.next()) |pane| {
-            if (pane.expireRenderHold(now_ms)) expired = true;
-        }
-        return expired;
     }
 
     pub fn expireRepeat(self: *Server, now_ms: u64) void {
@@ -1082,77 +932,20 @@ pub const Server = struct {
         if (labels.len != 0) self.ui.mode = .{ .labels = labels };
     }
 
-    pub fn presentationDue(self: *const Server) bool {
-        const now_ms = monotonicMilliseconds();
-        return self.attachment.attached() and self.presentation.frame_dirty and
-            self.presentation.output.pending() == 0 and !self.presentationPending() and
-            (self.last_render_ms == 0 or now_ms -| self.last_render_ms >= render_interval_ms);
-    }
-
-    pub fn markPresentedNow(self: *Server) void {
-        self.presentation.frame_dirty = false;
-        self.last_render_ms = monotonicMilliseconds();
-    }
-
     fn queueAccepted(self: *Server) !void {
         try self.queueProtocol(.accepted, "");
     }
 
-    /// Frames are built before they enter the bounded client queue so control
-    /// and output messages obey the same backpressure policy.
     fn queueProtocol(self: *Server, tag: protocol.Tag, payload: []const u8) !void {
-        var message: std.ArrayListUnmanaged(u8) = .empty;
-        defer message.deinit(self.allocator);
-        try protocol.encodeBytes(tag, payload, &message, self.allocator);
-        try self.presentation.output.appendBounded(self.allocator, message.items);
+        try self.presentation.queueProtocol(self.allocator, tag, payload);
     }
 
-    fn presentationPending(self: *const Server) bool {
-        return self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len or self.presentation.render_start < self.presentation.render_bytes.items.len;
-    }
-
-    /// Drain each transaction completely before starting the next; slicing a
-    /// Kitty APC or OSC 52 across writes is fine, splicing them is not.
     fn queueOutputChunk(self: *Server) !void {
-        if (self.presentation.output.pending() != 0) return;
-        if (self.presentation.render_start == 0 and self.presentation.clipboard_start == 0) {
-            if (self.appearance_probe.queued) |probe| {
-                const bytes = if (probe == .initial) terminal_appearance.subscribe ++ terminal_appearance.query_colors else terminal_appearance.query_colors;
-                try self.queueProtocol(.output, bytes);
-                self.appearance_probe.sent(monotonicMilliseconds());
-                return;
-            }
-        }
-        const clipboard = self.presentation.render_start == 0 and self.presentation.clipboard_start < self.presentation.clipboard_bytes.items.len;
-        const bytes = if (clipboard) &self.presentation.clipboard_bytes else &self.presentation.render_bytes;
-        const start = if (clipboard) &self.presentation.clipboard_start else &self.presentation.render_start;
-        if (start.* >= bytes.items.len) return;
-        const end = @min(bytes.items.len, start.* + protocol.max_payload_bytes);
-        const slice = bytes.items[start.*..end];
-        if (self.socket_client != null) try self.queueProtocol(.output, slice) else try self.presentation.output.appendBounded(self.allocator, slice);
-        start.* = end;
-        if (end == bytes.items.len) {
-            bytes.clearRetainingCapacity();
-            start.* = 0;
-        }
+        try self.presentation.queueOutputChunk(self.allocator, self.socket_client != null, &self.appearance_probe, monotonicMilliseconds());
     }
 
-    /// Prepare a terminal-local clipboard write from the canonical session
-    /// paste buffer. Replacing a delayed request keeps only the newest yank.
     fn queueClipboard(self: *Server, text: []const u8) !void {
-        // Once the first chunk has entered the socket queue, replacing its
-        // backing buffer would splice two OSC sequences together. Preserve
-        // that completed terminal effect; the session paste buffer still
-        // immediately owns the newer yank.
-        if (self.presentation.clipboard_start != 0) return;
-        var transaction: ansi.Buffer = .empty;
-        errdefer transaction.deinit(self.allocator);
-        try ansi.clipboard(self.allocator, text, &transaction);
-        self.presentation.clipboard_bytes.deinit(self.allocator);
-        self.presentation.clipboard_bytes = transaction;
-        transaction = .empty;
-        self.presentation.clipboard_start = 0;
-        try self.queueOutputChunk();
+        if (try self.presentation.prepareClipboard(self.allocator, text)) try self.queueOutputChunk();
     }
 
     pub fn consumeSocketInput(self: *Server, input: []const u8) void {
@@ -1171,35 +964,9 @@ pub const Server = struct {
         return true;
     }
 
-    pub fn resetPollSet(self: *Server) void {
-        self.poll_fds.clearRetainingCapacity();
-        self.poll_targets.clearRetainingCapacity();
-    }
-
-    const AttachmentPoll = struct { input: ?usize = null, output: ?usize = null };
-
-    /// Registers each descriptor once. Socket attachments use one descriptor
-    /// for both directions, preventing two entries from producing stale events
-    /// after one side disconnects the shared attachment.
-    fn registerAttachmentPoll(self: *Server) !AttachmentPoll {
+    fn registerAttachmentPoll(self: *Server) !pane_runtime.AttachmentPoll {
         const client = self.attachment.value orelse return .{};
-        const output_pending = self.presentation.output.pending() != 0;
-        const shared_fd = client.input_fd == client.output_fd;
-        const input_events: c_short = @intCast(c.POLLIN | if (shared_fd and output_pending) c.POLLOUT else 0);
-        try self.poll_fds.append(self.allocator, .{ .fd = client.input_fd, .events = input_events, .revents = 0 });
-        try self.poll_targets.append(self.allocator, null);
-        const input_index = self.poll_fds.items.len - 1;
-        if (!output_pending) return .{ .input = input_index };
-        if (shared_fd) return .{ .input = input_index, .output = input_index };
-
-        try self.poll_fds.append(self.allocator, .{ .fd = client.output_fd, .events = c.POLLOUT, .revents = 0 });
-        errdefer _ = self.poll_fds.pop();
-        try self.poll_targets.append(self.allocator, null);
-        return .{ .input = input_index, .output = self.poll_fds.items.len - 1 };
-    }
-
-    pub fn resetClosedPanes(self: *Server) void {
-        self.closed_panes.clearRetainingCapacity();
+        return self.poll.registerAttachment(self.allocator, client, self.presentation.output.pending() != 0);
     }
 
     /// Prepares PTY/layout changes, durably records them, then atomically
@@ -1265,24 +1032,7 @@ pub const Server = struct {
     /// Outer frame dimensions are retained separately. A rail is optional
     /// chrome, so it must never make any of the session's windows unlayoutable.
     fn paneBoundsAt(self: *const Server, size: attachment.Size, sidebar_width: ?u16) layout.Rect {
-        return self.paneBoundsWithLayout(size, sidebar_width, null);
-    }
-
-    fn paneBoundsWithLayout(self: *const Server, size: attachment.Size, sidebar_width: ?u16, candidate: ?*const layout.Tree) layout.Rect {
-        const min_pane_width = 40;
-        const full = layout.Rect{ .x = 0, .y = 0, .width = size.columns, .height = size.rows };
-        const rail_width = sidebar_width orelse return full;
-        if (rail_width > size.columns -| min_pane_width) return full;
-        var reduced = full;
-        reduced.x = rail_width;
-        reduced.width -= rail_width;
-        for (&self.session.windows, 0..) |*entry, id| {
-            if (entry.*) |*window| {
-                const tree = if (id == self.session.active_window) candidate orelse &window.tree else &window.tree;
-                if (!tree.fits(reduced)) return full;
-            }
-        }
-        return reduced;
+        return presentation_mod.paneBounds(&self.session, size, sidebar_width, null);
     }
 
     fn paneBounds(self: *const Server) layout.Rect {
@@ -1340,341 +1090,48 @@ pub const Server = struct {
         }
     }
 
-    /// Builds one complete client presentation from durable session state.
-    /// Callers use this for the first attach and after geometry changes.
-    /// Everything one presentation transaction needs beyond the session tree.
-    /// Overlay fields default to "no overlay"; `fromUi` derives them from the
-    /// live modal state.
-    pub const RenderOptions = struct {
-        separator_color: u8,
-        modal_theme: compositor.ModalTheme,
-        /// Repaint every cell instead of only damaged rows.
-        full: bool,
-        rename: ?[]const u8 = null,
-        copy: ?struct { state: *const copy_mode.State, cursor: ?compositor.CopyCursor } = null,
-        picker: ?modal.PickerMode = null,
-        session_details: bool = false,
-        config: *const config_mod.Config,
+    pub const RenderOptions = presentation_mod.RenderOptions;
 
-        pub fn fromConfig(config: *const config_mod.Config, full: bool) RenderOptions {
-            return .{
-                .separator_color = config.pane_active_border,
-                .config = config,
-                .modal_theme = .{
-                    .foreground = config.modal_foreground,
-                    .background = config.modal_background,
-                    .border = config.modal_border,
-                    .accent = config.modal_accent,
-                },
-                .full = full,
-            };
+    fn renderOptions(config: *const config_mod.Config, session: *session_mod.Session, ui: *const UiState, full: bool) RenderOptions {
+        var options = RenderOptions.fromConfig(config, full);
+        switch (ui.mode) {
+            .rename => |*name| options.rename = name.slice(),
+            .copy => |*state| {
+                if (std.meta.eql(ui.copyOwner(), focusedRef(session))) {
+                    options.copy = .{ .state = state, .cursor = presentation_mod.copyCursor(session.active(), state.cursor) };
+                }
+            },
+            .picker => |picker| options.picker = picker,
+            .details => options.session_details = true,
+            .normal, .prefix, .labels => {},
         }
-
-        pub fn fromUi(config: *const config_mod.Config, session: *session_mod.Session, ui: *const UiState, full: bool) RenderOptions {
-            var options = fromConfig(config, full);
-            switch (ui.mode) {
-                .rename => |*name| options.rename = name.slice(),
-                .copy => |*state| {
-                    if (std.meta.eql(ui.copyOwner(), focusedRef(session))) {
-                        options.copy = .{ .state = state, .cursor = copyCursor(session, state.cursor) };
-                    }
-                },
-                .picker => |picker| options.picker = picker,
-                .details => options.session_details = true,
-                .normal, .prefix, .labels => {},
-            }
-            return options;
-        }
-    };
-
-    const HintBuffer = struct {
-        const picker = [_]config_mod.Action{ .picker_select, .picker_cancel, .picker_next, .picker_previous };
-        const copy = [_]config_mod.Action{ .scroll_cancel, .scroll_select, .scroll_yank };
-        const details = config_mod.Action.help_actions;
-        const capacity = @max(picker.len, copy.len, details.len);
-        names: [capacity][48]u8 = undefined, // Four aliases plus separators.
-        hints: [capacity]compositor.BindingHint = undefined,
-
-        fn format(self: *HintBuffer, config: *const config_mod.Config, mode: enum { picker, copy, details }) ![]const compositor.BindingHint {
-            const actions: []const config_mod.Action = switch (mode) {
-                .picker => &picker,
-                .copy => &copy,
-                .details => &details,
-            };
-            for (actions, 0..) |action, i| {
-                const keys = if (mode == .details) try config.formatBinding(action, &self.names[i]) else try config.hintKey(action, &self.names[i]);
-                self.hints[i] = .{ .keys = keys, .label = action.label() };
-            }
-            return self.hints[0..actions.len];
-        }
-    };
-
-    const PickerRender = struct {
-        items: [@max(session_mod.MaxWindows, paste_history.capacity, layout.Preset.all.len)]compositor.PickerItem = undefined,
-        paste_previews: [paste_history.capacity][paste_history.preview_bytes]u8 = undefined,
-        layout_labels: [max_pane_labels]compositor.PaneLabel = undefined,
-
-        fn view(self: *PickerRender, server: *Server, mode: modal.PickerMode, size: compositor.ModalSize, bindings: []const compositor.BindingHint) !compositor.PickerView {
-            var result: compositor.PickerView = .{ .size = size, .bindings = bindings, .items = &.{} };
-            switch (mode) {
-                .windows => |picker| {
-                    result.query = picker.query.items;
-                    for (picker.matches[0..picker.match_count], 0..) |id, index| {
-                        const window = if (server.session.windows[id]) |*window| window else continue;
-                        self.items[result.items.len] = .{ .id = id, .name = window.nameSlice(), .selected = index == picker.selected, .activity = window.activity() };
-                        result.items = self.items[0 .. result.items.len + 1];
-                    }
-                },
-                .pastes => |selected| {
-                    const entries = server.session.paste_history.items();
-                    result.title = "Paste history";
-                    result.empty = "No saved pastes";
-                    for (entries, 0..) |entry, index| {
-                        self.items[index] = .{ .name = paste_history.preview(entry, &self.paste_previews[index]), .selected = index == selected };
-                    }
-                    result.items = self.items[0..entries.len];
-                },
-                .layouts => |selected| {
-                    result.empty = "Split a pane to choose a layout";
-                    result.preview = &.{};
-                    if (server.session.active().paneCount() > 1) {
-                        for (layout.Preset.all, 0..) |preset, index| {
-                            self.items[index] = .{ .name = preset.label(), .selected = index == selected };
-                        }
-                        result.items = self.items[0..layout.Preset.all.len];
-                        if (try server.layoutPreview(layout.Preset.all[selected], &self.layout_labels)) |labels| {
-                            result.preview = labels;
-                        } else {
-                            result.status = "Layout does not fit this terminal";
-                        }
-                    }
-                },
-            }
-            return result;
-        }
-    };
-
-    fn layoutPreview(self: *Server, preset: layout.Preset, out: *[max_pane_labels]compositor.PaneLabel) !?[]const compositor.PaneLabel {
-        const window = self.session.active();
-        var tree = try preset.arrange(&window.tree, self.allocator);
-        defer tree.deinit();
-        const bounds = self.paneBoundsWithLayout(self.size, self.ui.sidebar_width, &tree);
-        if (!tree.fits(bounds)) return null;
-        if (window.paneCount() > out.len) return out[0..0];
-        var rects: std.AutoHashMapUnmanaged(layout.PaneId, layout.Rect) = .empty;
-        defer rects.deinit(self.allocator);
-        var separators: std.ArrayListUnmanaged(layout.Separator) = .empty;
-        defer separators.deinit(self.allocator);
-        try tree.assignRects(bounds, &rects, &separators);
-        var ids: [max_pane_labels]layout.PaneId = undefined;
-        const panes = tree.panesInLayoutOrder(&ids);
-        for (panes, 0..) |id, i| out[i] = .{ .key = pane_label.keys[i], .rect = rects.get(id).?, .focused = window.focused_pane == id };
-        return out[0..panes.len];
+        return options;
     }
 
     pub fn render(self: *Server, options: RenderOptions) !void {
-        const rename = options.rename;
-        const full = options.full;
-        var hints = HintBuffer{};
-        var prefix: [10]u8 = undefined;
-        var picker_render: PickerRender = .{};
-        var scroll_status: ?compositor.ScrollStatus = null;
-        if (options.copy) |copy| {
-            const window = self.session.active();
-            if (window.panes.get(window.focused_pane orelse return)) |pane| {
-                if (pane.handle) |handle| {
-                    if (handle.scrollbar()) |scrollbar| scroll_status = .{
-                        .offset = copy.state.scroll_offset,
-                        .maximum = scrollbar.total -| scrollbar.visible_rows,
-                    };
-                }
-            }
-        }
-        var label_items: [max_pane_labels]compositor.PaneLabel = undefined;
-        const active_window = self.session.active();
-        var terminal_memory_bytes: u64 = 0;
-        var compressed_pages: u64 = 0;
-        var pane_title_buf: [64]u8 = undefined;
-        var pane_title: []const u8 = "";
-        var status_buf: [192]u8 = undefined;
-        var program_status_text: ?[]const u8 = null;
-        if (options.session_details) {
-            for (&self.session.windows) |*maybe_window| {
-                if (maybe_window.*) |*window| {
-                    var panes = window.panes.valueIterator();
-                    while (panes.next()) |pane| {
-                        if (pane.handle) |handle| {
-                            if (handle.memoryUsage()) |mem| {
-                                terminal_memory_bytes += mem.resident_bytes;
-                                compressed_pages += mem.compressed_pages;
-                            }
-                        }
-                    }
-                }
-            }
-            if (active_window.focused_pane) |pane_id| {
-                if (active_window.panes.get(pane_id)) |pane| {
-                    if (pane.handle) |handle| {
-                        pane_title = handle.title(&pane_title_buf);
-                        const st = handle.programStatus();
-                        if (st.active) {
-                            program_status_text = formatProgramStatus(st, &status_buf);
-                        }
-                    }
-                }
-            }
-        }
-        const search_summary = if (options.copy) |copy|
-            if (copy.state.search) |*search| search.summary() else pane_mod.SearchSummary{}
-        else
-            pane_mod.SearchSummary{};
-        const modal_size: compositor.ModalSize = .{
-            .width = compositor.modalWidth(options.config.modal_width.resolve(self.size.columns, config_mod.Config.min_modal_width), self.size.columns),
-            .height = if (options.config.modal_height) |height| height.resolve(self.size.rows, config_mod.Config.min_modal_height) else null,
-        };
-        var overlay: ?compositor.Overlay = if (rename) |name|
-            .{ .rename = name }
-        else if (scroll_status) |status|
-            .{ .scroll = .{
-                .offset = status.offset,
-                .maximum = status.maximum,
-                .cursor = options.copy.?.cursor,
-                .search_query = options.copy.?.state.query(),
-                .search_editing = options.copy.?.state.search_editing,
-                .search_matches = search_summary.total_matches,
-                .search_selected = search_summary.selected_index,
-                .bindings = try hints.format(options.config, .copy),
-            } }
-        else if (options.picker) |value|
-            .{ .picker = try picker_render.view(self, value, modal_size, try hints.format(options.config, .picker)) }
-        else if (options.session_details)
-            .{ .session_details = .{
-                .size = modal_size,
-                .active_window = self.session.active_window,
-                .active_name = active_window.nameSlice(),
-                .window_count = self.session.openCount(),
-                .pane_count = active_window.panes.count(),
-                .terminal_memory_bytes = terminal_memory_bytes,
-                .compressed_pages = compressed_pages,
-                .pane_title = pane_title,
-                .program_status = program_status_text,
-                .bindings = try hints.format(options.config, .details),
-                .prefix = try config_mod.formatKey(options.config.prefix, &prefix),
-                .diagnostics = if (self.diagnostics.any()) .{
-                    .handshake_failures = self.diagnostics.handshake.count,
-                    .handshake_error = self.diagnostics.handshake.last_error,
-                    .pane_input_failures = self.diagnostics.pane_input.count,
-                    .pane_input_error = self.diagnostics.pane_input.last_error,
-                    .spawn_failures = self.diagnostics.spawn.count,
-                    .spawn_error = self.diagnostics.spawn.last_error,
-                } else null,
-            } }
-        else
-            null;
-        if (overlay == null and self.ui.labelsActive()) {
-            const window = self.session.active();
-            var label_count: usize = 0;
-            for (self.ui.mode.labels.slice()) |label| {
-                const pane = window.panes.get(label.pane) orelse continue;
-                const rect = window.visibleRect(label.pane, pane.rect) orelse continue;
-                label_items[label_count] = .{ .key = label.key, .rect = rect, .focused = label.pane == window.focused_pane };
-                label_count += 1;
-            }
-            const items = label_items[0..label_count];
-            overlay = .{ .pane_labels = .{
-                .items = items,
-                .position = options.config.pane_label_position,
-                .height = modal_size.height,
-                .map = if (window.zoomed or label_count == window.paneCount())
-                    pane_label.Map.init(items, modal_size.width, modal_size.height orelse self.size.rows)
-                else
-                    null,
-            } };
-        }
-        if (overlay == null and self.ui.snapshot_notice_until_ms != null) {
-            overlay = .{ .notice = if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed" };
-        }
-        if (overlay == null and self.ui.notification_until_ms != null and self.ui.notification_len != 0) {
-            overlay = .{ .notice = self.ui.notification_buffer[0..self.ui.notification_len] };
-        }
-        self.presentation.damage.clear();
-        self.presentation.damage.merge(&self.presentation.overlay_damage);
-        self.presentation.overlay_damage.clear();
-        const bounds = self.paneBounds();
-        var sidebar_items: [session_mod.MaxWindows]compositor.SidebarItem = undefined;
-        const sidebar: ?compositor.SidebarView = if (bounds.x == 0 or active_window.zoomed) null else view: {
-            var count: usize = 0;
-            while (self.session.orderedId(count)) |id| : (count += 1) {
-                const window = &self.session.windows[id].?;
-                sidebar_items[count] = .{
-                    .values = .{
-                        .window_index = id,
-                        .window_name = window.nameSlice(),
-                        .pane_count = @intCast(window.paneCount()),
-                        .active_pane_id = window.focused_pane,
-                    },
-                    .selected = id == self.session.active_window,
-                    .activity = window.activity(),
-                };
-            }
-            break :view .{
-                .rect = .{ .x = 0, .y = 0, .width = bounds.x, .height = bounds.height },
-                .items = sidebar_items[0..count],
-                .format = &options.config.sidebar_format,
-            };
-        };
         const now_ms = monotonicMilliseconds();
-        if (self.presentation.sidebar_dirty) {
-            if (sidebar) |view| self.presentation.damage.markRange(view.rect.y, view.rect.height);
-            self.presentation.sidebar_dirty = false;
-        }
-        try compositor.compose(self.session.active(), self.presentation.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.presentation.desired, &self.presentation.damage, &self.presentation.overlay_damage, full, now_ms);
-        const previous_images = self.presentation.images;
-        const scene = try compositor.composeImages(self.session.active(), self.size, &self.presentation.overlay_damage, if (full) &.{} else &previous_images, now_ms);
-        self.presentation.render_bytes.clearRetainingCapacity();
-        self.presentation.render_start = 0;
-        // Wrap outer presentation transactions in DEC synchronized output
-        // (mode 2026) so capable terminals commit cell diffs and cursor
-        // updates atomically without flicker. Terminals that do not support
-        // private mode 2026 safely ignore it.
-        try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026h");
-        if (full) try ansi.fullRedraw(self.allocator, &self.presentation.desired, &self.presentation.render_bytes) else try ansi.presentDamaged(self.allocator, &self.presentation.presented, &self.presentation.desired, &self.presentation.damage, &self.presentation.render_bytes);
-        const next_images = try kitty_output.append(self.allocator, &self.presentation.render_bytes, previous_images, &scene, self.size, full);
-        const name_bytes = @max(window_mod.NameMax, @sizeOf(@FieldType(journal.Event.Detail.Name, "bytes")));
-        var title_text: [text_fmt.Format.maxExpandedBytes(name_bytes)]u8 = undefined;
-        const title = ansi.Title.fromText(try options.config.terminal_title_format.expand(.{
-            .window_index = self.session.active_window,
-            .window_name = active_window.nameSlice(),
-            .session_name = self.session.nameSlice(),
-        }, &title_text));
-        const unchanged_title = if (self.presentation.title) |previous| std.mem.eql(u8, previous.slice(), title.slice()) else false;
-        if (!unchanged_title) {
-            try title.append(self.allocator, &self.presentation.render_bytes);
-            self.presentation.title = title;
-        }
-        if (rename) |name| {
-            var sequence: [48]u8 = undefined;
-            const bytes = try std.fmt.bufPrint(&sequence, "\x1b[2 q\x1b[?25h\x1b[{d};{d}H", .{
-                self.presentation.desired.height,
-                compositor.renameCursorX(name.len, self.presentation.desired.width) + 1,
-            });
-            try self.presentation.render_bytes.appendSlice(self.allocator, bytes);
-        } else if (if (overlay) |value| value.hidesCursor() else false) {
-            try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?25l");
-        } else try queueCursor(self.allocator, &self.session, &self.presentation.render_bytes);
-        const enable_paste = self.bracketedPasteTarget(monotonicMilliseconds()) != null;
-        if (enable_paste != self.presentation.bracketed_paste_enabled) {
-            try self.presentation.render_bytes.appendSlice(self.allocator, if (enable_paste) bracketed_paste.enable else bracketed_paste.disable);
-        }
-        try self.presentation.render_bytes.appendSlice(self.allocator, "\x1b[?2026l");
-        if (self.ui.pending_bell) {
-            try self.presentation.render_bytes.append(self.allocator, 0x07);
-            self.ui.pending_bell = false;
-        }
+        try self.presentation.render(self.allocator, &self.session, self.size, options, .{
+            .sidebar_width = self.ui.sidebar_width,
+            .labels = if (self.ui.labelsActive()) &self.ui.mode.labels else null,
+            .notice = if (self.ui.snapshot_notice_until_ms != null)
+                if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed"
+            else if (self.ui.notification_until_ms != null and self.ui.notification_len != 0)
+                self.ui.notification_buffer[0..self.ui.notification_len]
+            else
+                null,
+            .diagnostics = if (self.diagnostics.any()) .{
+                .handshake_failures = self.diagnostics.handshake.count,
+                .handshake_error = self.diagnostics.handshake.last_error,
+                .pane_input_failures = self.diagnostics.pane_input.count,
+                .pane_input_error = self.diagnostics.pane_input.last_error,
+                .spawn_failures = self.diagnostics.spawn.count,
+                .spawn_error = self.diagnostics.spawn.last_error,
+            } else null,
+            .enable_paste = self.bracketedPasteTarget(now_ms) != null,
+            .bell = self.ui.pending_bell,
+        }, now_ms);
+        self.ui.pending_bell = false;
         try self.queueOutputChunk();
-        self.presentation.bracketed_paste_enabled = enable_paste;
-        try self.presentation.presented.copyDamagedFrom(&self.presentation.desired, &self.presentation.damage);
-        self.presentation.images = next_images;
     }
 
     /// Runs all live mux work for an in-process attachment. Terminal setup and
@@ -1710,13 +1167,12 @@ pub const Server = struct {
         // A recovered checkpoint restores yam's tree and panes, but never the
         // former processes. Give each restored pane a fresh shell before it
         // enters the ordinary PTY poll loop.
-        try self.spawnMissingPanes(context.shell);
+        try pane_runtime.spawnMissingPanes(&session.windows, context.shell, self.sessionId(), self.appearance);
         try self.relayout();
         if (attachment_slot.attached()) {
             try self.recordClientEvent(.client_attached, .{}, .none);
             try self.render(RenderOptions.fromConfig(&config, true));
-            self.presentation.frame_dirty = false;
-            self.last_render_ms = 0;
+            self.presentation.markPresented(0);
         }
 
         // A delete response is the sole terminal acknowledgement that must
@@ -1724,16 +1180,16 @@ pub const Server = struct {
         // reply has been accepted by its socket kernel buffer.
         while ((stop_requested == null or !stop_requested.?.load(.acquire)) and (!self.shouldStop() or (self.delete_ack_on_attachment and self.presentation.output.pending() != 0) or self.pending_control != null)) {
             const poll_set = try self.buildPollSet(listener);
-            const poll_fds = &self.poll_fds;
+            const poll_fds = &self.poll.fds;
 
-            const poll_result = c.poll(@ptrCast(poll_fds.items.ptr), @intCast(poll_fds.items.len), self.pollTimeout());
+            const poll_result = self.poll.wait(self.pollTimeout());
             if (poll_result < 0) continue;
             if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx);
             const now_ms = monotonicMilliseconds();
-            if (poll_result == 0 and !self.activeFrameReady() and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
+            if (poll_result == 0 and !self.activeFrameReady() and self.presentation.output.pending() == 0) pane_runtime.stepIdleCompression(&session.windows, now_ms);
             self.expireRepeat(now_ms);
             var effects = InputEffects{ .redraw = self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) };
-            if (self.expireRenderHolds(now_ms)) effects.redraw = true;
+            if (pane_runtime.expireRenderHolds(if (session.windows[session.active_window]) |*window| window else null, now_ms)) effects.redraw = true;
 
             self.serviceListener(listener, poll_set);
             const original_window_count = session.order_len;
@@ -1832,27 +1288,17 @@ pub const Server = struct {
             // A detached daemon keeps draining PTYs but has no outer terminal to
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
-            const paste_mode_changed = self.presentation.bracketed_paste_enabled != (self.bracketedPasteTarget(now_ms) != null);
-            self.presentation.frame_dirty = attachment_slot.attached() and (self.presentation.frame_dirty or effects.redraw or paste_mode_changed);
-            // Each completed output slice makes room for one more before
-            // considering a newer semantic presentation.
+            self.presentation.invalidate(attachment_slot.attached(), effects.redraw, self.bracketedPasteTarget(now_ms) != null);
             try self.queueOutputChunk();
 
-            // Present immediately after idle, then coalesce continuous changes into
-            // at most one complete transaction per interval. This is a rate ceiling
-            // under load, not a fixed-rate renderer.
-            // The terminal stream is ordered and cannot retract bytes already
-            // accepted by the kernel. Keep only one complete transaction in
-            // flight; while it drains, retain the newest semantic frame instead
-            // of queueing stale intermediate scroll states.
-            if (session.openCount() != 0 and self.presentationDue()) {
+            if (session.openCount() != 0 and self.presentation.due(attachment_slot.attached(), monotonicMilliseconds())) {
                 const full = self.presentation.full_redraw_pending or attachment_slot.takeRedraw();
-                self.render(RenderOptions.fromUi(&config, session, &self.ui, full)) catch |err| switch (err) {
+                self.render(renderOptions(&config, session, &self.ui, full)) catch |err| switch (err) {
                     error.Backpressure, error.MessageTooLarge => try self.detach(),
                     else => return err,
                 };
                 self.presentation.full_redraw_pending = false;
-                self.markPresentedNow();
+                self.presentation.markPresented(monotonicMilliseconds());
             }
         }
         // A client detach is distinct from deletion. The current in-process
@@ -1862,61 +1308,42 @@ pub const Server = struct {
         if (session.openCount() == 0 and !self.delete_requested) try session.record(.session_deleted, .{}, .none);
     }
 
-    /// Poll-set indices for one loop turn. Pane PTY entries carry a
-    /// `PollTarget`; the listener, pending handshake, and client carry null.
+    /// Non-pane descriptor indices for one loop turn. Pane readiness is
+    /// matched against the live pane identities in the poll snapshot.
     const PollSet = struct {
         listener: ?usize,
         pending: ?usize,
         control: ?usize,
-        attachment: AttachmentPoll,
+        attachment: pane_runtime.AttachmentPoll,
     };
 
     fn buildPollSet(self: *Server, listener: ?*transport.Listener) !PollSet {
         const allocator = self.allocator;
-        self.resetPollSet();
-        const poll_fds = &self.poll_fds;
-        const targets = &self.poll_targets;
+        self.poll.reset();
         // Do not accept another connection while a handshake or control reply
         // is in flight: let concurrent peers wait in the kernel listen backlog
         // for a fraction of a millisecond instead of rejecting with ControlBusy.
         const listener_index: ?usize = if (self.pending_attachment == null and self.pending_control == null)
-            if (listener) |value| index: {
-                try poll_fds.append(allocator, .{ .fd = value.fd(), .events = c.POLLIN, .revents = 0 });
-                try targets.append(allocator, null);
-                break :index poll_fds.items.len - 1;
-            } else null
+            if (listener) |value| try self.poll.register(allocator, value.fd(), c.POLLIN) else null
         else
             null;
-        const pending_index: ?usize = if (self.pending_attachment) |pending| index: {
-            try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLIN, .revents = 0 });
-            try targets.append(allocator, null);
-            break :index poll_fds.items.len - 1;
-        } else null;
-        const control_index: ?usize = if (self.pending_control) |pending| index: {
-            try poll_fds.append(allocator, .{ .fd = pending.connection.fd(), .events = c.POLLOUT, .revents = 0 });
-            try targets.append(allocator, null);
-            break :index poll_fds.items.len - 1;
-        } else null;
+        const pending_index: ?usize = if (self.pending_attachment) |pending|
+            try self.poll.register(allocator, pending.connection.fd(), c.POLLIN)
+        else
+            null;
+        const control_index: ?usize = if (self.pending_control) |pending|
+            try self.poll.register(allocator, pending.connection.fd(), c.POLLOUT)
+        else
+            null;
         const attachment_poll = try self.registerAttachmentPoll();
-        for (&self.session.windows, 0..) |*maybe_window, window_index| {
-            if (maybe_window.*) |*window| {
-                var iterator = window.panes.iterator();
-                while (iterator.next()) |entry| {
-                    const handle = entry.value_ptr.handle orelse continue;
-                    if (handle.fd() < 0) continue;
-                    const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
-                    try poll_fds.append(allocator, .{ .fd = handle.fd(), .events = events, .revents = 0 });
-                    try targets.append(allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
-                }
-            }
-        }
+        try self.poll.registerPanes(allocator, &self.session.windows);
         return .{ .listener = listener_index, .pending = pending_index, .control = control_index, .attachment = attachment_poll };
     }
 
     /// Accepts a new candidate, advances an in-progress handshake, and expires
     /// a stalled one. Failures are tolerated and recorded in diagnostics.
     fn serviceListener(self: *Server, listener: ?*transport.Listener, poll_set: PollSet) void {
-        const poll_fds = self.poll_fds.items;
+        const poll_fds = self.poll.fds.items;
         if (poll_set.listener) |index| {
             if ((poll_fds[index].revents & c.POLLIN) != 0) {
                 _ = self.acceptPending(listener.?) catch |err| self.diagnostics.handshake.record(err);
@@ -1960,51 +1387,15 @@ pub const Server = struct {
         _ = self.expirePendingHandshake(monotonicMilliseconds());
     }
 
-    /// Flushes pending pane input and drains ready PTY output under a shared
-    /// byte budget. Redraw on active output or visible activity changes.
     fn drainPanes(self: *Server, now_ms: u64) bool {
-        var redraw = false;
         const window_picker_open = self.ui.mode == .picker and self.ui.mode.picker == .windows;
         const show_activity = self.attachment.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
-        // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
-        // stay readable and are picked up by the next poll turn.
-        var drain_budget: usize = 256 * 1024;
-        for (self.poll_fds.items, self.poll_targets.items) |poll_fd, maybe_target| {
-            if (poll_fd.revents == 0) continue;
-            const target: PollTarget = maybe_target orelse continue;
-            const window = &(self.session.windows[target.window] orelse continue);
-            const pane = window.panes.getPtr(target.pane) orelse continue;
-            const handle = pane.handle orelse continue;
-            if (handle.fd() != poll_fd.fd) continue;
-            if ((poll_fd.revents & c.POLLOUT) != 0) _ = handle.flushInput() catch |err| {
-                self.diagnostics.pane_input.record(err);
-                handle.input.discard();
-            };
-            if (drain_budget == 0 or (poll_fd.revents & transport.read_poll_events) == 0) continue;
-            // One bounded VT write per pane per poll turn gives stdin and
-            // other panes a scheduling point even while a command floods us.
-            const active = target.window == self.session.active_window;
-            const previous = if (!redraw and !active and show_activity) handle.programStatus().activity() else null;
-            const drained = handle.drain();
-            switch (drained) {
-                .bytes => |count| {
-                    drain_budget -= @min(count, drain_budget);
-                    pane.updateRenderHold(now_ms);
-                    if (active or (previous != null and previous.? != handle.programStatus().activity())) redraw = true;
-                },
-                .eof, .failed => if (pane.run) |*execution| {
-                    execution.output = if (drained == .eof) .eof else .failed;
-                    pane.render_hold = .off;
-                    handle.closePty();
-                    if (std.meta.eql(self.paste_target, @as(?pane_mod.LiveRef, handle.live_ref))) self.paste_target = null;
-                    if (active or (previous != null and previous.? != handle.programStatus().activity())) redraw = true;
-                },
-                .would_block => {},
-            }
-        }
-        return redraw;
+        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, now_ms);
+        self.diagnostics.pane_input.merge(result.input_failures);
+        if (result.paste_target_closed) self.paste_target = null;
+        return result.redraw;
     }
 
     /// Consume edge-triggered pane effects captured by libghostty callbacks
@@ -2056,53 +1447,15 @@ pub const Server = struct {
         return redraw;
     }
 
-    /// Run at most one bounded incremental scrollback compression step across
-    /// quiet panes on an idle poll turn.
-    fn stepIdleCompression(self: *Server, now_ms: u64) void {
-        for (&self.session.windows) |*maybe_window| {
-            if (maybe_window.*) |*window| {
-                var panes = window.panes.valueIterator();
-                while (panes.next()) |pane| {
-                    if (pane.stepIdleCompression(now_ms)) return;
-                }
-            }
-        }
-    }
-
-    /// Ordinary shells close on exit. Direct runs retain the terminal and
-    /// waitpid result independently of the remaining PTY output.
     fn reapExitedPanes(self: *Server, now_ms: u64, effects: *InputEffects) !void {
         const session = &self.session;
-        self.resetClosedPanes();
-        const closed = &self.closed_panes;
-        for (&session.windows, 0..) |*maybe_window, window_index| {
-            if (maybe_window.*) |*window| {
-                var iterator = window.panes.iterator();
-                while (iterator.next()) |entry| {
-                    const pane = entry.value_ptr;
-                    const handle = pane.handle orelse continue;
-                    if (pane.run) |*execution| {
-                        // Hold the exited leader's PID while workers still
-                        // own the slave. Closing the pane can then signal
-                        // the original group, never a recycled numeric PID.
-                        if (execution.exit == null) {
-                            execution.exit = handle.observeExit() orelse continue;
-                            handle.input.discard();
-                            _ = self.invalidatePaneInput(handle);
-                            effects.redraw = true;
-                        }
-                        // Some systems revoke the slave at leader exit even
-                        // when another group member has it open. End the group
-                        // before reaping the leader, including on that path.
-                        if (execution.output != .open and handle.pid() > 0) handle.finishObserved();
-                    } else if (handle.reap() != null) {
-                        if (self.invalidatePaneInput(handle)) effects.redraw = true;
-                        try closed.append(self.allocator, .{ .window = @intCast(window_index), .pane = entry.key_ptr.* });
-                    }
-                }
-            }
+        const exits = try self.pane_exits.observe(self.allocator, &session.windows);
+        for (exits) |event| {
+            if (self.invalidatePaneInput(event.handle) or event.kind == .retained) effects.redraw = true;
         }
-        for (closed.items) |target| {
+        for (exits) |event| {
+            if (event.kind != .close) continue;
+            const target = event.kind.close;
             const window = &session.windows[target.window].?;
             session.closePane(target.window, target.pane, true, self.beforePaneDestroy()) catch |err| switch (err) {
                 error.JournalLimitReached => {
@@ -2111,8 +1464,7 @@ pub const Server = struct {
                     // or accepting input for this pane. Only delete can use
                     // the remaining journal reserve.
                     const pane = window.panes.getPtr(target.pane).?;
-                    pane.render_hold = .off;
-                    pane.handle.?.closePty();
+                    pane_runtime.retirePty(pane);
                     self.showNotice("Pane exited; session history is full, so the pane was retained", now_ms, effects);
                     continue;
                 },
@@ -2811,20 +2163,6 @@ pub const Server = struct {
         try self.relayoutAt(self.paneBounds(), self.size, separators);
         _ = try self.session.journal.appendBatch(facts);
     }
-
-    fn spawnMissingPanes(self: *Server, shell: [*:0]const u8) !void {
-        for (&self.session.windows) |*maybe_window| if (maybe_window.*) |*window| {
-            var iterator = window.panes.iterator();
-            while (iterator.next()) |entry| {
-                if (entry.value_ptr.handle != null) continue;
-                // Even a configured default command may have external effects.
-                // Recovery starts shells only; commands are for new panes.
-                const handle = try pane_mod.Handle.spawnInSession(shell, null, null, 1, 1, self.sessionId());
-                handle.setAppearance(self.appearance);
-                entry.value_ptr.handle = handle;
-            }
-        };
-    }
 };
 
 fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[*:0]const u8, size: attachment.Size, name: []const u8, session_id: ?[*:0]const u8) !session_mod.WindowId {
@@ -2887,12 +2225,6 @@ fn focusedRef(session: *const session_mod.Session) ?pane_mod.LiveRef {
     return (pane.handle orelse return null).live_ref;
 }
 
-fn copyCursor(session: *session_mod.Session, cursor: pane_mod.Point) ?compositor.CopyCursor {
-    const rect = session.active().focusedRect() orelse return null;
-    if (cursor.x >= rect.width or cursor.y >= rect.height) return null;
-    return .{ .x = @intCast(rect.x + cursor.x), .y = @intCast(rect.y + cursor.y) };
-}
-
 fn resizeDirection(config: *const config_mod.Config, byte: u8) ?window_mod.Direction {
     if (config.matches(.resize_left, byte)) return .left;
     if (config.matches(.resize_down, byte)) return .down;
@@ -2940,40 +2272,6 @@ fn monotonicMilliseconds() u64 {
     var value: c.timespec = undefined;
     if (c.clock_gettime(c.CLOCK_MONOTONIC, &value) != 0) return 0;
     return @as(u64, @intCast(value.tv_sec)) * 1000 + @as(u64, @intCast(value.tv_nsec)) / 1_000_000;
-}
-
-fn formatProgramStatus(status: pane_mod.ProgramStatus, buf: []u8) ?[]const u8 {
-    var writer = std.Io.Writer.fixed(buf);
-    writer.writeAll(status.stateLabel()) catch return null;
-    if (status.app_len != 0) writer.print(" ({s})", .{status.appSlice()}) catch return null;
-    if (status.progress >= 0) writer.print(" {d}%", .{status.progress}) catch return null;
-    if (status.message_len != 0) writer.print(": {s}", .{status.messageSlice()}) catch return null;
-    return writer.buffered();
-}
-
-fn decscusrCode(cursor: pane_mod.Cursor) u8 {
-    return switch (cursor.shape) {
-        .block, .hollow_block => if (cursor.blinking) 1 else 2,
-        .underline => if (cursor.blinking) 3 else 4,
-        .bar => if (cursor.blinking) 5 else 6,
-    };
-}
-
-fn queueCursor(allocator: std.mem.Allocator, session: *session_mod.Session, output: *ansi.Buffer) !void {
-    const window = session.active();
-    const pane = window.panes.get(window.focused_pane orelse return) orelse return;
-    const handle = pane.handle orelse return;
-    const cursor = handle.cursor() orelse return;
-    const rect = window.focusedRect() orelse return;
-    if (!cursor.visible or rect.width == 0 or rect.height == 0) {
-        try output.appendSlice(allocator, "\x1b[?25l");
-        return;
-    }
-    const x = rect.x + @min(cursor.x, rect.width - 1);
-    const y = rect.y + @min(cursor.y, rect.height - 1);
-    var sequence: [64]u8 = undefined;
-    const bytes = try std.fmt.bufPrint(&sequence, "\x1b[{d} q\x1b[?25h\x1b[{d};{d}H", .{ decscusrCode(cursor), y + 1, x + 1 });
-    try output.appendSlice(allocator, bytes);
 }
 
 test "prefix and repeat resize bindings use the configured step" {
@@ -3116,18 +2414,18 @@ test "attachment polling deduplicates a shared socket descriptor" {
     defer server.deinit();
     try server.presentation.output.append(std.testing.allocator, "pending");
 
-    server.resetPollSet();
+    server.poll.reset();
     const indices = try server.registerAttachmentPoll();
     try std.testing.expectEqual(indices.input, indices.output);
-    try std.testing.expectEqual(@as(usize, 1), server.poll_fds.items.len);
-    try std.testing.expect((server.poll_fds.items[indices.input.?].events & c.POLLIN) != 0);
-    try std.testing.expect((server.poll_fds.items[indices.input.?].events & c.POLLOUT) != 0);
+    try std.testing.expectEqual(@as(usize, 1), server.poll.fds.items.len);
+    try std.testing.expect((server.poll.fds.items[indices.input.?].events & c.POLLIN) != 0);
+    try std.testing.expect((server.poll.fds.items[indices.input.?].events & c.POLLOUT) != 0);
 
     server.attachment.value.?.output_fd = 43;
-    server.resetPollSet();
+    server.poll.reset();
     const split_indices = try server.registerAttachmentPoll();
     try std.testing.expect(split_indices.input != split_indices.output);
-    try std.testing.expectEqual(@as(usize, 2), server.poll_fds.items.len);
+    try std.testing.expectEqual(@as(usize, 2), server.poll.fds.items.len);
 }
 
 test "socket presentation streams large output without interleaving clipboard or color probes" {
@@ -4306,9 +3604,9 @@ test "layout picker previews without mutation and commits an arrangement that su
 
     effects = .{};
     try server.handleInput(&context, &.{ config.prefix, ' ', 0x10 }, &effects);
-    var panel: Server.PickerRender = .{};
-    const view = try panel.view(&server, server.ui.mode.picker, .{ .width = 63 }, &.{});
-    const preview = view.preview.?;
+    var labels: [max_pane_labels]@import("compositor.zig").PaneLabel = undefined;
+    const selected = server.ui.mode.picker.layouts;
+    const preview = (try presentation_mod.layoutPreview(&server.session, server.size, server.ui.sidebar_width, layout.Preset.all[selected], &labels)).?;
     try std.testing.expectEqual(@as(usize, 2), preview.len);
     try std.testing.expectEqual(preview[0].rect.y, preview[1].rect.y);
     try std.testing.expect(preview[0].rect.x < preview[1].rect.x);
@@ -4376,7 +3674,7 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try std.testing.expect(server.presentation.bracketed_paste_enabled);
     try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, bracketed_paste.enable) != null);
     // The event loop drains the previous presentation before starting another.
-    try std.testing.expect(!server.presentationPending());
+    try std.testing.expect(!server.presentation.transactionPending());
     server.presentation.output.bytes.clearRetainingCapacity();
 
     const before = server.session.journal.events.items.len;
@@ -4451,6 +3749,38 @@ test "a stale paste target cannot route to a new terminal in the same slot" {
     try server.handleTerminalInput(&context, "\x1b[201~", 2, &effects);
     try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(server.paste_target == null);
+}
+
+test "resize preserves the last coherent pane cells during synchronized output" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const pane = server.session.active().panes.getPtr(0).?;
+    const handle = pane.handle.?;
+    const config: config_mod.Config = .{};
+    const full = Server.RenderOptions.fromConfig(&config, true);
+    const terminal = handle.terminal();
+    const before = "\x1b[HAB界";
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), before.ptr, before.len);
+    try server.presentation.render(server.allocator, &server.session, server.size, full, .{}, 1);
+
+    try std.testing.expect(try server.resize(.{ .columns = 3, .rows = 2 }));
+    // Ghostty ends any existing hold on resize. A TUI can start a fresh
+    // hold before the first frame at the new size reaches the attachment.
+    const during = "\x1b[?2026h\x1b[HZ";
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), during.ptr, during.len);
+    pane.updateRenderHold(2);
+    try std.testing.expect(pane.renderDeferred(3));
+    try server.presentation.render(server.allocator, &server.session, server.size, full, .{}, 3);
+    const desired = &server.presentation.desired;
+    try std.testing.expectEqualStrings("A", desired.grapheme(desired.cell(0, 0).*, 0));
+    try std.testing.expectEqualStrings("B", desired.grapheme(desired.cell(1, 0).*, 0));
+    try std.testing.expectEqualStrings("", desired.grapheme(desired.cell(2, 0).*, 0));
+
+    const release = "\x1b[?2026l";
+    c.ghostty_terminal_vt_write(@ptrCast(terminal), release.ptr, release.len);
+    pane.updateRenderHold(4);
+    try server.presentation.render(server.allocator, &server.session, server.size, Server.RenderOptions.fromConfig(&config, false), .{}, 4);
+    try std.testing.expectEqualStrings("Z", desired.grapheme(desired.cell(0, 0).*, 0));
 }
 
 test "shrinking the terminal keeps copy mode cursor motions in bounds" {

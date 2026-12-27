@@ -23,11 +23,10 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         if (!pane.open) continue;
         const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
         const handle = &(pane.handle orelse continue);
-        const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
-        // Respect synchronized output (DEC mode 2026) within its bounded
-        // deadline so TUIs do not tear mid-frame; keep the last coherent
-        // `pane_frame` visible until the hold clears or expires.
+        // Keep the last coherent cache until the hold clears or expires,
+        // even if it is still sized for the previous pane rectangle.
         if (pane.renderDeferred(now_ms)) continue;
+        const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
         _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, damage, rect.y);
     }
 
@@ -43,8 +42,14 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
             const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
             if (y < rect.y or y >= rect.bottom()) continue;
             const pane_frame = &(pane.render_frame orelse continue);
+            const row = y - rect.y;
+            if (row >= pane_frame.height) continue;
+            var width = @min(rect.width, pane_frame.width);
+            // A shrinking pane can clip the tail of a wide glyph. Leave its
+            // lead blank too, so the glyph cannot spill into the next pane.
+            if (width != 0 and width < pane_frame.width and pane_frame.cell(width, row).kind == .wide_tail) width -= 1;
             const destination = frame.Rect{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height };
-            try desired.blitRow(destination, pane_frame, .{ .x = 0, .y = 0, .width = rect.width, .height = rect.height }, y - rect.y);
+            try desired.blitRow(destination, pane_frame, .{ .x = 0, .y = 0, .width = width, .height = pane_frame.height }, row);
         }
     }
 
