@@ -66,6 +66,18 @@ def exercise(binary, root):
         inherited = dict(env, YAM_SESSION=session, YAM_PANE=source["pane_ref"])
         yam("window", "create", "foreground", "--session", session)
 
+        # An external control client can close the selected window while an
+        # attached client is displaying its picker. Dismiss the stale view and
+        # verify both control and terminal input still work afterwards.
+        windows = yam("window", "list", "--session", session).stdout
+        match = re.search(rb"window_id=(\d+)\tname=foreground\t", windows)
+        assert match, windows
+        os.write(fd, b"\x01w")
+        read_until(fd, b"foreground")
+        yam("window", "close", "--session", session, "--window", match.group(1).decode())
+        os.write(fd, b"\x1b")
+        yam("window", "create", "foreground", "--session", session)
+
         def launch(*argv):
             return json.loads(yam("pane", "run", "--cwd", str(root), "--", *argv,
                                   context=inherited).stdout)

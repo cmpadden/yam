@@ -1,6 +1,7 @@
 const std = @import("std");
 const ansi = @import("ansi.zig");
 const attachment = @import("attachment.zig");
+const client = @import("client.zig");
 const daemon = @import("daemon.zig");
 const frame = @import("frame.zig");
 const journal = @import("journal.zig");
@@ -28,6 +29,7 @@ pub fn main() !void {
     try benchmarkAnsiDiff();
     try benchmarkAnsiDirtyRow();
     try benchmarkIncrementalRender();
+    try benchmarkControlLatency();
 }
 
 /// Measures create-to-ready: registry/state setup, listener creation, initial
@@ -74,6 +76,43 @@ fn benchmarkAttachHandshake() !void {
         value.deinit();
     }
     report("daemon attach handshake", lifecycle_iterations, total_ns);
+}
+
+/// End-to-end control requests include connection setup, journal persistence,
+/// and acknowledgement. Rename additionally publishes a checkpoint. Samples are
+/// sequential on one warm daemon; no percentile is a shared-CI SLO.
+fn benchmarkControlLatency() !void {
+    const samples = 100;
+    var value = try daemon.Daemon.create(std.heap.page_allocator, .{ .columns = 80, .rows = 24 });
+    const thread = try std.Thread.spawn(.{}, runDaemon, .{&value});
+    try waitUntilReady(&value);
+    var send_times: [samples]u64 = undefined;
+    var rename_times: [samples]u64 = undefined;
+    var request: protocol.Control = .{ .version_ = protocol.Control.version, .operation = @backingInt(protocol.Control.Operation.pane_send_keys), .direction = 0 };
+    for (0..samples) |i| {
+        const started = monotonicNanoseconds();
+        _ = try client.requestControl(value.paths.socketPath().ptr, request, "x");
+        send_times[i] = monotonicNanoseconds() - started;
+    }
+    request.operation = @backingInt(protocol.Control.Operation.window_rename);
+    for (0..samples) |i| {
+        const started = monotonicNanoseconds();
+        _ = try client.requestControl(value.paths.socketPath().ptr, request, if (i % 2 == 0) "bench-a" else "bench-b");
+        rename_times[i] = monotonicNanoseconds() - started;
+    }
+    try deleteDaemon(&value);
+    thread.join();
+    value.deinit();
+    // Keep these out of the ns/op + ops/s table parsed by compare-benchmarks.py.
+    std.debug.print("\nEnd-to-end control latency (100 sequential requests):\n", .{});
+    reportPercentiles("send-keys (journal, no checkpoint)", &send_times);
+    reportPercentiles("window rename (journal and checkpoint)", &rename_times);
+}
+
+fn reportPercentiles(name: []const u8, times: []u64) void {
+    std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    // Nearest-rank percentiles, with one-based ranks.
+    std.debug.print("- {s}: p50 {d} ns, p95 {d} ns\n", .{ name, times[(times.len * 50 + 99) / 100 - 1], times[(times.len * 95 + 99) / 100 - 1] });
 }
 
 fn benchmarkProtocol() !void {
