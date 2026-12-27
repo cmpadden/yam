@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/cmpadden/yam/main/scripts/install.s
 ```
 
 If you have live sessions on 0.2.0, see
-[Upgrading from 0.2.0](docs/usage.md#upgrading-from-020) before installing 0.3.0.
+[Upgrading from 0.2.0](docs/usage.md#upgrading-from-020) before upgrading.
 
 ## Quick start
 

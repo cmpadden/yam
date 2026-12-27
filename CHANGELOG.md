@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- Jump to a pane with `Ctrl-a q`, preview six layouts with `Ctrl-a Space`, and choose from 16 recent paste entries with `Ctrl-a =`. Paste history stays in memory for the life of the session daemon.
+- Set `modal-width` and `modal-height` for the pane map, pickers, and session details.
+- Get contextual help for command groups such as `yam pane` and `yam window`.
+
+### Changed
+
+- Yanking a selection returns you to the live pane.
+- `yam pane send-keys` no longer forces a full redraw or checkpoint. Long-running sessions spend less time maintaining recent journal events.
+- New checkpoints record the expected window count so recovery can detect truncation and replay complete journal history when available. Older checkpoints remain readable, but 0.3.0 cannot replay layout-picker changes.
+
+### Fixed
+
+- Full input queues and exhausted session history no longer shut down the daemon. `yam session inspect` reports `journal_full=1` when changes and pane input are blocked.
+- Copy mode and bracketed paste no longer follow focus to a different pane. Invalid explicit target IDs no longer select the active pane or window.
+- Fixed session discovery races, delayed socket input, and blank panes when resizing during synchronized output.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
