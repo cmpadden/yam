@@ -86,6 +86,7 @@ pub fn restoreBytes(content: []const u8, session: *session_mod.Session) !Summary
     var value = try decode(content, session.allocator);
     errdefer deinitDecoded(&value, session.allocator);
     if (session.openCount() != 0) return error.SessionNotEmpty;
+    if (value.count == 0) return error.InvalidCheckpoint;
     for (value.windows[0..value.count]) |*entry| {
         session.windows[entry.id] = entry.window;
         entry.window = undefined;
@@ -166,7 +167,11 @@ fn decode(content: []const u8, allocator: std.mem.Allocator) !Decoded {
         result.windows[result.count] = .{ .id = id, .position = position, .window = window };
         result.count += 1;
     }
-    if ((v3 and (!ended or !std.mem.endsWith(u8, content, "\n"))) or result.count == 0 or result.active >= session_mod.MaxWindows) return error.InvalidCheckpoint;
+    if ((v3 and (!ended or !std.mem.endsWith(u8, content, "\n"))) or result.active >= session_mod.MaxWindows) return error.InvalidCheckpoint;
+    // Creation publishes metadata before the first shell starts. Only a
+    // terminated v3 projection proves this is an intentionally empty summary;
+    // restoreBytes still requires a live window or falls back to replay.
+    if (v3 and result.count == 0 and result.active == 0) return result;
     var active_found = false;
     for (result.windows[0..result.count]) |entry| {
         if (entry.id == result.active) active_found = true;
