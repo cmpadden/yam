@@ -21,6 +21,8 @@ pub const Daemon = struct {
     owner: durability.Owner,
     publish_pending: server_mod.Publication = .{},
     last_publish_error: ?anyerror = null,
+    // A v1 snapshot has no proven journal boundary and must not acquire one.
+    legacy_checkpoint: bool = false,
 
     pub const PersistenceHealth = struct { pending: bool, last_error: ?anyerror };
 
@@ -93,10 +95,11 @@ pub const Daemon = struct {
         const summary: ?checkpoint.Summary = if (saved) |bytes| checkpoint.restoreBytes(bytes, &value.server.session) catch |err| if (err == error.InvalidCheckpoint) null else return err else null;
         if (summary) |projection| {
             // Legacy checkpoints lack a trustworthy replay boundary.
+            value.legacy_checkpoint = projection.applied_sequence == null;
             if (projection.applied_sequence) |applied| {
                 const tail = value.server.session.journal.next_sequence - 1;
                 if (applied > tail) return error.CheckpointAheadOfJournal;
-                if (applied < tail) try durability.replayEvents(paths.eventsPath().ptr, .{ .after = applied, .context = &value.server.session, .apply = @import("mux_replay.zig").apply });
+                try durability.replayEvents(paths.eventsPath().ptr, .{ .after = applied, .context = &value.server.session, .apply = @import("mux_replay.zig").apply });
             }
         } else {
             // New history is canonical; checkpoints are optional projections.
@@ -202,7 +205,7 @@ pub const Daemon = struct {
 
     fn writeCheckpoint(self: *Daemon) !void {
         try self.server.session.journal.flush();
-        try checkpoint.write(self.durability_paths.checkpointPath().ptr, &self.server.session);
+        try checkpoint.writeVersion(self.durability_paths.checkpointPath().ptr, &self.server.session, self.legacy_checkpoint);
     }
 
     fn publishRegistry(self: *Daemon) !void {
@@ -415,6 +418,42 @@ test "restore replays committed window facts after a stale checkpoint" {
     const before = try checkpointSummarySequence(saved);
     const after = (try checkpoint.summary(paths.checkpointPath().ptr)).applied_sequence.?;
     try std.testing.expect(after > before);
+}
+
+test "legacy checkpoint is not promoted to an unverified watermark" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("first");
+    try original.publish();
+    const paths = original.durability_paths;
+    try durability.writeCheckpoint(paths.checkpointPath().ptr, "yam-checkpoint-v1\nname\tsession\nsnapshotted_at\t0\nactive\t0\nwindow\t0\t0\tfirst\nfocus\t0\t0\ntree\t0\t0\t1\t1\nnode\t0\t0\tp\t0\n");
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expect((try checkpoint.summary(paths.checkpointPath().ptr)).applied_sequence == null);
+}
+
+test "restore rebuilds a checkpoint truncated at a window boundary" {
+    var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    const id = original.paths.id;
+    _ = try original.server.session.createWindow("first");
+    _ = try original.server.session.createWindow("second");
+    try original.publish();
+    const paths = original.durability_paths;
+    const bytes = try durability.readCheckpoint(paths.checkpointPath().ptr, std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    const boundary = std.mem.indexOf(u8, bytes, "window\t1\t") orelse return error.TestUnexpectedResult;
+    try durability.writeCheckpoint(paths.checkpointPath().ptr, bytes[0..boundary]);
+    try registry.remove(original.paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+    var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 2), restored.server.session.openCount());
 }
 
 test "restore replays a new split without spawning or replaying input" {
