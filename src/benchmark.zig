@@ -94,7 +94,6 @@ fn benchmarkProtocol() !void {
 fn benchmarkJournal() !void {
     var log = journal.Log.init(std.heap.page_allocator);
     defer log.deinit();
-    try log.events.ensureTotalCapacity(std.heap.page_allocator, @intCast(hot_path_iterations));
     const started = monotonicNanoseconds();
     for (0..hot_path_iterations) |index| {
         const sequence = try log.append(.pane_input_accepted, .{ .window = 1, .pane = 2 }, .{ .bytes = index % 4096 });

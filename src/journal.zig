@@ -14,6 +14,7 @@ const c = @import("c");
 pub const Log = struct {
     allocator: std.mem.Allocator,
     events: std.ArrayListUnmanaged(Event) = .empty,
+    head: usize = 0,
     next_sequence: u64 = 1,
     durable_events_path: [512]u8 = undefined,
     durable_events_path_len: ?usize = null,
@@ -121,10 +122,15 @@ pub const Log = struct {
         const deleting = facts[facts.len - 1].kind == .session_deleted;
         try self.checkAppendAllowed(deleting);
         if (facts.len > std.math.maxInt(u64) - self.next_sequence) return error.JournalSequenceExhausted;
-        // Reserve bounded staging capacity without changing the old view on a
-        // failed append. Pruning occurs only after successful durable commit.
-        const needed = @min(self.events.items.len + facts.len, max_retained_events + codec.max_batch_events);
-        if (self.events.capacity < needed) try self.events.ensureTotalCapacityPrecise(self.allocator, needed);
+        // Leave room for a second retention window, amortizing compaction while
+        // keeping replay contiguous and allocation bounded. Reserve before I/O;
+        // pruning and compaction happen only after a successful commit.
+        const storage_limit = 2 * max_retained_events;
+        const needed = @min(self.events.items.len + facts.len, storage_limit);
+        if (self.events.capacity < needed) {
+            const capacity = @min(storage_limit, @max(needed, @max(16, self.events.capacity * 2)));
+            try self.events.ensureTotalCapacityPrecise(self.allocator, capacity);
+        }
         var events: [codec.max_batch_events]Event = undefined;
         var bytes: [codec.max_transaction_bytes]u8 = undefined;
         const now = monotonicNanoseconds();
@@ -147,11 +153,12 @@ pub const Log = struct {
             };
         }
         const first = self.next_sequence;
-        var removed: usize = 0;
-        while (self.events.items.len - removed + facts.len > max_retained_events) removed += self.events.items[removed].batch_count;
-        if (removed != 0) {
-            std.mem.copyForwards(Event, self.events.items[0 .. self.events.items.len - removed], self.events.items[removed..]);
-            self.events.items.len -= removed;
+        while (self.events.items.len - self.head + facts.len > max_retained_events) self.head += self.events.items[self.head].batch_count;
+        if (self.events.items.len + facts.len > storage_limit) {
+            const retained = self.events.items[self.head..];
+            std.mem.copyForwards(Event, self.events.items[0..retained.len], retained);
+            self.events.items.len = retained.len;
+            self.head = 0;
         }
         self.events.appendSliceAssumeCapacity(events[0..facts.len]);
         self.next_sequence += facts.len;
@@ -168,7 +175,7 @@ pub const Log = struct {
     /// reject an unavailable `events --since` prefix rather than silently
     /// skipping it.
     pub fn earliestSequence(self: *const Log) u64 {
-        return if (self.events.items.len == 0) self.next_sequence else self.events.items[0].sequence;
+        return if (self.events.items.len == self.head) self.next_sequence else self.events.items[self.head].sequence;
     }
 
     /// Returns every retained event at or after `sequence`. The returned view
@@ -176,9 +183,9 @@ pub const Log = struct {
     /// capture this view and register a subscriber in the same event-loop turn
     /// to make replay-then-follow race-free.
     pub fn eventsSince(self: *const Log, sequence: u64) []const Event {
-        if (sequence <= self.earliestSequence()) return self.events.items;
+        if (sequence <= self.earliestSequence()) return self.events.items[self.head..];
         if (sequence >= self.next_sequence) return &.{};
-        return self.events.items[@intCast(sequence - self.earliestSequence())..];
+        return self.events.items[self.head + @as(usize, @intCast(sequence - self.earliestSequence())) ..];
     }
 };
 
@@ -359,11 +366,45 @@ test "in-memory retention prunes whole batches and remains bounded" {
     var log = Log.init(std.testing.allocator);
     defer log.deinit();
     for (0..max_retained_events) |_| _ = try log.appendBatch(&.{ .{ .kind = .client_attached }, .{ .kind = .client_detached } });
-    try std.testing.expect(log.events.items.len <= max_retained_events);
-    try std.testing.expect(log.events.capacity <= max_retained_events + codec.max_batch_events);
-    try std.testing.expectEqual(@as(u8, 0), log.events.items[0].batch_index);
+    try std.testing.expect(log.eventsSince(0).len <= max_retained_events);
+    try std.testing.expect(log.events.capacity <= 2 * max_retained_events);
+    try std.testing.expectEqual(@as(u8, 0), log.eventsSince(0)[0].batch_index);
     try std.testing.expectEqual(@as(usize, 0), log.eventsSince(log.next_sequence).len);
     try std.testing.expectEqual(log.earliestSequence(), log.eventsSince(log.earliestSequence())[0].sequence);
+}
+
+test "retention keeps contiguous replay across mixed batches and compactions" {
+    var log = Log.init(std.testing.allocator);
+    defer log.deinit();
+    var facts: [codec.max_batch_events]Log.Fact = @splat(.{ .kind = .client_attached });
+    var expected_earliest: u64 = 1;
+    var batches: [max_retained_events]usize = undefined;
+    var first: usize = 0;
+    var last: usize = 0;
+    var retained: usize = 0;
+    for (0..3000) |iteration| {
+        const count = 1 + (iteration * 7 % codec.max_batch_events);
+        while (retained + count > max_retained_events) {
+            const removed = batches[first % batches.len];
+            first += 1;
+            retained -= removed;
+            expected_earliest += removed;
+        }
+        batches[last % batches.len] = count;
+        last += 1;
+        retained += count;
+        _ = try log.appendBatch(facts[0..count]);
+        const view = log.eventsSince(0);
+        try std.testing.expectEqual(retained, view.len);
+        try std.testing.expectEqual(expected_earliest, log.earliestSequence());
+        try std.testing.expectEqual(@as(u8, 0), view[0].batch_index);
+        for (view, 0..) |event, index| try std.testing.expectEqual(expected_earliest + index, event.sequence);
+        const middle = retained / 2;
+        try std.testing.expectEqualSlices(Event, view[middle..], log.eventsSince(expected_earliest + middle));
+        try std.testing.expectEqual(@as(usize, 0), log.eventsSince(log.next_sequence).len);
+        try std.testing.expect(log.events.items.len <= 2 * max_retained_events);
+        try std.testing.expect(log.events.capacity <= 2 * max_retained_events);
+    }
 }
 
 test "durable receipt cache reconstructs conflicts and expiry from retained history" {
