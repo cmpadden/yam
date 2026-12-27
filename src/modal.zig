@@ -1,4 +1,7 @@
 const std = @import("std");
+const copy_mode = @import("copy_mode.zig");
+const layout = @import("layout.zig");
+const pane_label = @import("pane_label.zig");
 const session_mod = @import("session.zig");
 const window_mod = @import("window.zig");
 
@@ -21,11 +24,14 @@ pub const State = union(enum) {
     normal,
     prefix,
     rename: Text,
-    scroll: Scroll,
-    picker: Picker,
+    copy: copy_mode.State,
+    picker: PickerMode,
+    labels: Labels,
+    details,
 
     pub fn deinit(self: *State) void {
         switch (self.*) {
+            .copy => |*copy| copy.deinit(),
             .picker => |*picker| picker.deinit(),
             else => {},
         }
@@ -42,7 +48,16 @@ pub const Text = struct {
     }
 };
 
-pub const Scroll = struct { offset: u64 = 0 };
+pub const Labels = struct {
+    entries: [pane_label.keys.len]Entry = undefined,
+    len: usize = 0,
+
+    const Entry = struct { key: u8, pane: layout.PaneId };
+
+    pub fn slice(self: *const Labels) []const Entry {
+        return self.entries[0..self.len];
+    }
+};
 
 pub const Picker = struct {
     allocator: std.mem.Allocator,
