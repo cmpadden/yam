@@ -128,6 +128,8 @@ pub const Pane = struct {
 
     pub fn prepareInput(self: *Pane, length: usize) !void {
         if (self.run) |run| if (run.exit != null or run.output != .open) return error.RunInputClosed;
+        // A reaped shell can remain in the durable layout at journal capacity.
+        if (self.handle) |handle| if (handle.fd() < 0) return error.RunInputClosed;
         const pending = self.pending_input.items.len - self.input_start;
         if (length > max_input_bytes -| pending) return error.PaneInputBackpressure;
         if (self.input_start != 0) {

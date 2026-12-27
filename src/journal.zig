@@ -20,6 +20,9 @@ pub const Log = struct {
     /// A failed filesystem append has an uncertain outcome. Do not reuse its
     /// sequence in this process; reopening validates/repairs the on-disk tail.
     append_failed: bool = false,
+    /// The first capacity rejection closes ordinary appends for this process.
+    /// Unlike an uncertain write, it leaves the deletion reserve usable.
+    limit_reached: bool = false,
     recovered_tail_bytes: u64 = 0,
     requests: receipts.Cache = .{},
     pending_receipt: ?receipts.Receipt = null,
@@ -106,11 +109,17 @@ pub const Log = struct {
         return self.appendBatch(&.{.{ .kind = kind, .target = target, .detail = detail }});
     }
 
+    pub fn checkAppendAllowed(self: *const Log, deleting: bool) !void {
+        if (self.append_failed) return error.JournalNeedsRecovery;
+        if (self.limit_reached and !deleting) return error.JournalLimitReached;
+    }
+
     /// One bounded transaction, prepared entirely before I/O. A torn batch is
     /// discarded on reopen, including any complete records in that batch.
     pub fn appendBatch(self: *Log, facts: []const Fact) !u64 {
-        if (self.append_failed) return error.JournalNeedsRecovery;
         if (facts.len == 0 or facts.len > codec.max_batch_events) return error.InvalidJournalBatch;
+        const deleting = facts[facts.len - 1].kind == .session_deleted;
+        try self.checkAppendAllowed(deleting);
         if (facts.len > std.math.maxInt(u64) - self.next_sequence) return error.JournalSequenceExhausted;
         // Reserve bounded staging capacity without changing the old view on a
         // failed append. Pruning occurs only after successful durable commit.
@@ -129,8 +138,11 @@ pub const Log = struct {
         const line = try codec.encodeCommit(events[0..facts.len], receipt, &bytes);
         strict = strict or receipt != null;
         if (self.durable_events_path_len) |length| {
-            durability.appendTransaction(self.durable_events_path[0..length :0].ptr, line, strict, facts[facts.len - 1].kind == .session_deleted) catch |err| {
-                if (err != error.JournalLimitReached) self.append_failed = true;
+            durability.appendTransaction(self.durable_events_path[0..length :0].ptr, line, strict, deleting) catch |err| {
+                switch (err) {
+                    error.JournalLimitReached => self.limit_reached = true,
+                    else => self.append_failed = true,
+                }
                 return err;
             };
         }

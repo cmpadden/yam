@@ -53,6 +53,14 @@ If a custom `TMPDIR` hid the old daemon from 0.3.0, attach may say the session
 is already live instead of reporting that it rejected the attach request.
 Use the old binary with the original environment until the daemon is stopped.
 
+### When session history fills
+
+yam stays up for viewing and inspection, but rejects changes to the saved
+layout and input to panes. Exited shells leave their last screen visible.
+`yam session inspect <id>` reports `journal_full=1`. Start a new session to
+continue working, or use `yam session delete <id>` to remove the full session
+and its history.
+
 ## Default bindings
 
 The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
@@ -108,7 +116,9 @@ activity from screen text. Closing the pane removes its report.
 
 `Ctrl-a ]` pastes the latest yam entry into the focused pane. If it doesn't fit
 in the pane's 64 KiB input queue, yam shows a notice without sending a partial
-paste.
+paste. If ordinary input fills the same queue, yam rejects the incoming run of
+bytes as a unit and shows a notice. Previously queued bytes keep their order;
+wait for the pane to catch up before retrying.
 
 Pasting from the terminal clipboard (for example, `Cmd-V` in Ghostty) uses
 bracketed paste when the focused pane application enables it. When it doesn't,
