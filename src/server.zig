@@ -4,6 +4,7 @@ const ansi = @import("ansi.zig");
 const bracketed_paste = @import("bracketed_paste.zig");
 const compositor = @import("compositor.zig");
 const config_mod = @import("config.zig");
+const copy_mode = @import("copy_mode.zig");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const modal = @import("modal.zig");
@@ -141,11 +142,6 @@ pub const Presentation = struct {
     }
 };
 
-/// Transient mux UI belongs to the session server, not a terminal client.
-/// It survives a client replacement only where that is meaningful; a future
-/// attach transport may explicitly reset modal interaction state.
-pub const PaneLabel = struct { key: u8, pane: layout.PaneId };
-
 pub const RepeatTable = enum { resize };
 
 pub const RepeatState = struct {
@@ -153,30 +149,11 @@ pub const RepeatState = struct {
     deadline_ms: u64,
 };
 
-const CopySelection = enum { character, line, block };
-
+/// Transient mux UI belongs to the session server, not a terminal client.
+/// Attaching a new client resets interaction state.
 pub const UiState = struct {
-    prefix_pending: bool = false,
+    mode: modal.State = .normal,
     repeat: ?RepeatState = null,
-    pane_labels: [max_pane_labels]PaneLabel = undefined,
-    pane_label_count: usize = 0,
-    renaming: bool = false,
-    /// Cursor, selection and search belong to this terminal incarnation.
-    copy_owner: ?pane_mod.LiveRef = null,
-    scroll_offset: u64 = 0,
-    copy_cursor_x: u16 = 0,
-    copy_cursor_y: u16 = 0,
-    copy_anchor: ?pane_mod.TrackedRef = null,
-    copy_selection: CopySelection = .character,
-    copy_g_pending: bool = false,
-    copy_search: ?pane_mod.Search = null,
-    copy_search_editing: bool = false,
-    copy_search_query: [128]u8 = @splat(0),
-    copy_search_len: usize = 0,
-    rename_buffer: [window_mod.NameMax]u8 = undefined,
-    rename_length: usize = 0,
-    picker: ?modal.PickerMode = null,
-    session_details: bool = false,
     /// Retain the requested width even when the current layout hides the rail.
     sidebar_width: ?u16 = null,
     snapshot_notice_saved: bool = false,
@@ -187,37 +164,12 @@ pub const UiState = struct {
     pending_bell: bool = false,
 
     pub fn deinit(self: *UiState) void {
-        if (self.picker) |*value| value.deinit();
-        self.clearCopyMode();
+        self.mode.deinit();
         self.* = undefined;
     }
 
-    pub fn clearCopyAnchor(self: *UiState) void {
-        if (self.copy_anchor) |*anchor| anchor.deinit();
-        self.copy_anchor = null;
-        self.copy_selection = .character;
-    }
-
-    fn clampCopyCursor(self: *UiState, rect: layout.Rect) void {
-        self.copy_cursor_x = @min(self.copy_cursor_x, rect.width -| 1);
-        self.copy_cursor_y = @min(self.copy_cursor_y, rect.height -| 1);
-    }
-
-    pub fn clearCopySearch(self: *UiState) void {
-        if (self.copy_search) |*search| search.deinit();
-        self.copy_search = null;
-        self.copy_search_editing = false;
-        self.copy_search_len = 0;
-    }
-
-    pub fn clearCopyMode(self: *UiState) void {
-        self.clearCopyAnchor();
-        self.clearCopySearch();
-        self.copy_g_pending = false;
-        self.copy_owner = null;
-        self.scroll_offset = 0;
-        self.copy_cursor_x = 0;
-        self.copy_cursor_y = 0;
+    fn copyOwner(self: *const UiState) ?pane_mod.LiveRef {
+        return if (self.mode == .copy) self.mode.copy.owner else null;
     }
 
     pub fn repeatActive(self: *const UiState, now_ms: u64) bool {
@@ -237,35 +189,27 @@ pub const UiState = struct {
     }
 
     pub fn labelsActive(self: *const UiState) bool {
-        return self.pane_label_count != 0;
+        return self.mode == .labels;
     }
 
     pub fn clearLabels(self: *UiState) void {
-        self.pane_label_count = 0;
+        if (self.mode == .labels) self.mode = .normal;
     }
 
     pub fn labelPane(self: *const UiState, key: u8) ?layout.PaneId {
-        for (self.pane_labels[0..self.pane_label_count]) |label| if (label.key == key) return label.pane;
+        if (self.mode != .labels) return null;
+        for (self.mode.labels.slice()) |label| if (label.key == key) return label.pane;
         return null;
     }
 
-    fn closePicker(self: *UiState) void {
-        if (self.picker) |*value| value.deinit();
-        self.picker = null;
-    }
-
     pub fn resetForAttach(self: *UiState) void {
-        self.closePicker();
-        self.session_details = false;
+        std.debug.assert(self.mode != .copy); // The server resets the live viewport first.
+        self.mode.deinit();
         self.snapshot_notice_until_ms = null;
         self.notification_len = 0;
         self.notification_until_ms = null;
         self.pending_bell = false;
-        self.prefix_pending = false;
         self.clearRepeat();
-        self.clearLabels();
-        self.renaming = false;
-        self.rename_length = 0;
     }
 };
 
@@ -1154,6 +1098,8 @@ pub const Server = struct {
         const window = self.session.active();
         const panes = window.tree.panesInLayoutOrder(&ids);
         self.ui.clearLabels();
+        std.debug.assert(self.ui.mode == .normal);
+        var labels: modal.Labels = .{};
         var index: usize = 0;
         for (pane_label.keys) |key| {
             if (index == panes.len) break;
@@ -1161,9 +1107,10 @@ pub const Server = struct {
             const id = panes[index];
             index += 1;
             if (window.zoomed and id != window.focused_pane) continue;
-            self.ui.pane_labels[self.ui.pane_label_count] = .{ .key = key, .pane = id };
-            self.ui.pane_label_count += 1;
+            labels.entries[labels.len] = .{ .key = key, .pane = id };
+            labels.len += 1;
         }
+        if (labels.len != 0) self.ui.mode = .{ .labels = labels };
     }
 
     pub fn presentationDue(self: *const Server) bool {
@@ -1396,9 +1343,9 @@ pub const Server = struct {
     }
 
     fn clampCopyCursorToFocusedPane(self: *Server) void {
-        if (self.ui.copy_owner == null or self.session.openCount() == 0) return;
+        if (self.ui.mode != .copy or self.session.openCount() == 0) return;
         const rect = self.session.active().focusedRect() orelse return;
-        self.ui.clampCopyCursor(rect);
+        self.ui.mode.copy.clampCursor(rect.width, rect.height);
     }
 
     fn relayoutAt(self: *Server, bounds: layout.Rect, size: attachment.Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
@@ -1435,9 +1382,7 @@ pub const Server = struct {
         /// Repaint every cell instead of only damaged rows.
         full: bool,
         rename: ?[]const u8 = null,
-        scrolling: bool = false,
-        scroll_offset: u64 = 0,
-        copy_cursor: ?compositor.CopyCursor = null,
+        copy: ?struct { state: *const copy_mode.State, cursor: ?compositor.CopyCursor } = null,
         picker: ?modal.PickerMode = null,
         session_details: bool = false,
         config: *const config_mod.Config,
@@ -1458,14 +1403,17 @@ pub const Server = struct {
 
         pub fn fromUi(config: *const config_mod.Config, session: *session_mod.Session, ui: *const UiState, full: bool) RenderOptions {
             var options = fromConfig(config, full);
-            options.rename = if (ui.renaming) ui.rename_buffer[0..ui.rename_length] else null;
-            options.scrolling = ui.copy_owner != null and std.meta.eql(ui.copy_owner, focusedRef(session));
-            if (options.scrolling) {
-                options.scroll_offset = ui.scroll_offset;
-                options.copy_cursor = copyCursor(session, ui);
+            switch (ui.mode) {
+                .rename => |*name| options.rename = name.slice(),
+                .copy => |*state| {
+                    if (std.meta.eql(ui.copyOwner(), focusedRef(session))) {
+                        options.copy = .{ .state = state, .cursor = copyCursor(session, state.cursor) };
+                    }
+                },
+                .picker => |picker| options.picker = picker,
+                .details => options.session_details = true,
+                .normal, .prefix, .labels => {},
             }
-            options.picker = ui.picker;
-            options.session_details = ui.session_details;
             return options;
         }
     };
@@ -1562,12 +1510,12 @@ pub const Server = struct {
         var prefix: [10]u8 = undefined;
         var picker_render: PickerRender = .{};
         var scroll_status: ?compositor.ScrollStatus = null;
-        if (options.scrolling) {
+        if (options.copy) |copy| {
             const window = self.session.active();
             if (window.panes.get(window.focused_pane orelse return)) |pane| {
                 if (pane.handle) |handle| {
                     if (handle.scrollbar()) |scrollbar| scroll_status = .{
-                        .offset = options.scroll_offset,
+                        .offset = copy.state.scroll_offset,
                         .maximum = scrollbar.total -| scrollbar.visible_rows,
                     };
                 }
@@ -1607,7 +1555,10 @@ pub const Server = struct {
                 }
             }
         }
-        const search_summary: pane_mod.SearchSummary = if (scroll_status != null and self.ui.copy_search != null) self.ui.copy_search.?.summary() else .{};
+        const search_summary = if (options.copy) |copy|
+            if (copy.state.search) |*search| search.summary() else pane_mod.SearchSummary{}
+        else
+            pane_mod.SearchSummary{};
         const modal_size: compositor.ModalSize = .{
             .width = compositor.modalWidth(options.config.modal_width.resolve(self.size.columns, config_mod.Config.min_modal_width), self.size.columns),
             .height = if (options.config.modal_height) |height| height.resolve(self.size.rows, config_mod.Config.min_modal_height) else null,
@@ -1618,9 +1569,9 @@ pub const Server = struct {
             .{ .scroll = .{
                 .offset = status.offset,
                 .maximum = status.maximum,
-                .cursor = options.copy_cursor,
-                .search_query = if (self.ui.copy_search_editing or self.ui.copy_search_len != 0) self.ui.copy_search_query[0..self.ui.copy_search_len] else null,
-                .search_editing = self.ui.copy_search_editing,
+                .cursor = options.copy.?.cursor,
+                .search_query = options.copy.?.state.query(),
+                .search_editing = options.copy.?.state.search_editing,
                 .search_matches = search_summary.total_matches,
                 .search_selected = search_summary.selected_index,
                 .bindings = try hints.format(options.config, .copy),
@@ -1654,7 +1605,7 @@ pub const Server = struct {
         if (overlay == null and self.ui.labelsActive()) {
             const window = self.session.active();
             var label_count: usize = 0;
-            for (self.ui.pane_labels[0..self.ui.pane_label_count]) |label| {
+            for (self.ui.mode.labels.slice()) |label| {
                 const pane = window.panes.get(label.pane) orelse continue;
                 const rect = window.visibleRect(label.pane, pane.rect) orelse continue;
                 label_items[label_count] = .{ .key = label.key, .rect = rect, .focused = label.pane == window.focused_pane };
@@ -2044,7 +1995,7 @@ pub const Server = struct {
     /// byte budget. Redraw on active output or visible activity changes.
     fn drainPanes(self: *Server, now_ms: u64) bool {
         var redraw = false;
-        const window_picker_open = if (self.ui.picker) |picker| picker == .windows else false;
+        const window_picker_open = self.ui.mode == .picker and self.ui.mode.picker == .windows;
         const show_activity = self.attachment.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
@@ -2119,14 +2070,15 @@ pub const Server = struct {
                         const history = &self.session.paste_history;
                         const had_entries = history.len != 0;
                         if (try history.push(self.allocator, copied)) {
-                            if (self.ui.picker) |*picker| if (picker.* == .pastes) {
+                            if (self.ui.mode == .picker and self.ui.mode.picker == .pastes) {
+                                const picker = &self.ui.mode.picker;
                                 // Preserve selection as new entries arrive; never
                                 // substitute a different paste if it was evicted.
                                 if (had_entries) if (picker.pastes) |index| {
                                     picker.pastes = if (index + 1 < history.len) index + 1 else null;
                                 };
                                 redraw = true;
-                            };
+                            }
                         }
                     }
                 }
@@ -2347,23 +2299,29 @@ pub const Server = struct {
     }
 
     fn cancelCopyMode(self: *Server) void {
-        const owner = self.ui.copy_owner orelse return;
-        if (self.resolveLivePane(owner, .retained)) |target| {
-            exitCopyMode(&self.ui, self.session.windows[target.window].?.panes.get(target.pane).?.handle.?);
-        } else {
-            self.ui.clearCopyMode();
-        }
+        const owner = self.ui.copyOwner() orelse return;
+        const handle = if (self.resolveLivePane(owner, .retained)) |target|
+            self.session.windows[target.window].?.panes.get(target.pane).?.handle.?
+        else
+            null;
+        self.exitCopyMode(handle);
+    }
+
+    fn exitCopyMode(self: *Server, handle: ?pane_mod.Handle) void {
+        self.ui.mode.copy.exit(handle);
+        self.ui.mode = .normal;
     }
 
     /// Check committed focus only: control request routing can temporarily
     /// select another pane without changing the attached client's focus.
     fn reconcileInputFocus(self: *Server) bool {
-        if (self.ui.copy_owner == null and self.paste_target == null) return false;
+        const owner = self.ui.copyOwner();
+        if (owner == null and self.paste_target == null) return false;
         const focused = focusedRef(&self.session);
         // Keep decoding through the closing marker even after canceling the
         // destination. The old paste body must never become ordinary keys.
         if (self.paste_target != null and !std.meta.eql(self.paste_target, focused)) self.paste_target = null;
-        if (self.ui.copy_owner == null or std.meta.eql(self.ui.copy_owner, focused)) return false;
+        if (owner == null or std.meta.eql(owner, focused)) return false;
         self.cancelCopyMode();
         return true;
     }
@@ -2371,8 +2329,8 @@ pub const Server = struct {
     fn invalidatePaneInput(self: *Server, handle: pane_mod.Handle) bool {
         const ref: ?pane_mod.LiveRef = handle.live_ref;
         if (std.meta.eql(self.paste_target, ref)) self.paste_target = null;
-        if (!std.meta.eql(self.ui.copy_owner, ref)) return false;
-        exitCopyMode(&self.ui, handle);
+        if (!std.meta.eql(self.ui.copyOwner(), ref)) return false;
+        self.exitCopyMode(handle);
         return true;
     }
 
@@ -2387,8 +2345,7 @@ pub const Server = struct {
 
     fn bracketedPasteTarget(self: *const Server, now_ms: u64) ?pane_mod.LiveRef {
         const ui = &self.ui;
-        if (ui.copy_owner != null or ui.renaming or ui.picker != null or ui.session_details or
-            ui.labelsActive() or ui.prefix_pending or ui.repeatActive(now_ms)) return null;
+        if (ui.mode != .normal or ui.repeatActive(now_ms)) return null;
         const window = &(self.session.windows[self.session.active_window] orelse return null);
         const pane = window.panes.get(window.focused_pane orelse return null) orelse return null;
         const handle = pane.handle orelse return null;
@@ -2406,7 +2363,7 @@ pub const Server = struct {
                     try self.handleInput(context, self.appearance_input.flush(), effects);
                     if (self.shouldStop() or !self.attachment.attached()) break;
                     self.paste_target = self.bracketedPasteTarget(now_ms);
-                    self.ui.prefix_pending = false;
+                    if (self.ui.mode == .prefix) self.ui.mode = .normal;
                 },
                 .paste => |text| {
                     const target = self.paste_target;
@@ -2508,37 +2465,35 @@ pub const Server = struct {
             const byte = input[byte_index];
             byte_index += 1;
             const now_ms = monotonicMilliseconds();
-            if (self.ui.labelsActive()) {
-                self.handleLabelByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
-            } else if (self.ui.picker != null) {
-                self.handlePickerByte(config, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
-            } else if (self.ui.session_details) {
-                self.handleSessionDetailsByte(config, byte, effects);
-            } else if (self.ui.renaming) {
-                self.handleRenameByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
-            } else if (self.ui.copy_owner != null) {
-                try self.handleCopyModeByte(config, byte, effects);
-            } else if (self.handleRepeatByte(config, byte, now_ms, effects) catch |err| consumed: {
-                try self.reportInteractiveFailure(err, now_ms, effects);
-                break :consumed true;
-            }) {
-                // Consumed by an active repeat table.
-            } else if (!self.ui.prefix_pending) {
-                if (byte == config.prefix) {
-                    self.ui.prefix_pending = true;
-                } else {
-                    // Forward the longest ordinary run as one PTY write and
-                    // one accepted-input event. A paste must not become
-                    // thousands of writes, file opens, clock reads, and
-                    // journal entries.
-                    const start = byte_index - 1;
-                    byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
-                    try self.writeInteractive(input[start..byte_index], now_ms, effects);
-                }
-            } else {
-                self.ui.prefix_pending = false;
-                self.handlePrefixCommand(context, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
-                if (self.shouldStop() or !self.attachment.attached()) break;
+            switch (self.ui.mode) {
+                .labels => self.handleLabelByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects),
+                .picker => self.handlePickerByte(config, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects),
+                .details => self.handleSessionDetailsByte(config, byte, effects),
+                .rename => self.handleRenameByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects),
+                .copy => try self.handleCopyModeByte(config, byte, effects),
+                .prefix => {
+                    self.ui.mode = .normal;
+                    self.handlePrefixCommand(context, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
+                    if (self.shouldStop() or !self.attachment.attached()) break;
+                },
+                .normal => {
+                    const consumed = self.handleRepeatByte(config, byte, now_ms, effects) catch |err| consumed: {
+                        try self.reportInteractiveFailure(err, now_ms, effects);
+                        break :consumed true;
+                    };
+                    if (consumed) continue;
+                    if (byte == config.prefix) {
+                        self.ui.mode = .prefix;
+                    } else {
+                        // Forward the longest ordinary run as one PTY write and
+                        // one accepted-input event. A paste must not become
+                        // thousands of writes, file opens, clock reads, and
+                        // journal entries.
+                        const start = byte_index - 1;
+                        byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
+                        try self.writeInteractive(input[start..byte_index], now_ms, effects);
+                    }
+                },
             }
         }
     }
@@ -2562,17 +2517,17 @@ pub const Server = struct {
 
     fn handlePickerByte(self: *Server, config: *const config_mod.Config, byte: u8, now_ms: u64, effects: *InputEffects) !void {
         const session = &self.session;
-        const picker = &self.ui.picker.?;
+        const picker = &self.ui.mode.picker;
         const delta: i32 = if (config.matches(.picker_next, byte)) 1 else if (config.matches(.picker_previous, byte)) -1 else 0;
         effects.redraw = true;
         if (config.matches(.picker_cancel, byte)) {
-            self.ui.closePicker();
+            self.ui.mode.deinit();
         } else if (config.matches(.picker_select, byte)) {
             switch (picker.*) {
                 .windows => |*windows| {
                     windows.refresh(session);
                     if (windows.selectedId()) |id| {
-                        self.ui.closePicker();
+                        self.ui.mode.deinit();
                         try session.selectWindow(id);
                         effects.layout_changed = true;
                     }
@@ -2581,13 +2536,13 @@ pub const Server = struct {
                     const index = selected orelse return;
                     const entries = session.paste_history.items();
                     if (index >= entries.len) return;
-                    self.ui.closePicker();
+                    self.ui.mode.deinit();
                     try self.pasteFocused(entries[index], now_ms, effects);
                 },
                 .layouts => |index| {
                     if (session.active().paneCount() < 2) return;
                     const bounds = self.paneBoundsAt(self.size, null);
-                    self.ui.closePicker();
+                    self.ui.mode.deinit();
                     session.applyLayout(layout.Preset.all[index], bounds) catch |err| switch (err) {
                         error.TerminalTooSmall => {
                             self.showNotice("Layout does not fit this terminal", now_ms, effects);
@@ -2614,333 +2569,54 @@ pub const Server = struct {
     }
 
     fn handleSessionDetailsByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) void {
-        if (byte == config.prefix or config.matches(.session_details, byte) or config.matches(.picker_cancel, byte)) self.ui.session_details = false;
+        if (byte == config.prefix or config.matches(.session_details, byte) or config.matches(.picker_cancel, byte)) self.ui.mode = .normal;
         effects.redraw = true;
     }
 
     fn handleRenameByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
-        const ui = &self.ui;
+        const name = &self.ui.mode.rename;
         if (config.matches(.rename_accept, byte)) {
             // Dismiss the modal so a rejected commit's notice can be shown.
-            ui.renaming = false;
-            try setWindowName(&self.session, ui.rename_buffer[0..ui.rename_length]);
+            const accepted = name.*;
+            self.ui.mode = .normal;
+            try setWindowName(&self.session, accepted.slice());
             // A checkpoint records window names as mux metadata.
             effects.layout_changed = true;
         } else if (config.matches(.rename_cancel, byte)) {
-            ui.renaming = false;
-        } else if (config.matches(.rename_backspace, byte) and ui.rename_length > 0) {
-            ui.rename_length -= 1;
-        } else if (isPrintable(byte) and ui.rename_length < ui.rename_buffer.len - 1) {
-            ui.rename_buffer[ui.rename_length] = byte;
-            ui.rename_length += 1;
+            self.ui.mode = .normal;
+        } else if (config.matches(.rename_backspace, byte) and name.len > 0) {
+            name.len -= 1;
+        } else if (isPrintable(byte) and name.len < name.bytes.len - 1) {
+            name.bytes[name.len] = byte;
+            name.len += 1;
         }
         effects.redraw = true;
     }
 
-    /// Copy mode owns a logical cursor inside the focused pane's viewport,
-    /// durable tracked selection anchors, OSC 133 prompt jumps, and
-    /// incremental scrollback search.
     fn handleCopyModeByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
-        const session = &self.session;
-        const ui = &self.ui;
-        const window = session.active();
-        const pane = window.panes.get(window.focused_pane orelse return) orelse return;
+        const window = self.session.active();
+        const pane_id = window.focused_pane orelse return;
+        const pane = window.panes.get(pane_id) orelse return;
         const handle = pane.handle orelse return;
-        const previous_offset = ui.scroll_offset;
         const rect = window.focusedRect() orelse return;
-        const height = rect.height;
-        const width = rect.width;
-
-        if (ui.copy_search_editing) {
-            if (byte == 0x1b or byte == '\r' or byte == '\n') {
-                ui.copy_search_editing = false;
-            } else if (byte == 0x7f or byte == 0x08) {
-                if (ui.copy_search_len != 0) ui.copy_search_len -= 1;
-                try updateCopySearch(ui, handle);
-            } else if (isPrintable(byte) and ui.copy_search_len < ui.copy_search_query.len) {
-                ui.copy_search_query[ui.copy_search_len] = byte;
-                ui.copy_search_len += 1;
-                try updateCopySearch(ui, handle);
-            }
-            if (ui.scroll_offset != previous_offset) try self.recordClientEvent(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
-            effects.redraw = true;
-            return;
-        }
-
-        if (ui.copy_g_pending) {
-            ui.copy_g_pending = false;
-            if (config.matches(.scroll_word_end, byte)) {
-                copyWordBackward(handle, ui, width, height, true);
-            } else {
-                ui.scroll_offset = handle.scrollTop();
-                ui.copy_cursor_y = 0;
-            }
-        } else if (byte == '/') {
-            ui.clearCopyAnchor();
-            if (ui.copy_search == null) ui.copy_search = try pane_mod.Search.init(handle);
-            ui.copy_search_len = 0;
-            ui.copy_search_editing = true;
-            try updateCopySearch(ui, handle);
-        } else if (byte == 'n' or byte == 'N') {
-            if (ui.copy_search) |*search| {
-                const moved = if (byte == 'n') try search.selectNext() else try search.selectPrev();
-                if (moved) {
-                    if (handle.scrollbar()) |sb| ui.scroll_offset = sb.offset;
-                    if (search.selectedMatch()) |match| try handle.installSelection(match);
-                }
-            }
-        } else if (byte == '[') {
-            ui.scroll_offset = handle.scrollPrompt(-1);
-        } else if (byte == ']') {
-            ui.scroll_offset = handle.scrollPrompt(1);
-        } else if (config.matches(.scroll_select, byte)) {
-            if (ui.copy_anchor != null) {
-                ui.clearCopyAnchor();
-                handle.clearSelection();
-            } else {
-                handle.clearSelection();
-                ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
-                ui.copy_selection = .character;
-            }
-        } else if (config.matches(.scroll_select_line, byte)) {
-            if (ui.copy_anchor != null and ui.copy_selection == .line) {
-                ui.clearCopyAnchor();
-                handle.clearSelection();
-            } else {
-                handle.clearSelection();
-                ui.clearCopyAnchor();
-                ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = 0, .y = ui.copy_cursor_y });
-                // Keep the logical cursor aligned with the linewise endpoint.
-                ui.copy_cursor_x = width -| 1;
-                ui.copy_selection = .line;
-            }
-        } else if (config.matches(.scroll_select_rectangle, byte)) {
-            if (ui.copy_anchor == null) ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
-            ui.copy_selection = .block;
-        } else if (config.matches(.scroll_select_swap, byte)) {
-            if (ui.copy_anchor) |anchor| {
-                if (anchor.viewportPoint()) |old_anchor| {
-                    if (old_anchor.x < width and old_anchor.y < height) {
-                        try anchor.setViewport(handle, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y });
-                        ui.copy_cursor_x = old_anchor.x;
-                        ui.copy_cursor_y = old_anchor.y;
-                    }
-                }
-            }
-        } else if (config.matches(.scroll_yank, byte)) {
-            if (handle.hasSelection()) {
-                const copied = try handle.copySelection(self.allocator, ui.copy_selection == .line);
+        const state = &self.ui.mode.copy;
+        const previous_offset = state.scroll_offset;
+        const offset = switch (try copy_mode.handleByte(state, handle, rect.width, rect.height, &config.bindings, byte, self.allocator)) {
+            .stay => state.scroll_offset,
+            .exit => offset: {
+                self.exitCopyMode(handle);
+                break :offset 0;
+            },
+            .yank => |copied| offset: {
                 defer self.allocator.free(copied);
-                _ = try session.paste_history.push(self.allocator, copied);
+                _ = try self.session.paste_history.push(self.allocator, copied);
                 try self.queueClipboard(copied);
-                exitCopyMode(ui, handle);
-            }
-        } else if (config.matches(.scroll_clear_selection, byte)) {
-            ui.copy_g_pending = false;
-            ui.clearCopyAnchor();
-            ui.clearCopySearch();
-            handle.clearSelection();
-        } else if (config.matches(.scroll_half_up, byte) or config.matches(.scroll_page_up, byte)) {
-            const amount: u16 = if (config.matches(.scroll_page_up, byte)) height else @intCast(@max(1, height / 2));
-            copyScrollViewport(handle, ui, -@as(i64, amount));
-        } else if (config.matches(.scroll_half_down, byte) or config.matches(.scroll_page_down, byte)) {
-            const amount: u16 = if (config.matches(.scroll_page_down, byte)) height else @intCast(@max(1, height / 2));
-            copyScrollViewport(handle, ui, amount);
-        } else if (config.matches(.scroll_up, byte)) {
-            copyMoveVertical(handle, ui, height, -1);
-        } else if (config.matches(.scroll_down, byte)) {
-            copyMoveVertical(handle, ui, height, 1);
-        } else if (config.matches(.scroll_left, byte) and ui.copy_cursor_x > 0) {
-            ui.copy_cursor_x -= 1;
-        } else if (config.matches(.scroll_right, byte) and ui.copy_cursor_x + 1 < width) {
-            ui.copy_cursor_x += 1;
-        } else if (config.matches(.scroll_line_start, byte)) {
-            ui.copy_cursor_x = 0;
-        } else if (config.matches(.scroll_line_end, byte) and width != 0) {
-            ui.copy_cursor_x = @intCast(width - 1);
-        } else if (config.matches(.scroll_word_forward, byte)) {
-            copyWordForward(handle, ui, width, height);
-        } else if (config.matches(.scroll_word_forward_full, byte)) {
-            copyWordForwardFull(handle, ui, width, height);
-        } else if (config.matches(.scroll_word_backward, byte)) {
-            copyWordBackward(handle, ui, width, height, false);
-        } else if (config.matches(.scroll_word_backward_full, byte)) {
-            copyWordBackwardFull(handle, ui, width, height);
-        } else if (config.matches(.scroll_word_end, byte)) {
-            copyWordEnd(handle, ui, width, height);
-        } else if (config.matches(.scroll_word_end_full, byte)) {
-            copyWordEndFull(handle, ui, width, height);
-        } else if (config.matches(.scroll_history_top, byte)) {
-            ui.copy_g_pending = true;
-        } else if (config.matches(.scroll_history_bottom, byte)) {
-            handle.scrollBottom();
-            ui.scroll_offset = 0;
-            ui.copy_cursor_y = @intCast(height -| 1);
-        } else if (config.matches(.scroll_cancel, byte)) {
-            exitCopyMode(ui, handle);
-        }
-        if (ui.copy_anchor) |anchor| {
-            if (anchor.hasValue()) {
-                switch (ui.copy_selection) {
-                    .line => try handle.setLineSelectionTracked(anchor, ui.copy_cursor_y, width -| 1),
-                    .character, .block => try handle.setSelectionTracked(anchor, .{
-                        .x = ui.copy_cursor_x,
-                        .y = ui.copy_cursor_y,
-                    }, ui.copy_selection == .block),
-                }
-            } else {
-                ui.clearCopyAnchor();
-                handle.clearSelection();
-            }
-        }
-        if (ui.scroll_offset != previous_offset) try self.recordClientEvent(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
-        effects.redraw = true;
-    }
-
-    fn exitCopyMode(ui: *UiState, handle: pane_mod.Handle) void {
-        ui.clearCopyMode();
-        handle.clearSelection();
-        handle.scrollBottom();
-    }
-
-    fn updateCopySearch(ui: *UiState, handle: pane_mod.Handle) !void {
-        const search = &(ui.copy_search orelse return);
-        const query = ui.copy_search_query[0..ui.copy_search_len];
-        try search.setNeedle(query);
-        if (query.len == 0) {
-            handle.clearSelection();
-            return;
-        }
-        try search.run();
-        if (try search.selectNext()) {
-            if (handle.scrollbar()) |sb| ui.scroll_offset = sb.offset;
-            if (search.selectedMatch()) |match| try handle.installSelection(match);
-        } else {
-            handle.clearSelection();
-        }
-    }
-
-    /// Page bindings scroll the viewport even when the logical cursor is not
-    /// at an edge. Cursor motions (`j`/`k`) use `copyMoveVertical` instead.
-    fn copyScrollViewport(handle: pane_mod.Handle, ui: *UiState, rows: i64) void {
-        if (rows != 0) ui.scroll_offset = handle.scroll(@intCast(rows));
-    }
-
-    fn copyMoveVertical(handle: pane_mod.Handle, ui: *UiState, height: u16, rows: i64) void {
-        if (height == 0 or rows == 0) return;
-        if (rows < 0) {
-            const amount: u16 = @intCast(@min(-rows, @as(i64, std.math.maxInt(u16))));
-            if (amount > ui.copy_cursor_y) {
-                ui.scroll_offset = handle.scroll(-@as(isize, amount - ui.copy_cursor_y));
-                ui.copy_cursor_y = 0;
-            } else ui.copy_cursor_y -= amount;
-        } else {
-            const amount: u16 = @intCast(@min(rows, @as(i64, std.math.maxInt(u16))));
-            const bottom = height - 1;
-            if (amount > bottom - ui.copy_cursor_y) {
-                ui.scroll_offset = handle.scroll(@intCast(amount - (bottom - ui.copy_cursor_y)));
-                ui.copy_cursor_y = bottom;
-            } else ui.copy_cursor_y += amount;
-        }
-    }
-
-    fn copyStep(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, forward: bool) bool {
-        if (width == 0 or height == 0) return false;
-        if (forward) {
-            if (ui.copy_cursor_x + 1 < width) ui.copy_cursor_x += 1 else {
-                // A hard line break is whitespace to a Vim word motion, just
-                // like a soft wrap. Cross it rather than trapping `w` and `e`
-                // at the right edge of ordinary command output.
-                const offset = ui.scroll_offset;
-                copyMoveVertical(handle, ui, height, 1);
-                if (ui.scroll_offset == offset and ui.copy_cursor_y == height - 1) return false;
-                ui.copy_cursor_x = 0;
-            }
-        } else if (ui.copy_cursor_x > 0) ui.copy_cursor_x -= 1 else {
-            const offset = ui.scroll_offset;
-            copyMoveVertical(handle, ui, height, -1);
-            if (ui.scroll_offset == offset and ui.copy_cursor_y == 0) return false;
-            ui.copy_cursor_x = width - 1;
-        }
-        return true;
-    }
-
-    fn copyWordClass(handle: pane_mod.Handle, ui: *const UiState, full: bool) u2 {
-        const codepoint = handle.codepoint(ui.copy_cursor_x, ui.copy_cursor_y) orelse return 0;
-        if (codepoint == ' ' or codepoint == 0) return 0;
-        if (full) return 1;
-        if (codepoint <= 0x7f and (std.ascii.isAlphanumeric(@intCast(codepoint)) or codepoint == '_')) return 2;
-        return 1;
-    }
-
-    fn copyWordForward(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
-        copyWordForwardClass(handle, ui, width, height, false);
-    }
-
-    fn copyWordForwardFull(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
-        copyWordForwardClass(handle, ui, width, height, true);
-    }
-
-    fn copyWordForwardClass(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, full: bool) void {
-        var class = copyWordClass(handle, ui, full);
-        while (copyStep(handle, ui, width, height, true)) {
-            const next = copyWordClass(handle, ui, full);
-            if (class == 0 and next != 0) break;
-            if (class != 0 and next != class) {
-                if (next != 0) break;
-                class = next;
-            } else class = next;
-        }
-    }
-
-    fn copyWordEnd(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
-        copyWordEndClass(handle, ui, width, height, false);
-    }
-
-    fn copyWordEndFull(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
-        copyWordEndClass(handle, ui, width, height, true);
-    }
-
-    fn copyWordEndClass(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, full: bool) void {
-        var class = copyWordClass(handle, ui, full);
-        // At a word end, advance past the boundary before finding the next
-        // end. Otherwise repeated `e` would keep restoring this same cell.
-        if (class != 0 and copyStep(handle, ui, width, height, true)) {
-            class = copyWordClass(handle, ui, full);
-        }
-        if (class == 0) while (copyStep(handle, ui, width, height, true)) {
-            class = copyWordClass(handle, ui, full);
-            if (class != 0) break;
+                self.exitCopyMode(handle);
+                break :offset 0;
+            },
         };
-        while (copyStep(handle, ui, width, height, true)) {
-            const next = copyWordClass(handle, ui, full);
-            if (next != class) {
-                _ = copyStep(handle, ui, width, height, false);
-                break;
-            }
-        }
-    }
-
-    fn copyWordBackward(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, end: bool) void {
-        copyWordBackwardClass(handle, ui, width, height, end, false);
-    }
-
-    fn copyWordBackwardFull(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16) void {
-        copyWordBackwardClass(handle, ui, width, height, false, true);
-    }
-
-    fn copyWordBackwardClass(handle: pane_mod.Handle, ui: *UiState, width: u16, height: u16, end: bool, full: bool) void {
-        var class = copyWordClass(handle, ui, full);
-        while (copyStep(handle, ui, width, height, false)) {
-            const previous = copyWordClass(handle, ui, full);
-            if (previous != 0 and (class == 0 or previous != class)) {
-                if (end) {
-                    _ = copyStep(handle, ui, width, height, true);
-                }
-                break;
-            }
-            class = previous;
-        }
+        if (offset != previous_offset) try self.recordClientEvent(.pane_scrolled, .{ .window = self.session.active_window, .pane = pane_id }, .{ .scroll_offset = offset });
+        effects.redraw = true;
     }
 
     /// A repeat table lets the key that follows a prefix command be pressed
@@ -2981,46 +2657,35 @@ pub const Server = struct {
             try session.nextWindow(-1);
             effects.layout_changed = true;
         } else if (config.matches(.rename_window, byte)) {
-            ui.renaming = true;
-            ui.rename_length = 0;
+            ui.mode = .{ .rename = .{} };
             effects.redraw = true;
         } else if (config.matches(.picker, byte)) {
-            ui.picker = .{ .windows = modal.Picker.init(self.allocator, session) };
+            ui.mode = .{ .picker = .{ .windows = modal.Picker.init(self.allocator, session) } };
             effects.redraw = true;
         } else if (config.matches(.paste_history, byte)) {
-            ui.picker = .{ .pastes = 0 };
+            ui.mode = .{ .picker = .{ .pastes = 0 } };
             effects.redraw = true;
         } else if (config.matches(.layout_picker, byte)) {
-            ui.picker = .{ .layouts = 0 };
+            ui.mode = .{ .picker = .{ .layouts = 0 } };
             effects.redraw = true;
         } else if (config.matches(.toggle_sidebar, byte)) {
             try self.setSidebar(if (ui.sidebar_width == null) config.sidebar_width else null);
         } else if (config.matches(.toggle_zoom, byte)) {
             try self.togglePaneZoom();
         } else if (config.matches(.session_details, byte)) {
-            ui.session_details = true;
+            ui.mode = .details;
             effects.redraw = true;
         } else if (config.matches(.session_snapshot, byte)) {
             effects.snapshot_requested = true;
         } else if (config.matches(.pane_labels, byte)) {
             self.activatePaneLabels(config);
-            effects.redraw = ui.pane_label_count != 0;
+            effects.redraw = ui.labelsActive();
         } else if (config.matches(.scroll_mode, byte)) {
             const window = session.active();
             const pane = window.panes.get(window.focused_pane orelse return) orelse return;
             const handle = pane.handle orelse return;
             const rect = window.focusedRect() orelse return;
-            ui.clearCopyMode();
-            ui.scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0;
-            if (handle.cursor()) |cursor| {
-                ui.copy_cursor_x = @intCast(@min(cursor.x, rect.width -| 1));
-                ui.copy_cursor_y = @intCast(@min(cursor.y, rect.height -| 1));
-            } else {
-                ui.copy_cursor_x = 0;
-                ui.copy_cursor_y = @intCast(rect.height -| 1);
-            }
-            handle.clearSelection();
-            ui.copy_owner = handle.live_ref;
+            ui.mode = .{ .copy = copy_mode.State.enter(handle, rect.width, rect.height) };
             effects.redraw = true;
         } else if (config.matches(.paste, byte)) {
             const latest = session.paste_history.latest();
@@ -3264,10 +2929,10 @@ fn focusedRef(session: *const session_mod.Session) ?pane_mod.LiveRef {
     return (pane.handle orelse return null).live_ref;
 }
 
-fn copyCursor(session: *session_mod.Session, ui: *const UiState) ?compositor.CopyCursor {
+fn copyCursor(session: *session_mod.Session, cursor: pane_mod.Point) ?compositor.CopyCursor {
     const rect = session.active().focusedRect() orelse return null;
-    if (ui.copy_cursor_x >= rect.width or ui.copy_cursor_y >= rect.height) return null;
-    return .{ .x = @intCast(rect.x + ui.copy_cursor_x), .y = @intCast(rect.y + ui.copy_cursor_y) };
+    if (cursor.x >= rect.width or cursor.y >= rect.height) return null;
+    return .{ .x = @intCast(rect.x + cursor.x), .y = @intCast(rect.y + cursor.y) };
 }
 
 fn resizeDirection(config: *const config_mod.Config, byte: u8) ?window_mod.Direction {
@@ -3439,7 +3104,7 @@ test "pane map runs top to bottom and waits for selection or cancellation" {
     var effects: Server.InputEffects = .{};
     window.focused_pane = first;
     server.activatePaneLabels(&config);
-    try std.testing.expectEqual(@as(usize, 2), server.ui.pane_label_count);
+    try std.testing.expectEqual(@as(usize, 2), server.ui.mode.labels.len);
     try std.testing.expectEqual(first, server.ui.labelPane('0').?);
     try std.testing.expectEqual(second, server.ui.labelPane('1').?);
     try server.handleLabelByte(&config, 'x', &effects);
@@ -4366,17 +4031,14 @@ fn testStartCopy(server: *Server) !pane_mod.Handle {
     const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, &[_]u8{ config.prefix, '[' } ++ "/term\rVg", &effects);
-    try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
-    try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
+    try std.testing.expectEqual(handle.live_ref, server.ui.mode.copy.owner);
+    try std.testing.expect(server.ui.mode.copy.anchor != null and server.ui.mode.copy.search != null);
     try std.testing.expect(handle.hasSelection());
     return handle;
 }
 
 fn expectCopyCleared(ui: *const UiState) !void {
-    try std.testing.expect(ui.copy_owner == null and ui.copy_anchor == null and ui.copy_search == null);
-    try std.testing.expect(!ui.copy_g_pending and !ui.copy_search_editing);
-    try std.testing.expectEqual(@as(usize, 0), ui.copy_search_len);
-    try std.testing.expectEqual(@as(u64, 0), ui.scroll_offset);
+    try std.testing.expect(ui.mode == .normal);
 }
 
 test "committed control focus clears copy mode but temporary routing does not" {
@@ -4394,8 +4056,8 @@ test "committed control focus clears copy mode but temporary routing does not" {
     try testControl(&server, .pane_send_keys, second, 0, "x");
     try std.testing.expectEqual(@as(u16, 0), server.session.windows[second].?.viewport.width);
     try std.testing.expect(!server.presentation.frame_dirty and !server.presentation.full_redraw_pending);
-    try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
-    try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
+    try std.testing.expectEqual(handle.live_ref, server.ui.mode.copy.owner);
+    try std.testing.expect(server.ui.mode.copy.anchor != null and server.ui.mode.copy.search != null);
 
     try testControl(&server, .pane_focus, second, 0, "");
     try expectCopyCleared(&server.ui);
@@ -4417,8 +4079,8 @@ test "control closures release copy state only after successful commit" {
         if (operation != .session_delete) {
             server.session.journal.limit_reached = true;
             try std.testing.expectError(error.JournalLimitReached, testControl(&server, operation, id, 0, ""));
-            try std.testing.expectEqual(handle.live_ref, server.ui.copy_owner.?);
-            try std.testing.expect(server.ui.copy_anchor != null and server.ui.copy_search != null);
+            try std.testing.expectEqual(handle.live_ref, server.ui.mode.copy.owner);
+            try std.testing.expect(server.ui.mode.copy.anchor != null and server.ui.mode.copy.search != null);
             server.session.journal.limit_reached = false;
         }
         try testControl(&server, operation, id, 0, "");
@@ -4445,7 +4107,7 @@ test "copy state is released at detach and at ordinary or retained process exit"
         var effects: Server.InputEffects = .{};
         for (0..1_000) |_| {
             try server.reapExitedPanes(monotonicMilliseconds(), &effects);
-            if (server.ui.copy_owner == null) break;
+            if (server.ui.mode != .copy) break;
             _ = c.usleep(1_000);
         }
         try expectCopyCleared(&server.ui);
@@ -4474,7 +4136,7 @@ test "ordinary input pressure rejects a whole run and still handles subsequent c
     try server.handleInput(&context, &.{ 'a', 'b', config.prefix, config.binding(.session_details).keys[0] }, &effects);
     try std.testing.expectEqualStrings(accepted, pane.handle.?.input.pending());
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
-    try std.testing.expect(server.ui.session_details);
+    try std.testing.expect(server.ui.mode == .details);
     try std.testing.expect(effects.redraw);
     try std.testing.expectEqualStrings("Pane input queue full; input discarded", server.ui.notification_buffer[0..server.ui.notification_len]);
 
@@ -4498,7 +4160,7 @@ test "interactive input and rename are rejected without publication at journal c
     try std.testing.expect(std.mem.startsWith(u8, server.ui.notification_buffer[0..server.ui.notification_len], "Session history full"));
 
     try server.handleInput(&context, &.{ config.prefix, config.binding(.rename_window).keys[0], 'x', config.binding(.rename_accept).keys[0] }, &effects);
-    try std.testing.expect(!server.ui.renaming);
+    try std.testing.expect(server.ui.mode == .normal);
     try std.testing.expect(!effects.layout_changed);
     try std.testing.expectEqualStrings("main", server.session.active().nameSlice());
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
@@ -4510,15 +4172,15 @@ test "linewise visual selection moves its endpoint to the line end" {
     defer server.deinit();
     const config = config_mod.Config{};
     var effects = Server.InputEffects{};
-    server.ui.copy_owner = focusedRef(&server.session);
-    server.ui.copy_cursor_x = 17;
-    server.ui.copy_cursor_y = 12;
+    try server.handleInput(&.{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session }, &.{ config.prefix, '[' }, &effects);
+    server.ui.mode.copy.cursor.x = 17;
+    server.ui.mode.copy.cursor.y = 12;
 
     try server.handleCopyModeByte(&config, 'V', &effects);
 
-    try std.testing.expectEqual(@as(u16, 79), server.ui.copy_cursor_x);
-    try std.testing.expectEqual(CopySelection.line, server.ui.copy_selection);
-    try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.copy_anchor.?.viewportPoint().?);
+    try std.testing.expectEqual(@as(u16, 79), server.ui.mode.copy.cursor.x);
+    try std.testing.expectEqual(.line, server.ui.mode.copy.selection);
+    try std.testing.expectEqual(pane_mod.Point{ .x = 0, .y = 12 }, server.ui.mode.copy.anchor.?.viewportPoint().?);
 }
 
 test "yanking complete lines in either direction exits copy mode" {
@@ -4536,15 +4198,15 @@ test "yanking complete lines in either direction exits copy mode" {
         server.session.paste_history.deinit(server.allocator);
         var effects = Server.InputEffects{};
         try server.handleInput(&context, &.{ config.prefix, '[', 'y' }, &effects);
-        try std.testing.expect(server.ui.copy_owner != null);
+        try std.testing.expect(server.ui.mode == .copy);
         try std.testing.expectEqualStrings("", server.session.paste_history.latest());
-        server.ui.copy_cursor_y = row;
+        server.ui.mode.copy.cursor.y = row;
 
         try server.handleInput(&context, &.{ 'V', motion }, &effects);
         effects.redraw = false;
         try server.handleInput(&context, "y", &effects);
         try std.testing.expectEqualStrings("bbbb\ncccc\n", server.session.paste_history.latest());
-        try std.testing.expect(server.ui.copy_owner == null);
+        try std.testing.expect(server.ui.mode != .copy);
         try std.testing.expect(!handle.hasSelection());
         try std.testing.expect(effects.redraw);
     }
@@ -4566,10 +4228,10 @@ test "paste picker pastes the selected entry with bracketed framing without reor
     var effects: Server.InputEffects = .{};
     const before = server.session.journal.events.items.len;
     try server.handleInput(&context, &.{ config.prefix, '=', 0x0e, 0x1b }, &effects);
-    try std.testing.expect(server.ui.picker == null);
+    try std.testing.expect(server.ui.mode == .normal);
     try std.testing.expectEqual(before, server.session.journal.events.items.len);
     try server.handleInput(&context, &.{ config.prefix, '=', 0x0e, '\r' }, &effects);
-    try std.testing.expect(server.ui.picker == null);
+    try std.testing.expect(server.ui.mode == .normal);
     const events = server.session.journal.events.items[before..];
     try std.testing.expectEqual(@as(usize, 1), events.len);
     try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
@@ -4594,7 +4256,7 @@ test "layout picker previews without mutation and commits an arrangement that su
     effects = .{};
     try server.handleInput(&context, &.{ config.prefix, ' ', 0x10 }, &effects);
     var panel: Server.PickerRender = .{};
-    const view = try panel.view(&server, server.ui.picker.?, .{ .width = 63 }, &.{});
+    const view = try panel.view(&server, server.ui.mode.picker, .{ .width = 63 }, &.{});
     const preview = view.preview.?;
     try std.testing.expectEqual(@as(usize, 2), preview.len);
     try std.testing.expectEqual(preview[0].rect.y, preview[1].rect.y);
@@ -4605,7 +4267,7 @@ test "layout picker previews without mutation and commits an arrangement that su
     try std.testing.expectEqual(before, server.session.journal.events.items.len);
 
     try server.handleInput(&context, "\r", &effects);
-    try std.testing.expect(server.ui.picker == null);
+    try std.testing.expect(server.ui.mode == .normal);
     try std.testing.expect(effects.layout_changed);
     try std.testing.expectEqual(focus, window.focused_pane);
     try std.testing.expectEqual(original_handle, window.panes.get(focus.?).?.handle.?.fd());
@@ -4750,110 +4412,11 @@ test "shrinking the terminal keeps copy mode cursor motions in bounds" {
     try server.handleInput(&context, &.{ config.prefix, '[', '$', 'G' }, &effects);
     try std.testing.expect(try server.resize(.{ .columns = 40, .rows = 10 }));
 
-    try std.testing.expectEqual(@as(u16, 39), server.ui.copy_cursor_x);
-    try std.testing.expectEqual(@as(u16, 9), server.ui.copy_cursor_y);
+    try std.testing.expectEqual(@as(u16, 39), server.ui.mode.copy.cursor.x);
+    try std.testing.expectEqual(@as(u16, 9), server.ui.mode.copy.cursor.y);
     try server.handleInput(&context, "jv", &effects);
-    try std.testing.expectEqual(@as(u16, 9), server.ui.copy_cursor_y);
-    try std.testing.expect(server.ui.copy_anchor.?.hasValue());
-}
-
-test "visual word motions advance through successive words" {
-    const shell = "/bin/sh";
-    const command: [:0]const u8 = "printf 'one two three'";
-    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
-    defer handle.deinit();
-    for (0..100) |_| {
-        _ = handle.drain();
-        _ = c.usleep(1_000);
-    }
-
-    var ui = UiState{};
-    defer ui.deinit();
-    ui.copy_anchor = try pane_mod.TrackedRef.trackViewport(handle, .{ .x = 0, .y = 0 });
-    Server.copyWordEnd(handle, &ui, 80, 24);
-    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
-    try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
-    Server.copyWordEnd(handle, &ui, 80, 24);
-    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
-    try std.testing.expectEqual(@as(u16, 6), ui.copy_cursor_x);
-    Server.copyWordEnd(handle, &ui, 80, 24);
-    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
-    try std.testing.expectEqual(@as(u16, 12), ui.copy_cursor_x);
-
-    ui.copy_cursor_x = 0;
-    handle.clearSelection();
-    Server.copyWordForward(handle, &ui, 80, 24);
-    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
-    try std.testing.expectEqual(@as(u16, 4), ui.copy_cursor_x);
-    Server.copyWordForward(handle, &ui, 80, 24);
-    try handle.setSelectionTracked(ui.copy_anchor.?, .{ .x = ui.copy_cursor_x, .y = ui.copy_cursor_y }, false);
-    try std.testing.expectEqual(@as(u16, 8), ui.copy_cursor_x);
-}
-
-test "full word end includes punctuation" {
-    const shell = "/bin/sh";
-    const command: [:0]const u8 = "printf 'one.two three'";
-    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
-    defer handle.deinit();
-    for (0..100) |_| {
-        _ = handle.drain();
-        _ = c.usleep(1_000);
-    }
-
-    var ui = UiState{};
-    Server.copyWordEnd(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
-
-    ui.copy_cursor_x = 0;
-    Server.copyWordForward(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 3), ui.copy_cursor_x);
-
-    ui.copy_cursor_x = 0;
-    Server.copyWordForwardFull(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 8), ui.copy_cursor_x);
-
-    ui.copy_cursor_x = 0;
-    Server.copyWordEndFull(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 6), ui.copy_cursor_x);
-
-    ui.copy_cursor_x = 6;
-    Server.copyWordBackwardFull(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 0), ui.copy_cursor_x);
-}
-
-test "copy half-page scroll changes the viewport regardless of cursor position" {
-    const shell = "/bin/sh";
-    const command: [:0]const u8 = "i=1; while [ $i -le 50 ]; do echo $i; i=$((i + 1)); done";
-    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
-    defer handle.deinit();
-    for (0..100) |_| {
-        _ = handle.drain();
-        _ = c.usleep(1_000);
-    }
-
-    handle.scrollBottom();
-    const before = handle.scrollbar().?.offset;
-    var ui = UiState{ .copy_cursor_y = 12 };
-    Server.copyScrollViewport(handle, &ui, -12);
-    try std.testing.expect(ui.scroll_offset < before);
-}
-
-test "word motions cross hard terminal line breaks" {
-    const shell = "/bin/sh";
-    const command: [:0]const u8 = "printf 'one\\ntwo'";
-    var handle = try pane_mod.Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
-    defer handle.deinit();
-    for (0..100) |_| {
-        _ = handle.drain();
-        _ = c.usleep(1_000);
-    }
-
-    var ui = UiState{};
-    Server.copyWordEnd(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 2), ui.copy_cursor_x);
-    Server.copyWordForward(handle, &ui, 80, 24);
-    try std.testing.expectEqual(@as(u16, 0), ui.copy_cursor_x);
-    try std.testing.expectEqual(@as(u16, 1), ui.copy_cursor_y);
+    try std.testing.expectEqual(@as(u16, 9), server.ui.mode.copy.cursor.y);
+    try std.testing.expect(server.ui.mode.copy.anchor.?.hasValue());
 }
 
 test "prefix snapshot command requests a checkpoint without changing the layout" {
@@ -4880,28 +4443,48 @@ test "prefix commands open and dismiss modals and rename the window" {
     // Prefix then `?` opens session details; any bound key dismisses it.
     var effects = Server.InputEffects{};
     try server.handleInput(&context, &.{ config.prefix, '?' }, &effects);
-    try std.testing.expect(server.ui.session_details);
+    try std.testing.expect(server.ui.mode == .details);
     try std.testing.expect(effects.redraw);
     try std.testing.expect(!effects.layout_changed);
     effects = .{};
     try server.handleInput(&context, "q", &effects);
-    try std.testing.expect(!server.ui.session_details);
+    try std.testing.expect(server.ui.mode == .normal);
 
     // Prefix then `,` starts a rename; typed bytes accumulate, enter commits
     // and marks the tree changed so the checkpoint records the new name.
     effects = .{};
     try server.handleInput(&context, &.{ config.prefix, ',' }, &effects);
-    try std.testing.expect(server.ui.renaming);
+    try std.testing.expect(server.ui.mode == .rename);
     try server.handleInput(&context, "work\r", &effects);
-    try std.testing.expect(!server.ui.renaming);
+    try std.testing.expect(server.ui.mode == .normal);
     try std.testing.expect(effects.layout_changed);
     try std.testing.expectEqualStrings("work", server.session.active().nameSlice());
 
     // A bare prefix only arms the next byte.
     effects = .{};
     try server.handleInput(&context, &.{config.prefix}, &effects);
-    try std.testing.expect(server.ui.prefix_pending);
+    try std.testing.expect(server.ui.mode == .prefix);
     try std.testing.expect(!effects.redraw);
+}
+
+test "active modes consume prefix bytes until dismissed in the same input batch" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const config: config_mod.Config = .{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, &.{ config.prefix, 'w', config.prefix, '?' }, &effects);
+    try std.testing.expect(server.ui.mode == .picker);
+    try std.testing.expectEqualStrings("?", server.ui.mode.picker.windows.query.items);
+
+    try server.handleInput(&context, &.{ 0x1b, config.prefix, '[', '/', config.prefix, '?' }, &effects);
+    try std.testing.expect(server.ui.mode == .copy);
+    try std.testing.expectEqualStrings("?", server.ui.mode.copy.query().?);
+    try std.testing.expect(server.ui.mode.copy.search_editing);
+
+    try server.handleInput(&context, &.{ '\r', 'q', config.prefix, '?' }, &effects);
+    try std.testing.expect(server.ui.mode == .details);
+    try std.testing.expectEqual(@as(usize, 0), server.session.active().panes.get(0).?.pending_input.items.len);
 }
 
 test "prefix split creates a pane with its own process and prefix close removes it" {
