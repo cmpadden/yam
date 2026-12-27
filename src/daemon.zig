@@ -833,6 +833,71 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator));
 }
 
+test "full history retains the last exited pane and still allows live deletion" {
+    var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer daemon.deinit();
+    const shell = "/bin/sh";
+    const window = try daemon.server.session.createWindow("main");
+    var handle = try @import("pane.zig").Handle.spawnInSession(shell, "exit 0", null, 80, 24, null);
+    daemon.server.session.windows[window].?.attachHandle(0, handle) catch |err| {
+        handle.deinit();
+        return err;
+    };
+    const sequence = daemon.server.session.journal.next_sequence;
+    const fd = c.yam_state_open_recovery(daemon.durability_paths.eventsPath().ptr);
+    try std.testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    // Only the append size guard is exercised here, not recovery of this
+    // deliberately sparse fixture.
+    const ordinary_limit = durability.max_journal_bytes - @import("journal_codec.zig").max_transaction_bytes;
+    try std.testing.expect(c.yam_state_truncate_recovery(fd, ordinary_limit));
+
+    var runner = TestDaemonThread{ .daemon = &daemon };
+    try runner.start(shell);
+    defer runner.stopAndJoin();
+    const socket = daemon.paths.socketPath().ptr;
+    const deadline = monotonicNanoseconds() + test_timeout_ns;
+    while (true) {
+        const inspect = try client_mod.requestInspect(socket, std.testing.allocator);
+        defer std.testing.allocator.free(inspect);
+        if (std.mem.indexOf(u8, inspect, "journal_full=1\n") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, inspect, "journal_needs_recovery=0\n") != null);
+            break;
+        }
+        if (monotonicNanoseconds() >= deadline) return error.TestExpectedJournalFull;
+        _ = c.usleep(1_000);
+    }
+
+    const protocol = @import("protocol.zig");
+    var client = try transport.Connection.connect(socket);
+    defer client.deinit();
+    var message: std.ArrayListUnmanaged(u8) = .empty;
+    defer message.deinit(std.testing.allocator);
+    try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(100, 30), &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try client.write(message.items));
+    try expectAccepted(&client);
+    try expectMetadata(&daemon, true, 1);
+
+    message.clearRetainingCapacity();
+    // Ordinary input, prefix split, and prefix detach in the same frame.
+    try protocol.encodeBytes(.input, "unused\x01v\x01d", &message, std.testing.allocator);
+    try std.testing.expectEqual(message.items.len, try client.write(message.items));
+    try expectMetadata(&daemon, false, 1);
+    try std.testing.expectError(error.JournalLimitReached, client_mod.requestSplit(socket, .vertical));
+    var size: u64 = 0;
+    try std.testing.expect(c.yam_state_file_size(fd, &size));
+    try std.testing.expectEqual(@as(u64, ordinary_limit), size);
+
+    try client_mod.requestDelete(socket);
+    try expectRuntimeRemoved(&daemon);
+    runner.join();
+    try std.testing.expect(daemon.server.delete_requested);
+    try std.testing.expectEqual(sequence + 2, daemon.server.session.journal.next_sequence);
+    try std.testing.expect(c.yam_state_file_size(fd, &size));
+    try std.testing.expect(size > ordinary_limit and size <= durability.max_journal_bytes);
+    try std.testing.expectError(error.JournalReadFailed, durability.readEvents(daemon.durability_paths.eventsPath().ptr, std.testing.allocator));
+}
+
 test "last window shutdown removes runtime and event state" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();

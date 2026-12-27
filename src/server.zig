@@ -463,7 +463,7 @@ pub const Server = struct {
         if (self.attachment.attached()) return error.SessionAlreadyAttached;
         const size_changed = !std.meta.eql(client.size, self.size);
         if (size_changed) _ = try self.transitionGeometry(client.size);
-        try self.session.record(.client_attached, .{}, .none);
+        try self.recordClientEvent(.client_attached, .{}, .none);
         self.attachment.attach(client, &self.presentation.output);
         self.presentation.render_bytes.clearRetainingCapacity();
         self.presentation.render_start = 0;
@@ -498,8 +498,18 @@ pub const Server = struct {
         self.presentation.images = kitty_output.empty;
         self.presentation.clipboard_bytes.clearRetainingCapacity();
         self.presentation.clipboard_start = 0;
-        try self.session.record(.client_detached, .{}, .none);
+        try self.recordClientEvent(.client_detached, .{}, .none);
         _ = self.notifyLifecycle();
+    }
+
+    /// Client/presentation bookkeeping is not replayed. At capacity the
+    /// transport and view still work; accepted pane input is not exempt.
+    fn recordClientEvent(self: *Server, kind: journal.Kind, target: journal.Target, detail: journal.Event.Detail) !void {
+        std.debug.assert(kind == .client_attached or kind == .client_detached or kind == .resized or kind == .pane_scrolled);
+        self.session.record(kind, target, detail) catch |err| switch (err) {
+            error.JournalLimitReached => {}, // Observable through journal_full.
+            else => return err,
+        };
     }
 
     /// Installs a daemon-owned observer after Daemon has reached its stable
@@ -523,7 +533,7 @@ pub const Server = struct {
         if (retain_session) {
             try self.detach();
         } else {
-            if (self.attachment.attached()) try self.session.record(.client_detached, .{}, .none);
+            if (self.attachment.attached()) try self.recordClientEvent(.client_detached, .{}, .none);
             self.stop();
         }
     }
@@ -861,7 +871,7 @@ pub const Server = struct {
             if (only_window) |id| if (id >= self.session.windows.len or self.session.windows[id] == null) return error.WindowNotFound;
             if (operation == .session_inspect) {
                 var bytes: [512]u8 = undefined;
-                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\njournal_recovered_tail_bytes={d}\njournal_needs_recovery={d}\njournal_next_sequence={d}\nrequest_sequence_floor={d}\njournal_max_bytes={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attachment.attached()), self.session.journal.recovered_tail_bytes, @intFromBool(self.session.journal.append_failed), self.session.journal.next_sequence, self.session.journal.requests.floor, @import("durability.zig").max_journal_bytes }));
+                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\njournal_recovered_tail_bytes={d}\njournal_needs_recovery={d}\njournal_full={d}\njournal_next_sequence={d}\nrequest_sequence_floor={d}\njournal_max_bytes={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attachment.attached()), self.session.journal.recovered_tail_bytes, @intFromBool(self.session.journal.append_failed), @intFromBool(self.session.journal.limit_reached), self.session.journal.next_sequence, self.session.journal.requests.floor, @import("durability.zig").max_journal_bytes }));
             } else if (operation == .pane_list) {
                 const start: usize = if (only_window) |id| windowPosition(&self.session, id) orelse return error.WindowNotFound else 0;
                 const end: usize = if (only_window != null) start + 1 else self.session.order_len;
@@ -1263,7 +1273,7 @@ pub const Server = struct {
         var prepared: ?Presentation.PreparedResize = try self.prepareResize(size);
         defer if (prepared) |*value| value.deinit(self.allocator);
         if (size.columns != self.size.columns or size.rows != self.size.rows) {
-            self.session.record(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
+            self.recordClientEvent(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
                 try self.rollbackRelayout();
                 return err;
             };
@@ -1758,7 +1768,7 @@ pub const Server = struct {
         try self.spawnMissingPanes(context.shell);
         try self.relayout();
         if (attachment_slot.attached()) {
-            try session.record(.client_attached, .{}, .none);
+            try self.recordClientEvent(.client_attached, .{}, .none);
             try self.render(RenderOptions.fromConfig(&config, true));
             self.presentation.frame_dirty = false;
             self.last_render_ms = 0;
@@ -1839,7 +1849,7 @@ pub const Server = struct {
             }
 
             if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
-            try self.reapExitedPanes(&effects);
+            try self.reapExitedPanes(now_ms, &effects);
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
@@ -2105,7 +2115,7 @@ pub const Server = struct {
 
     /// Ordinary shells close on exit. Direct runs retain the terminal and
     /// waitpid result independently of the remaining PTY output.
-    fn reapExitedPanes(self: *Server, effects: *InputEffects) !void {
+    fn reapExitedPanes(self: *Server, now_ms: u64, effects: *InputEffects) !void {
         const session = &self.session;
         self.resetClosedPanes();
         const closed = &self.closed_panes;
@@ -2133,9 +2143,23 @@ pub const Server = struct {
             }
         }
         for (closed.items) |target| {
-            const window = &(session.windows[target.window] orelse continue);
+            const window = &session.windows[target.window].?;
             const clear_scroll = self.ui.scrolling and target.window == session.active_window and window.focused_pane == target.pane;
-            try session.closePane(target.window, target.pane, true);
+            session.closePane(target.window, target.pane, true) catch |err| switch (err) {
+                error.JournalLimitReached => {
+                    // The process is already gone. Keep its terminal and the
+                    // committed layout, but release the PTY and stop polling
+                    // or accepting input for this pane. Only delete can use
+                    // the remaining journal reserve.
+                    const pane = window.panes.getPtr(target.pane).?;
+                    pane.discardInput();
+                    pane.render_hold = .off;
+                    pane.handle.?.closePty();
+                    self.showNotice("Pane exited; session history is full, so the pane was retained", now_ms, effects);
+                    continue;
+                },
+                else => return err,
+            };
             if (clear_scroll) self.ui.clearCopyMode();
             effects.layout_changed = true;
         }
@@ -2251,7 +2275,7 @@ pub const Server = struct {
         const window = &(self.session.windows[self.session.active_window] orelse return null);
         const id = window.focused_pane orelse return null;
         const handle = (window.panes.get(id) orelse return null).handle orelse return null;
-        return if (handle.bracketedPaste()) .{ .window = self.session.active_window, .pane = id } else null;
+        return if (handle.fd() >= 0 and handle.bracketedPaste()) .{ .window = self.session.active_window, .pane = id } else null;
     }
 
     fn handleTerminalInput(self: *Server, context: *const InputContext, bytes: []const u8, now_ms: u64, effects: *InputEffects) !void {
@@ -2274,12 +2298,12 @@ pub const Server = struct {
                     if (target != null and std.meta.eql(target, self.bracketedPasteTarget(now_ms))) {
                         try self.pasteFocused(text, now_ms, effects);
                     } else {
-                        self.pasteNotice("Bracketed paste no longer available in this pane", now_ms, effects);
+                        self.showNotice("Bracketed paste no longer available in this pane", now_ms, effects);
                     }
                 },
                 .discarded => {
                     self.paste_target = null;
-                    self.pasteNotice("Incomplete or oversized terminal paste discarded", now_ms, effects);
+                    self.showNotice("Incomplete or oversized terminal paste discarded", now_ms, effects);
                 },
             }
             if (self.shouldStop() or !self.attachment.attached()) break;
@@ -2306,6 +2330,7 @@ pub const Server = struct {
             while (panes.next()) |pane| {
                 const handle = pane.handle orelse continue;
                 handle.setAppearance(appearance);
+                if (handle.fd() < 0) continue;
                 var buffer: [32]u8 = undefined;
                 const report = handle.colorSchemeReport(&buffer) catch |err| {
                     self.diagnostics.pane_input.record(err);
@@ -2324,20 +2349,27 @@ pub const Server = struct {
         defer self.allocator.free(encoded);
         writeFocused(&self.session, encoded) catch |err| switch (err) {
             // Don't send a partial paste or terminate the session for a full queue.
-            error.PaneInputBackpressure => self.pasteNotice("Paste exceeds available pane input space", now_ms, effects),
-            error.RunInputClosed => self.pasteNotice("This pane no longer accepts input", now_ms, effects),
-            else => return err,
+            error.PaneInputBackpressure => self.showNotice("Paste exceeds available pane input space", now_ms, effects),
+            else => try self.reportInteractiveFailure(err, now_ms, effects),
         };
     }
 
     fn writeInteractive(self: *Server, bytes: []const u8, now_ms: u64, effects: *InputEffects) !void {
         writeFocused(&self.session, bytes) catch |err| switch (err) {
-            error.RunInputClosed => self.pasteNotice("This pane no longer accepts input", now_ms, effects),
-            else => return err,
+            error.PaneInputBackpressure => self.showNotice("Pane input queue full; input discarded", now_ms, effects),
+            else => try self.reportInteractiveFailure(err, now_ms, effects),
         };
     }
 
-    fn pasteNotice(self: *Server, message: []const u8, now_ms: u64, effects: *InputEffects) void {
+    fn reportInteractiveFailure(self: *Server, err: anyerror, now_ms: u64, effects: *InputEffects) !void {
+        switch (err) {
+            error.RunInputClosed => self.showNotice("This pane no longer accepts input", now_ms, effects),
+            error.JournalLimitReached => self.showNotice("Session history full; start a new session or delete this one", now_ms, effects),
+            else => return err,
+        }
+    }
+
+    fn showNotice(self: *Server, message: []const u8, now_ms: u64, effects: *InputEffects) void {
         @memcpy(self.ui.notification_buffer[0..message.len], message);
         self.ui.notification_len = message.len;
         self.ui.notification_until_ms = now_ms + 3_000;
@@ -2354,16 +2386,19 @@ pub const Server = struct {
             byte_index += 1;
             const now_ms = monotonicMilliseconds();
             if (self.ui.labelsActive()) {
-                try self.handleLabelByte(config, byte, effects);
+                self.handleLabelByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
             } else if (self.ui.picker != null) {
-                try self.handlePickerByte(config, byte, now_ms, effects);
+                self.handlePickerByte(config, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
             } else if (self.ui.session_details) {
                 self.handleSessionDetailsByte(config, byte, effects);
             } else if (self.ui.renaming) {
-                try self.handleRenameByte(config, byte, effects);
+                self.handleRenameByte(config, byte, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
             } else if (self.ui.scrolling) {
                 try self.handleCopyModeByte(config, byte, effects);
-            } else if (try self.handleRepeatByte(config, byte, now_ms, effects)) {
+            } else if (self.handleRepeatByte(config, byte, now_ms, effects) catch |err| consumed: {
+                try self.reportInteractiveFailure(err, now_ms, effects);
+                break :consumed true;
+            }) {
                 // Consumed by an active repeat table.
             } else if (!self.ui.prefix_pending) {
                 if (byte == config.prefix) {
@@ -2379,7 +2414,7 @@ pub const Server = struct {
                 }
             } else {
                 self.ui.prefix_pending = false;
-                try self.handlePrefixCommand(context, byte, now_ms, effects);
+                self.handlePrefixCommand(context, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
                 if (self.shouldStop() or !self.attachment.attached()) break;
             }
         }
@@ -2414,8 +2449,8 @@ pub const Server = struct {
                 .windows => |*windows| {
                     windows.refresh(session);
                     if (windows.selectedId()) |id| {
-                        try session.selectWindow(id);
                         self.ui.closePicker();
+                        try session.selectWindow(id);
                         effects.layout_changed = true;
                     }
                 },
@@ -2429,15 +2464,14 @@ pub const Server = struct {
                 .layouts => |index| {
                     if (session.active().paneCount() < 2) return;
                     const bounds = self.paneBoundsAt(self.size, null);
+                    self.ui.closePicker();
                     session.applyLayout(layout.Preset.all[index], bounds) catch |err| switch (err) {
                         error.TerminalTooSmall => {
-                            self.ui.closePicker();
-                            self.pasteNotice("Layout does not fit this terminal", now_ms, effects);
+                            self.showNotice("Layout does not fit this terminal", now_ms, effects);
                             return;
                         },
                         else => return err,
                     };
-                    self.ui.closePicker();
                     effects.layout_changed = true;
                 },
             }
@@ -2464,8 +2498,9 @@ pub const Server = struct {
     fn handleRenameByte(self: *Server, config: *const config_mod.Config, byte: u8, effects: *InputEffects) !void {
         const ui = &self.ui;
         if (config.matches(.rename_accept, byte)) {
-            try setWindowName(&self.session, ui.rename_buffer[0..ui.rename_length]);
+            // Dismiss the modal so a rejected commit's notice can be shown.
             ui.renaming = false;
+            try setWindowName(&self.session, ui.rename_buffer[0..ui.rename_length]);
             // A checkpoint records window names as mux metadata.
             effects.layout_changed = true;
         } else if (config.matches(.rename_cancel, byte)) {
@@ -2504,7 +2539,7 @@ pub const Server = struct {
                 ui.copy_search_len += 1;
                 try updateCopySearch(ui, handle);
             }
-            if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
+            if (ui.scroll_offset != previous_offset) try self.recordClientEvent(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
             effects.redraw = true;
             return;
         }
@@ -2635,7 +2670,7 @@ pub const Server = struct {
                 handle.clearSelection();
             }
         }
-        if (ui.scroll_offset != previous_offset) try session.record(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
+        if (ui.scroll_offset != previous_offset) try self.recordClientEvent(.pane_scrolled, .{ .window = session.active_window, .pane = window.focused_pane }, .{ .scroll_offset = ui.scroll_offset });
         effects.redraw = true;
     }
 
@@ -2811,6 +2846,7 @@ pub const Server = struct {
             var name: [32]u8 = undefined;
             const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
             _ = self.executeIntent(context.shell, context.command, .{ .window_create = value }) catch |err| {
+                if (err == error.JournalLimitReached) return err;
                 self.diagnostics.spawn.record(err);
                 return;
             };
@@ -2872,6 +2908,7 @@ pub const Server = struct {
             const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
             _ = self.executeIntent(context.shell, context.command, .{ .split = .{ .direction = direction } }) catch |err| switch (err) {
                 error.ControlFailed => return,
+                error.JournalLimitReached => return err,
                 else => {
                     self.diagnostics.spawn.record(err);
                     return;
@@ -2947,6 +2984,7 @@ pub const Server = struct {
 
     fn splitPaneWithLaunch(self: *Server, window_id: u16, split_source: layout.PaneId, direction: layout.SplitDirection, launch: SplitLaunch, cwd: ?[*:0]const u8) !layout.PaneId {
         const session = &self.session;
+        try session.journal.checkAppendAllowed(false);
         const window = &session.windows[window_id].?;
         const focus = window.focused_pane orelse return error.PaneNotFound;
         var candidate = try window.tree.cloneLive(session.allocator);
@@ -3044,6 +3082,7 @@ pub const Server = struct {
 };
 
 fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[*:0]const u8, size: attachment.Size, name: []const u8, session_id: ?[*:0]const u8) !session_mod.WindowId {
+    try session.journal.checkAppendAllowed(false);
     const id = try session.availableWindow();
     var window = window_mod.Window.init(session.allocator, name);
     errdefer window.deinit();
@@ -4102,6 +4141,54 @@ fn testInputServer(shell: [*:0]const u8) !Server {
     try server.session.selectWindow(window_id);
     try server.relayout();
     return server;
+}
+
+test "ordinary input pressure rejects a whole run and still handles subsequent commands" {
+    var server = try Server.init(std.testing.allocator, .{
+        .input_fd = 0,
+        .output_fd = 1,
+        .resize_fd = 0,
+        .size = .{ .columns = 80, .rows = 24 },
+    });
+    defer server.deinit();
+    _ = try server.session.createWindow("main");
+    const pane = server.session.active().panes.getPtr(0).?;
+    const accepted = &@as([window_mod.Pane.max_input_bytes - 1]u8, @splat('x'));
+    try pane.queueInput(accepted);
+    const sequence = server.session.journal.next_sequence;
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, &.{ 'a', 'b', config.prefix, config.binding(.session_details).keys[0] }, &effects);
+    try std.testing.expectEqualStrings(accepted, pane.pending_input.items);
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
+    try std.testing.expect(server.ui.session_details);
+    try std.testing.expect(effects.redraw);
+    try std.testing.expectEqualStrings("Pane input queue full; input discarded", server.ui.notification_buffer[0..server.ui.notification_len]);
+
+    try server.handleInput(&context, "qz", &effects);
+    try std.testing.expectEqual(@as(u8, 'z'), pane.pending_input.items[accepted.len]);
+    try std.testing.expectEqual(sequence + 1, server.session.journal.next_sequence);
+}
+
+test "interactive input and rename are rejected without publication at journal capacity" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    server.session.journal.limit_reached = true;
+    const sequence = server.session.journal.next_sequence;
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, "rejected", &effects);
+    try std.testing.expect(!server.session.active().panes.get(0).?.inputPending());
+    try std.testing.expect(effects.redraw);
+    try std.testing.expect(std.mem.startsWith(u8, server.ui.notification_buffer[0..server.ui.notification_len], "Session history full"));
+
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.rename_window).keys[0], 'x', config.binding(.rename_accept).keys[0] }, &effects);
+    try std.testing.expect(!server.ui.renaming);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expectEqualStrings("main", server.session.active().nameSlice());
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
 }
 
 test "linewise visual selection moves its endpoint to the line end" {
