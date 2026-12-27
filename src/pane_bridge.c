@@ -34,6 +34,8 @@ struct YamPane {
   int start_gate;
   pid_t child;
   GhosttyTerminal terminal;
+  YamPaneReplySink reply_sink;
+  void *reply_context;
   uint16_t columns;
   uint16_t rows;
   uint16_t cell_width;
@@ -133,29 +135,17 @@ ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length) {
   }
 }
 
-static ssize_t write_all(int fd, const uint8_t *bytes, size_t length) {
-  size_t offset = 0;
-  while (offset < length) {
-    const ssize_t written = write(fd, bytes + offset, length - offset);
-    if (written > 0) {
-      offset += (size_t)written;
-      continue;
-    }
-    if (written < 0 && errno == EINTR)
-      continue;
-    if (offset != 0)
-      return (ssize_t)offset;
-    return -1;
-  }
-  return (ssize_t)offset;
+void yam_pane_set_reply_sink(YamPane *pane, YamPaneReplySink sink, void *context) {
+  pane->reply_sink = sink;
+  pane->reply_context = context;
 }
 
 static void terminal_write_pty(GhosttyTerminal terminal, void *userdata,
                                const uint8_t *bytes, size_t length) {
   (void)terminal;
   YamPane *pane = userdata;
-  if (pane && pane->pty_master >= 0)
-    (void)write_all(pane->pty_master, bytes, length);
+  if (pane && pane->pty_master >= 0 && pane->reply_sink)
+    pane->reply_sink(pane->reply_context, bytes, length);
 }
 
 static void terminal_render_hold(GhosttyTerminal terminal, void *userdata,
@@ -767,18 +757,7 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows,
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
   if (!pane || pane->pty_master < 0 || (!bytes && length != 0))
     return -1;
-  for (;;) {
-    const ssize_t written = write(pane->pty_master, bytes, length);
-    if (written >= 0)
-      return written;
-    if (errno == EINTR)
-      continue;
-    // A nonblocking PTY is temporarily full. The Zig runtime retains the
-    // unwritten suffix and retries it when poll reports POLLOUT.
-    if (errno == EAGAIN || errno == EWOULDBLOCK)
-      return 0;
-    return -1;
-  }
+  return yam_fd_write_nonblocking(pane->pty_master, bytes, length);
 }
 
 ssize_t yam_pane_drain(YamPane *pane) {

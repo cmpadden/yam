@@ -1,5 +1,6 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const transport = @import("transport.zig");
 
 const c = @import("c");
 
@@ -33,18 +34,26 @@ pub const Queue = struct {
         try self.bytes.appendSlice(allocator, value);
     }
 
+    pub const Sink = union(enum) { terminal: c_int, socket: *transport.Connection };
+
     /// Returns false when the file descriptor would block. A true result means
     /// all currently queued bytes were accepted by the kernel.
-    pub fn flush(self: *Queue, allocator: std.mem.Allocator, fd: c_int) !bool {
+    pub fn flush(self: *Queue, sink: Sink) !bool {
         while (self.start < self.bytes.items.len) {
-            const written = c.yam_fd_write_nonblocking(fd, self.bytes.items[self.start..].ptr, self.pending());
-            if (written < 0) return error.OutputWriteFailed;
+            const bytes = self.bytes.items[self.start..];
+            const written: usize = switch (sink) {
+                .terminal => |fd| written: {
+                    const count = c.yam_fd_write_nonblocking(fd, bytes.ptr, bytes.len);
+                    if (count < 0) return error.OutputWriteFailed;
+                    break :written @intCast(count);
+                },
+                .socket => |connection| try connection.write(bytes),
+            };
             if (written == 0) return false;
-            self.start += @intCast(written);
+            self.start += written;
         }
         self.bytes.clearRetainingCapacity();
         self.start = 0;
-        _ = allocator;
         return true;
     }
 };

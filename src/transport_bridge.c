@@ -784,7 +784,12 @@ long yam_connection_write(YamConnection *connection, const void *bytes,
   if (!connection || (!bytes && length != 0))
     return -1;
   for (;;) {
-    const ssize_t count = write(connection->fd, bytes, (size_t)length);
+#ifdef MSG_NOSIGNAL
+    const ssize_t count = send(connection->fd, bytes, (size_t)length, MSG_NOSIGNAL);
+#else
+    // On Darwin the socket already has SO_NOSIGPIPE.
+    const ssize_t count = send(connection->fd, bytes, (size_t)length, 0);
+#endif
     if (count >= 0)
       return count;
     if (errno == EINTR)

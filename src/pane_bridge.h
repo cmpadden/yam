@@ -47,6 +47,10 @@ YamPane *yam_pane_create(const char *shell, const char *command,
 bool yam_pane_start(YamPane *pane, bool launch);
 void yam_pane_close_pty(YamPane *pane);
 
+/// Synchronous callback: the reply bytes are borrowed only during the call.
+typedef void (*YamPaneReplySink)(void *context, const uint8_t *bytes, size_t length);
+void yam_pane_set_reply_sink(YamPane *pane, YamPaneReplySink sink, void *context);
+
 /// Terminate the pane's process group, reap it, and release PTY/VT resources.
 void yam_pane_destroy(YamPane *pane);
 

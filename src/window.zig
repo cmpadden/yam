@@ -32,10 +32,6 @@ pub const Pane = struct {
     last_compression_activity: u64 = 0,
     last_activity_ms: u64 = 0,
     compression_complete: bool = false,
-    /// Bytes accepted from outer-terminal input but not yet accepted by this
-    /// nonblocking PTY. Keeping this ordered queue makes EAGAIN lossless.
-    pending_input: std.ArrayListUnmanaged(u8) = .empty,
-    input_start: usize = 0,
     applied_size: ?Size = null,
     open: bool = false,
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
@@ -52,7 +48,6 @@ pub const Pane = struct {
     pub fn deinit(self: *Pane) void {
         if (self.handle) |*handle| handle.deinit();
         if (self.render_frame) |*render_frame| render_frame.deinit();
-        self.pending_input.deinit(std.heap.c_allocator);
         self.* = .{};
     }
 
@@ -124,54 +119,23 @@ pub const Pane = struct {
         return &self.render_frame.?;
     }
 
-    pub const max_input_bytes = 64 * 1024;
+    pub const max_input_bytes = pane_bridge.InputQueue.max_bytes;
 
-    pub fn prepareInput(self: *Pane, length: usize) !void {
+    pub fn prepareInput(self: *Pane, length: usize) !*pane_bridge.InputQueue {
         if (self.run) |run| if (run.exit != null or run.output != .open) return error.RunInputClosed;
         // A reaped shell can remain in the durable layout at journal capacity.
-        if (self.handle) |handle| if (handle.fd() < 0) return error.RunInputClosed;
-        const pending = self.pending_input.items.len - self.input_start;
-        if (length > max_input_bytes -| pending) return error.PaneInputBackpressure;
-        if (self.input_start != 0) {
-            std.mem.copyForwards(u8, self.pending_input.items[0..pending], self.pending_input.items[self.input_start..]);
-            self.pending_input.items.len = pending;
-            self.input_start = 0;
-        }
-        if (self.pending_input.capacity < pending + length) try self.pending_input.ensureTotalCapacityPrecise(std.heap.c_allocator, pending + length);
+        const handle = self.handle orelse return error.RunInputClosed;
+        if (handle.fd() < 0) return error.RunInputClosed;
+        try handle.input.prepare(length);
+        return handle.input;
     }
 
     pub fn queueInput(self: *Pane, bytes: []const u8) !void {
-        try self.prepareInput(bytes.len);
-        self.pending_input.appendSliceAssumeCapacity(bytes);
-    }
-
-    pub fn flushInput(self: *Pane) !bool {
-        const handle = self.handle orelse return true;
-        const remaining = self.pending_input.items[self.input_start..];
-        if (remaining.len == 0) return true;
-        const written = try handle.write(remaining);
-        self.input_start += written;
-        if (self.input_start == self.pending_input.items.len) {
-            self.pending_input.clearRetainingCapacity();
-            self.input_start = 0;
-            return true;
-        }
-        if (self.input_start >= 4096) {
-            const count = self.pending_input.items.len - self.input_start;
-            std.mem.copyForwards(u8, self.pending_input.items[0..count], self.pending_input.items[self.input_start..]);
-            self.pending_input.items.len = count;
-            self.input_start = 0;
-        }
-        return false;
+        (try self.prepareInput(bytes.len)).appendPrepared(bytes);
     }
 
     pub fn inputPending(self: *const Pane) bool {
-        return self.input_start < self.pending_input.items.len;
-    }
-
-    pub fn discardInput(self: *Pane) void {
-        self.pending_input.clearRetainingCapacity();
-        self.input_start = 0;
+        return if (self.handle) |handle| handle.input.pending().len != 0 else false;
     }
 };
 
@@ -196,17 +160,6 @@ test "a synchronized output deadline is consumed once until the mode is reset" {
     c.ghostty_terminal_vt_write(term, enable.ptr, enable.len);
     pane.updateRenderHold(deadline + 3);
     try std.testing.expectEqual(deadline + 3 + render_hold_timeout_ms, pane.renderHoldDeadline().?);
-}
-
-test "pane input queues have a hard bound and preserve accepted byte order" {
-    var pane: Pane = .{};
-    defer pane.deinit();
-    try pane.queueInput(&@as([Pane.max_input_bytes]u8, @splat('x')));
-    try std.testing.expectError(error.PaneInputBackpressure, pane.queueInput("y"));
-    try std.testing.expectEqual(@as(usize, Pane.max_input_bytes), pane.pending_input.items.len);
-    pane.input_start = Pane.max_input_bytes - 1;
-    try pane.queueInput("y");
-    try std.testing.expectEqualStrings("xy", pane.pending_input.items);
 }
 
 pub const NameMax = 64;

@@ -150,31 +150,31 @@ pub const ControlResult = extern struct {
     pane_id: u32,
 };
 
-fn appendHeader(header: Header, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+fn headerBytes(header: Header) [Header.bytes_len]u8 {
     var bytes: [Header.bytes_len]u8 = undefined;
     bytes[0] = @backingInt(header.tag);
     bytes[1] = header.reserved;
     std.mem.writeInt(u32, bytes[2..6], header.length_le, .little);
-    try destination.appendSlice(allocator, &bytes);
+    return bytes;
 }
 
 pub fn encodeFixed(comptime T: type, tag: Tag, value: T, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-    const header = try Header.init(tag, @sizeOf(T));
-    try appendHeader(header, destination, allocator);
-    try destination.appendSlice(allocator, std.mem.asBytes(&value));
+    try encodeBytes(tag, std.mem.asBytes(&value), destination, allocator);
 }
 
 pub fn encodeBytes(tag: Tag, bytes: []const u8, destination: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-    const header = try Header.init(tag, bytes.len);
-    try appendHeader(header, destination, allocator);
-    try destination.appendSlice(allocator, bytes);
+    const header = headerBytes(try Header.init(tag, bytes.len));
+    // Neither envelope nor payload is published until both fit.
+    try destination.ensureUnusedCapacity(allocator, header.len + bytes.len);
+    destination.appendSliceAssumeCapacity(&header);
+    destination.appendSliceAssumeCapacity(bytes);
 }
 
 pub const Decoded = struct { tag: Tag, payload: []const u8 };
 
-/// Removes and returns one complete envelope from `source`; an incomplete
-/// header/payload is retained for the next nonblocking read.
-pub fn decode(source: *std.ArrayListUnmanaged(u8)) !?Decoded {
+/// Peeks at one complete envelope. The payload remains borrowed until the
+/// caller consumes the message or modifies the buffer.
+pub fn decode(source: *const std.ArrayListUnmanaged(u8)) !?Decoded {
     if (source.items.len < Header.bytes_len) return null;
     const header = Header{
         .tag = std.enums.fromInt(Tag, source.items[0]) orelse return error.InvalidMessage,
@@ -193,6 +193,20 @@ pub fn consume(source: *std.ArrayListUnmanaged(u8), message: Decoded) void {
     const count = Header.bytes_len + message.payload.len;
     std.mem.copyForwards(u8, source.items[0 .. source.items.len - count], source.items[count..]);
     source.items.len -= count;
+}
+
+test "failed frame encoding leaves existing bytes intact" {
+    var storage: [Header.bytes_len + 1]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const allocator = fixed.allocator();
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try bytes.ensureTotalCapacityPrecise(allocator, storage.len);
+    bytes.appendAssumeCapacity('x');
+    try std.testing.expectError(error.OutOfMemory, encodeBytes(.input, "payload", &bytes, allocator));
+    try std.testing.expectEqualStrings("x", bytes.items);
+    try std.testing.expectError(error.OutOfMemory, encodeFixed(Attach, .attach, Attach.init(80, 24), &bytes, allocator));
+    try std.testing.expectEqualStrings("x", bytes.items);
 }
 
 test "control request and result are fixed, versioned envelopes" {
@@ -235,7 +249,7 @@ test "protocol rejects oversized, reserved, and unknown envelopes" {
     defer bytes.deinit(std.testing.allocator);
     try std.testing.expectError(error.MessageTooLarge, encodeBytes(.input, &@as([max_payload_bytes + 1]u8, @splat(0)), &bytes, std.testing.allocator));
     const invalid = Header{ .tag = .ping, .reserved = 1, .length_le = 0 };
-    try appendHeader(invalid, &bytes, std.testing.allocator);
+    try bytes.appendSlice(std.testing.allocator, &headerBytes(invalid));
     try std.testing.expectError(error.InvalidMessage, decode(&bytes));
     bytes.clearRetainingCapacity();
     try bytes.appendSlice(std.testing.allocator, &.{ 255, 0, 0, 0, 0, 0 });
