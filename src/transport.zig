@@ -17,17 +17,22 @@ pub fn removeStaleSocket(path: [*:0]const u8) !void {
 /// is insufficient: the daemon must accept an empty `.ping` and return an
 /// empty `.accepted` frame before the bounded deadline.
 pub fn reachable(path: [*:0]const u8) bool {
-    var connection = Connection.connect(path) catch return false;
+    const deadline = monotonicMilliseconds() + 250;
+    var connection = Connection.connectNonblocking(path) catch return false;
     defer connection.deinit();
     if (!connection.isSameUser()) return false;
     var ping: std.ArrayListUnmanaged(u8) = .empty;
     defer ping.deinit(std.heap.c_allocator);
     protocol.encodeBytes(.ping, "", &ping, std.heap.c_allocator) catch return false;
-    if ((connection.write(ping.items) catch return false) != ping.items.len) return false;
+    var sent: usize = 0;
+    while (sent < ping.items.len) {
+        waitReady(connection.fd(), c.POLLOUT, deadline) catch return false;
+        sent += connection.write(ping.items[sent..]) catch return false;
+    }
 
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
-    const message = connection.waitFrame(&received, std.heap.c_allocator, monotonicMilliseconds() + 250) catch return false;
+    const message = connection.waitFrame(&received, std.heap.c_allocator, deadline) catch return false;
     return message.tag == .accepted and message.payload.len == 0;
 }
 
@@ -267,6 +272,43 @@ test "a full Unix listen queue is retryable for a nonblocking control client" {
         };
     }
     return error.TestListenQueueDidNotFill;
+}
+
+test "reachable decodes fragmented replies and bounds a stalled peer" {
+    const id = try SessionId.generate();
+    var path_buffer: [96]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/yam-probe-{s}.sock", .{id.slice()}, 0);
+    var listener = try Listener.create(path.ptr);
+    defer listener.deinit();
+    const Peer = struct {
+        fn run(server: *Listener, reply: bool) void {
+            waitReady(server.fd(), c.POLLIN, monotonicMilliseconds() + 1000) catch return;
+            var peer = server.accept() orelse return;
+            defer peer.deinit();
+            if (!reply) {
+                _ = c.usleep(400_000);
+                return;
+            }
+            var frame: std.ArrayListUnmanaged(u8) = .empty;
+            defer frame.deinit(std.heap.c_allocator);
+            protocol.encodeBytes(.accepted, "", &frame, std.heap.c_allocator) catch return;
+            for (frame.items) |*byte| {
+                _ = peer.write(byte[0..1]) catch return;
+                _ = c.usleep(10_000);
+            }
+        }
+    };
+    const first = try std.Thread.spawn(.{}, Peer.run, .{ &listener, true });
+    const ok = reachable(path.ptr);
+    first.join();
+    try std.testing.expect(ok);
+    const second = try std.Thread.spawn(.{}, Peer.run, .{ &listener, false });
+    const start = monotonicMilliseconds();
+    const stalled = reachable(path.ptr);
+    const elapsed = monotonicMilliseconds() - start;
+    second.join();
+    try std.testing.expect(!stalled);
+    try std.testing.expect(elapsed < 350);
 }
 
 test "runtime root resolves beneath an owner-specific yam directory" {
