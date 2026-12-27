@@ -248,7 +248,7 @@ pub const Address = struct {
 pub const Handle = struct {
     raw: *c.YamPane,
     render_cache: snapshot_mod.RenderCache,
-    live_ref: ?LiveRef,
+    live_ref: LiveRef,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
         return spawnInSession(shell, null, null, columns, rows, null);
@@ -264,8 +264,8 @@ pub const Handle = struct {
     };
 
     pub fn spawnWith(launch: Launch, cwd: ?[*:0]const u8, columns: u16, rows: u16, session_id: ?[*:0]const u8) !Handle {
-        const live_ref = if (session_id != null) try LiveRef.generate() else null;
-        const ref_ptr: ?[*:0]const u8 = if (live_ref) |*ref| &ref.bytes else null;
+        const live_ref = try LiveRef.generate();
+        const ref_ptr: ?[*:0]const u8 = if (session_id != null) &live_ref.bytes else null;
         const raw = switch (launch) {
             .shell => |shell| c.yam_pane_create(shell.path, shell.command, cwd, columns, rows, session_id, ref_ptr, null),
             .argv => |argv| c.yam_pane_create(null, null, cwd, columns, rows, session_id, ref_ptr, @ptrCast(argv.ptr)),
@@ -916,7 +916,7 @@ test "pane child receives its yam session ID and live reference" {
     for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
     try std.testing.expect(std.mem.indexOf(u8, text.items, "<" ++ session_id ++ ">") != null);
     var expected: [LiveRef.Uuid.length + 2]u8 = undefined;
-    const tag = try std.fmt.bufPrint(&expected, "<{s}>", .{&handle.live_ref.?.bytes});
+    const tag = try std.fmt.bufPrint(&expected, "<{s}>", .{&handle.live_ref.bytes});
     try std.testing.expect(std.mem.indexOf(u8, text.items, tag) != null);
 }
 
