@@ -103,7 +103,8 @@ fn benchmarkControlLatency() !void {
     try deleteDaemon(&value);
     thread.join();
     value.deinit();
-    std.debug.print("\n| End-to-end control latency (100 sequential requests) | p50 ns | p95 ns |\n| --- | ---: | ---: |\n", .{});
+    // Keep these out of the ns/op + ops/s table parsed by compare-benchmarks.py.
+    std.debug.print("\nEnd-to-end control latency (100 sequential requests):\n", .{});
     reportPercentiles("send-keys (journal, no checkpoint)", &send_times);
     reportPercentiles("window rename (journal and checkpoint)", &rename_times);
 }
@@ -111,7 +112,7 @@ fn benchmarkControlLatency() !void {
 fn reportPercentiles(name: []const u8, times: []u64) void {
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     // Nearest-rank percentiles, with one-based ranks.
-    std.debug.print("| {s} | {d} | {d} |\n", .{ name, times[(times.len * 50 + 99) / 100 - 1], times[(times.len * 95 + 99) / 100 - 1] });
+    std.debug.print("- {s}: p50 {d} ns, p95 {d} ns\n", .{ name, times[(times.len * 50 + 99) / 100 - 1], times[(times.len * 95 + 99) / 100 - 1] });
 }
 
 fn benchmarkProtocol() !void {
