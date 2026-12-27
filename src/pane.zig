@@ -245,10 +245,86 @@ pub const Address = struct {
     pane_ref: []const u8,
 };
 
+/// One ordered stream of user input and terminal replies for a live PTY.
+/// The PTY, not layout/pane storage, owns the stable callback context.
+pub const InputQueue = struct {
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    start: usize = 0,
+    reply_error: ?anyerror = null,
+
+    pub const max_bytes = 64 * 1024;
+    const allocator = std.heap.c_allocator;
+
+    pub fn pending(self: *const InputQueue) []const u8 {
+        return self.bytes.items[self.start..];
+    }
+
+    pub fn prepare(self: *InputQueue, length: usize) !void {
+        const unread = self.pending();
+        if (length > max_bytes - unread.len) return error.PaneInputBackpressure;
+        if (self.start != 0) {
+            std.mem.copyForwards(u8, self.bytes.items[0..unread.len], unread);
+            self.bytes.items.len = unread.len;
+            self.start = 0;
+        }
+        const required = unread.len + length;
+        if (self.bytes.capacity < required) {
+            const capacity = @min(max_bytes, @max(required, 2 * self.bytes.capacity));
+            try self.bytes.ensureTotalCapacityPrecise(allocator, capacity);
+        }
+    }
+
+    pub fn appendPrepared(self: *InputQueue, bytes: []const u8) void {
+        self.bytes.appendSliceAssumeCapacity(bytes);
+    }
+
+    pub fn discard(self: *InputQueue) void {
+        self.bytes.clearRetainingCapacity();
+        self.start = 0;
+    }
+
+    fn onReply(context: ?*anyopaque, bytes: [*c]const u8, length: usize) callconv(.c) void {
+        if (length == 0) return;
+        const self: *InputQueue = @ptrCast(@alignCast(context.?));
+        self.prepare(length) catch |err| {
+            self.reply_error = err;
+            return;
+        };
+        self.appendPrepared(bytes[0..length]);
+    }
+};
+
+test "Ghostty replies share the bounded FIFO with pane input" {
+    const handle = try Handle.spawn("/bin/sh", 80, 24);
+    var owned = handle;
+    defer owned.deinit();
+    const queue = handle.input;
+    try queue.prepare(3);
+    queue.appendPrepared("one");
+    const query = "\x1b[5n";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), query.ptr, query.len);
+    try queue.prepare(3);
+    queue.appendPrepared("two");
+    try std.testing.expectEqualStrings("one\x1b[0ntwo", queue.pending());
+
+    const padding = &@as([InputQueue.max_bytes - 10]u8, @splat('x'));
+    try queue.prepare(padding.len);
+    queue.appendPrepared(padding);
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), query.ptr, query.len);
+    try std.testing.expectEqual(error.PaneInputBackpressure, handle.takeReplyError().?);
+    try std.testing.expect(handle.takeReplyError() == null);
+    try std.testing.expectEqual(InputQueue.max_bytes, queue.pending().len);
+    try std.testing.expectEqualSlices(u8, padding, queue.pending()[10..]);
+    queue.start = InputQueue.max_bytes - 2;
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), query.ptr, query.len);
+    try std.testing.expectEqualStrings("xx\x1b[0n", queue.pending());
+}
+
 pub const Handle = struct {
     raw: *c.YamPane,
     render_cache: snapshot_mod.RenderCache,
     live_ref: LiveRef,
+    input: *InputQueue,
 
     pub fn spawn(shell: [*:0]const u8, columns: u16, rows: u16) !Handle {
         return spawnInSession(shell, null, null, columns, rows, null);
@@ -271,8 +347,12 @@ pub const Handle = struct {
             .argv => |argv| c.yam_pane_create(null, null, cwd, columns, rows, session_id, ref_ptr, @ptrCast(argv.ptr)),
         } orelse return error.SpawnFailed;
         errdefer c.yam_pane_destroy(raw);
+        const input = try InputQueue.allocator.create(InputQueue);
+        errdefer InputQueue.allocator.destroy(input);
+        input.* = .{};
         const cache = try snapshot_mod.RenderCache.init();
-        return .{ .raw = raw, .render_cache = cache, .live_ref = live_ref };
+        c.yam_pane_set_reply_sink(raw, InputQueue.onReply, input);
+        return .{ .raw = raw, .render_cache = cache, .live_ref = live_ref, .input = input };
     }
 
     pub fn start(self: Handle) !void {
@@ -285,11 +365,14 @@ pub const Handle = struct {
 
     pub fn closePty(self: Handle) void {
         c.yam_pane_close_pty(self.raw);
+        self.input.discard();
     }
 
     pub fn deinit(self: *Handle) void {
         self.render_cache.deinit();
         c.yam_pane_destroy(self.raw);
+        self.input.bytes.deinit(InputQueue.allocator);
+        InputQueue.allocator.destroy(self.input);
         self.* = undefined;
     }
 
@@ -682,6 +765,21 @@ pub const Handle = struct {
         const result = c.yam_pane_write(self.raw, bytes.ptr, bytes.len);
         if (result < 0) return error.WriteFailed;
         return @intCast(result);
+    }
+
+    pub fn flushInput(self: Handle) !bool {
+        const unread = self.input.pending();
+        if (unread.len == 0) return true;
+        self.input.start += try self.write(unread);
+        if (self.input.pending().len != 0) return false;
+        self.input.discard();
+        return true;
+    }
+
+    pub fn takeReplyError(self: Handle) ?anyerror {
+        const err = self.input.reply_error;
+        self.input.reply_error = null;
+        return err;
     }
 
     /// Drain a single available chunk into libghostty. `would_block` means the

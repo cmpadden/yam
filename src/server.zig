@@ -26,7 +26,6 @@ const render_interval_ms: u64 = 8;
 const snapshot_notice_timeout_ms: u64 = 2_000;
 const repeat_time_ms: u64 = 500;
 const kitty_output = @import("kitty_output.zig");
-const max_buffered_frame_bytes = protocol.Header.bytes_len + protocol.max_payload_bytes;
 const max_pane_labels = pane_label.keys.len;
 
 pub const PollTarget = struct { window: session_mod.WindowId, pane: layout.PaneId };
@@ -597,18 +596,9 @@ pub const Server = struct {
     /// promotes its socket only after validation. `false` means more bytes are
     /// needed; every error closes the candidate and leaves the session intact.
     pub fn advanceHandshake(self: *Server) !bool {
-        const pending = &(self.pending_attachment orelse return error.NoPendingHandshake);
-        _ = pending.connection.readInto(&pending.received, self.allocator) catch |err| {
-            self.abortPendingHandshake();
-            return err;
-        };
-        if (pending.received.items.len > max_buffered_frame_bytes) {
-            reject(&pending.connection, self.allocator);
-            self.abortPendingHandshake();
-            return error.MessageTooLarge;
-        }
-        const message = protocol.decode(&pending.received) catch |err| {
-            reject(&pending.connection, self.allocator);
+        const pending = if (self.pending_attachment) |*value| value else return error.NoPendingHandshake;
+        const message = pending.connection.nextFrame(&pending.received, self.allocator) catch |err| {
+            if (err == error.InvalidMessage) reject(&pending.connection, self.allocator);
             self.abortPendingHandshake();
             return err;
         } orelse return false;
@@ -621,11 +611,11 @@ pub const Server = struct {
             return error.InvalidAttach;
         }
         if (message.tag == .ping and message.payload.len == 0) {
+            defer owned.connection.deinit();
             var reply: std.ArrayListUnmanaged(u8) = .empty;
             defer reply.deinit(self.allocator);
             try protocol.encodeBytes(.accepted, "", &reply, self.allocator);
             _ = try owned.connection.write(reply.items);
-            owned.connection.deinit();
             return false;
         }
         if (message.tag == .ping) {
@@ -673,6 +663,8 @@ pub const Server = struct {
             return false;
         }
         try self.attachHandshake(owned.connection, message);
+        protocol.consume(&owned.received, message);
+        std.mem.swap(std.ArrayListUnmanaged(u8), &owned.received, &self.active_received);
         return true;
     }
 
@@ -717,8 +709,7 @@ pub const Server = struct {
     /// becoming live session attachments.
     pub fn readAttach(self: *Server, connection: *transport.Connection, buffered: *std.ArrayListUnmanaged(u8)) !bool {
         _ = self;
-        _ = try connection.readInto(buffered, std.heap.c_allocator);
-        const message = try protocol.decode(buffered) orelse return false;
+        const message = try connection.nextFrame(buffered, std.heap.c_allocator) orelse return false;
         defer protocol.consume(buffered, message);
         if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) return error.InvalidAttach;
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
@@ -730,20 +721,10 @@ pub const Server = struct {
     /// Raw `.input` payloads are returned to the caller because mux prefix/UI
     /// dispatch remains part of the ongoing server-loop migration.
     pub fn advanceSocket(self: *Server) !?[]const u8 {
-        const client = &(self.socket_client orelse return error.NoSocketClient);
-        _ = client.readInto(&self.active_received, self.allocator) catch {
-            // A client crash, EOF, or protocol transport failure is a detach,
-            // never a reason to tear down the daemon-owned session/PTYs.
-            try self.detach();
-            return null;
-        };
-        if (self.active_received.items.len > max_buffered_frame_bytes) {
-            try self.detach();
-            return null;
-        }
-        const message = protocol.decode(&self.active_received) catch {
-            // Do not retain an active connection after malformed framing. A
-            // later same-UID client can attach to the unaffected session.
+        const client = if (self.socket_client) |*value| value else return error.NoSocketClient;
+        const message = client.nextFrame(&self.active_received, self.allocator) catch {
+            // A client crash, EOF, or malformed frame detaches the client,
+            // never the daemon-owned session/PTYs.
             try self.detach();
             return null;
         } orelse return null;
@@ -1111,6 +1092,7 @@ pub const Server = struct {
     /// is event-driven; this is a ceiling under sustained PTY input, not an
     /// idle redraw timer.
     pub fn pollTimeout(self: *const Server) c_int {
+        if (self.activeFrameReady()) return 0;
         const now_ms = monotonicMilliseconds();
         var timeout_ms: u64 = if (self.presentation.output.pending() != 0 or !self.presentation.frame_dirty) 25 else render_interval_ms -| (now_ms -| self.last_render_ms);
         if (self.ui.snapshot_notice_until_ms) |until_ms| timeout_ms = @min(timeout_ms, until_ms -| now_ms);
@@ -1126,6 +1108,12 @@ pub const Server = struct {
             }
         }
         return @intCast(timeout_ms);
+    }
+
+    fn activeFrameReady(self: *const Server) bool {
+        if (self.socket_client == null) return false;
+        // Malformed buffered headers are also work: reject them promptly.
+        return (protocol.decode(&self.active_received) catch return true) != null;
     }
 
     pub fn expireRenderHolds(self: *Server, now_ms: u64) bool {
@@ -1779,7 +1767,6 @@ pub const Server = struct {
     /// active client, and every pane PTY in one poll set. This is also the
     /// daemon entry point; a null listener retains the in-process client mode.
     pub fn runWithListener(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy, listener: ?*transport.Listener, stop_requested: ?*const std.atomic.Value(bool)) !void {
-        const allocator = self.allocator;
         const config = config_mod.load();
         const context = InputContext{
             .config = &config,
@@ -1823,7 +1810,7 @@ pub const Server = struct {
             if (poll_result < 0) continue;
             if (self.lifecycle_context) |ctx| if (self.lifecycle_retry_callback) |callback| callback(ctx);
             const now_ms = monotonicMilliseconds();
-            if (poll_result == 0 and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
+            if (poll_result == 0 and !self.activeFrameReady() and self.presentation.output.pending() == 0) self.stepIdleCompression(now_ms);
             self.expireRepeat(now_ms);
             var effects = InputEffects{ .redraw = self.expireSnapshotNotice(now_ms) or self.expireNotification(now_ms) };
             if (self.expireRenderHolds(now_ms)) effects.redraw = true;
@@ -1834,11 +1821,11 @@ pub const Server = struct {
             if (self.drainPanes(now_ms)) effects.redraw = true;
 
             if (poll_set.attachment.input) |input_index| {
-                // A single kernel read can contain several frames. Continue
-                // dispatching a complete buffered suffix even after the peer
-                // has no further POLLIN readiness.
-                const input_ready = (poll_fds.items[input_index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0 or
-                    (self.socket_client != null and self.active_received.items.len != 0);
+                // One frame per turn bounds socket work under load. A
+                // complete suffix schedules a fresh nonblocking poll so
+                // listener, PTY and presentation work still get a turn.
+                const input_ready = (poll_fds.items[input_index].revents & transport.read_poll_events) != 0 or
+                    self.activeFrameReady();
                 if (input_ready) {
                     var raw_input: [4096]u8 = undefined;
                     var socket_input: ?[]const u8 = null;
@@ -1877,10 +1864,14 @@ pub const Server = struct {
             // attachment. A socket uses one combined poll entry for both.
             if (poll_set.attachment.output) |index| {
                 if (attachment_slot.value) |client| {
-                    if ((poll_fds.items[index].revents & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-                        try self.clientDisconnected(disconnect_policy == .retain_session);
-                    } else if ((poll_fds.items[index].revents & c.POLLOUT) != 0) {
-                        _ = self.presentation.output.flush(allocator, client.output_fd) catch {
+                    const events = poll_fds.items[index].revents;
+                    if ((events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+                        // For a socket, the input path owns EOF. Keep later
+                        // frames readable even when this poll reports HUP.
+                        if (self.socket_client == null) try self.clientDisconnected(disconnect_policy == .retain_session);
+                    } else if ((events & c.POLLOUT) != 0) {
+                        const sink: output_queue.Queue.Sink = if (self.socket_client) |*socket| .{ .socket = socket } else .{ .terminal = client.output_fd };
+                        _ = self.presentation.output.flush(sink) catch {
                             try self.clientDisconnected(disconnect_policy == .retain_session);
                         };
                     }
@@ -2012,7 +2003,7 @@ pub const Server = struct {
             }
         }
         if (poll_set.pending) |index| {
-            if ((poll_fds[index].revents & (c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
+            if ((poll_fds[index].revents & transport.read_poll_events) != 0) {
                 _ = self.advanceHandshake() catch |err| self.diagnostics.handshake.record(err);
             }
         }
@@ -2061,13 +2052,17 @@ pub const Server = struct {
         // stay readable and are picked up by the next poll turn.
         var drain_budget: usize = 256 * 1024;
         for (self.poll_fds.items, self.poll_targets.items) |poll_fd, maybe_target| {
-            if (poll_fd.revents == 0 or drain_budget == 0) continue;
+            if (poll_fd.revents == 0) continue;
             const target: PollTarget = maybe_target orelse continue;
             const window = &(self.session.windows[target.window] orelse continue);
             const pane = window.panes.getPtr(target.pane) orelse continue;
             const handle = pane.handle orelse continue;
             if (handle.fd() != poll_fd.fd) continue;
-            if ((poll_fd.revents & c.POLLOUT) != 0) _ = pane.flushInput() catch |err| self.diagnostics.pane_input.record(err);
+            if ((poll_fd.revents & c.POLLOUT) != 0) _ = handle.flushInput() catch |err| {
+                self.diagnostics.pane_input.record(err);
+                handle.input.discard();
+            };
+            if (drain_budget == 0 or (poll_fd.revents & transport.read_poll_events) == 0) continue;
             // One bounded VT write per pane per poll turn gives stdin and
             // other panes a scheduling point even while a command floods us.
             const active = target.window == self.session.active_window;
@@ -2081,7 +2076,6 @@ pub const Server = struct {
                 },
                 .eof, .failed => if (pane.run) |*execution| {
                     execution.output = if (drained == .eof) .eof else .failed;
-                    pane.discardInput();
                     pane.render_hold = .off;
                     handle.closePty();
                     if (std.meta.eql(self.paste_target, @as(?pane_mod.LiveRef, handle.live_ref))) self.paste_target = null;
@@ -2103,6 +2097,7 @@ pub const Server = struct {
                 var panes = window.panes.valueIterator();
                 while (panes.next()) |pane| {
                     const handle = pane.handle orelse continue;
+                    if (handle.takeReplyError()) |err| self.diagnostics.pane_input.record(err);
                     if (handle.takeBell()) {
                         self.ui.pending_bell = true;
                         redraw = true;
@@ -2171,7 +2166,7 @@ pub const Server = struct {
                         // the original group, never a recycled numeric PID.
                         if (execution.exit == null) {
                             execution.exit = handle.observeExit() orelse continue;
-                            pane.discardInput();
+                            handle.input.discard();
                             _ = self.invalidatePaneInput(handle);
                             effects.redraw = true;
                         }
@@ -2195,7 +2190,6 @@ pub const Server = struct {
                     // or accepting input for this pane. Only delete can use
                     // the remaining journal reserve.
                     const pane = window.panes.getPtr(target.pane).?;
-                    pane.discardInput();
                     pane.render_hold = .off;
                     pane.handle.?.closePty();
                     self.showNotice("Pane exited; session history is full, so the pane was retained", now_ms, effects);
@@ -3303,10 +3297,15 @@ fn writeFocused(session: *session_mod.Session, bytes: []const u8) !void {
     const window = session.active();
     const pane_id = window.focused_pane orelse return;
     const pane = window.panes.getPtr(pane_id) orelse return;
-    try pane.prepareInput(bytes.len);
+    const input = try pane.prepareInput(bytes.len);
     try session.record(.pane_input_accepted, .{ .window = session.active_window, .pane = pane_id }, .{ .bytes = bytes.len });
-    pane.pending_input.appendSliceAssumeCapacity(bytes);
-    _ = try pane.flushInput();
+    input.appendPrepared(bytes);
+    // A failed write cannot make progress on a later POLLOUT. Its caller
+    // reports the error; discard the undeliverable remainder here.
+    _ = pane.handle.?.flushInput() catch |err| {
+        input.discard();
+        return err;
+    };
 }
 
 fn setWindowName(session: *session_mod.Session, name: []const u8) !void {
@@ -3909,7 +3908,7 @@ test "runtime window creation failure does not publish compensating lifecycle ev
 test "failed input bookkeeping does not enqueue terminal bytes for later delivery" {
     var session = try session_mod.Session.init(std.testing.allocator);
     defer session.deinit();
-    _ = try session.createWindow("work");
+    _ = try createWindow(&session, "/bin/sh", null, .{ .columns = 80, .rows = 24 }, "work", null);
     try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
     try std.testing.expectError(error.JournalNeedsRecovery, writeFocused(&session, "must not be delivered"));
     try std.testing.expect(!session.active().panes.get(0).?.inputPending());
@@ -4097,7 +4096,10 @@ test "server promotes a complete framed socket attach" {
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
     try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(120, 40), &bytes, std.testing.allocator);
-    _ = try client.write(bytes.items);
+    try std.testing.expectEqual(@as(usize, 2), try client.write(bytes.items[0..2]));
+    try std.testing.expect(!try server.advanceHandshake());
+    try protocol.encodeBytes(.input, "coalesced", &bytes, std.testing.allocator);
+    try std.testing.expectEqual(bytes.items.len - 2, try client.write(bytes.items[2..]));
     var attached = false;
     for (0..100) |_| {
         attached = try server.advanceHandshake();
@@ -4109,6 +4111,10 @@ test "server promotes a complete framed socket attach" {
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
     const accepted = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqual(protocol.Tag.accepted, accepted.tag);
+    try std.testing.expect(server.activeFrameReady());
+    const input = (try server.advanceSocket()).?;
+    try std.testing.expectEqualStrings("coalesced", input);
+    server.consumeSocketInput(input);
 }
 
 test "socket attachment retains handshake dimensions without a TTY query" {
@@ -4172,6 +4178,47 @@ test "server dispatches framed socket resize and detach" {
         _ = try server.advanceSocket();
         if (!server.attachment.attached()) break;
     }
+    try std.testing.expect(!server.attachment.attached());
+}
+
+test "buffered socket work is immediate and survives EOF after a maximum frame" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/yam-server-max-frame-test.sock";
+    var listener = try transport.Listener.create(path);
+    defer listener.deinit();
+    var client: ?transport.Connection = try transport.Connection.connect(path);
+    defer if (client) |*value| value.deinit();
+    var server = try Server.initDetached(allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    try server.attachSocket(listener.accept() orelse return error.TestExpectedConnection, server.size);
+
+    const payload = &@as([protocol.max_payload_bytes]u8, @splat('x'));
+    try protocol.encodeBytes(.input, payload, &server.active_received, allocator);
+    server.active_received.items.len -= 1;
+    server.presentation.frame_dirty = false;
+    try std.testing.expect(!server.activeFrameReady());
+    try std.testing.expect(server.pollTimeout() > 0);
+
+    var tail: std.ArrayListUnmanaged(u8) = .empty;
+    defer tail.deinit(allocator);
+    try tail.append(allocator, 'x');
+    try protocol.encodeBytes(.input, "second", &tail, allocator);
+    try protocol.encodeBytes(.input, "third", &tail, allocator);
+    try std.testing.expectEqual(tail.items.len, try client.?.write(tail.items));
+    client.?.deinit();
+    client = null;
+
+    const first = (try server.advanceSocket()).?;
+    try std.testing.expectEqualSlices(u8, payload, first);
+    server.consumeSocketInput(first);
+    try std.testing.expectEqual(@as(c_int, 0), server.pollTimeout());
+    const second = (try server.advanceSocket()).?;
+    try std.testing.expectEqualStrings("second", second);
+    server.consumeSocketInput(second);
+    const third = (try server.advanceSocket()).?;
+    try std.testing.expectEqualStrings("third", third);
+    server.consumeSocketInput(third);
+    try std.testing.expect((try server.advanceSocket()) == null);
     try std.testing.expect(!server.attachment.attached());
 }
 
@@ -4417,6 +4464,7 @@ test "ordinary input pressure rejects a whole run and still handles subsequent c
     defer server.deinit();
     _ = try server.session.createWindow("main");
     const pane = server.session.active().panes.getPtr(0).?;
+    pane.handle = try pane_mod.Handle.spawn("/bin/sh", 80, 24);
     const accepted = &@as([window_mod.Pane.max_input_bytes - 1]u8, @splat('x'));
     try pane.queueInput(accepted);
     const sequence = server.session.journal.next_sequence;
@@ -4424,14 +4472,15 @@ test "ordinary input pressure rejects a whole run and still handles subsequent c
     const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, &.{ 'a', 'b', config.prefix, config.binding(.session_details).keys[0] }, &effects);
-    try std.testing.expectEqualStrings(accepted, pane.pending_input.items);
+    try std.testing.expectEqualStrings(accepted, pane.handle.?.input.pending());
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
     try std.testing.expect(server.ui.session_details);
     try std.testing.expect(effects.redraw);
     try std.testing.expectEqualStrings("Pane input queue full; input discarded", server.ui.notification_buffer[0..server.ui.notification_len]);
 
     try server.handleInput(&context, "qz", &effects);
-    try std.testing.expectEqual(@as(u8, 'z'), pane.pending_input.items[accepted.len]);
+    const pending = pane.handle.?.input.pending();
+    if (pending.len != 0) try std.testing.expectEqual(@as(u8, 'z'), pending[pending.len - 1]);
     try std.testing.expectEqual(sequence + 1, server.session.journal.next_sequence);
 }
 

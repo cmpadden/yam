@@ -27,11 +27,31 @@ pub fn reachable(path: [*:0]const u8) bool {
 
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
-    var poll_fd = [_]c.pollfd{.{ .fd = connection.fd(), .events = c.POLLIN, .revents = 0 }};
-    if (c.poll(&poll_fd, 1, 250) <= 0) return false;
-    _ = connection.readInto(&received, std.heap.c_allocator) catch return false;
-    const message = (protocol.decode(&received) catch return false) orelse return false;
+    const message = connection.waitFrame(&received, std.heap.c_allocator, monotonicMilliseconds() + 250) catch return false;
     return message.tag == .accepted and message.payload.len == 0;
+}
+
+pub fn monotonicMilliseconds() u64 {
+    var value: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &value) != 0) return 0;
+    return @as(u64, @intCast(value.sec)) * 1000 + @as(u64, @intCast(value.nsec)) / 1_000_000;
+}
+
+pub const read_poll_events = c.POLLIN | c.POLLHUP | c.POLLERR | c.POLLNVAL;
+
+/// Read readiness includes HUP/ERR: read the remaining stream before EOF.
+pub fn waitReady(fd: c_int, events: c_short, deadline: u64) !void {
+    var poll_fd = [_]c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+    while (true) {
+        const remaining = deadline -| monotonicMilliseconds();
+        if (remaining == 0) return error.PollTimeout;
+        const result = c.poll(&poll_fd, 1, @intCast(@min(remaining, std.math.maxInt(c_int))));
+        if (result < 0 and c.yam_errno_is_eintr()) continue;
+        if (result < 0 or (poll_fd[0].revents & c.POLLNVAL) != 0) return error.SocketPollFailed;
+        if (result == 0) return error.PollTimeout;
+        if (events == c.POLLIN or (poll_fd[0].revents & events) != 0) return;
+        return error.PeerClosed;
+    }
 }
 
 pub fn runtimeRoot(buffer: []u8) ![:0]const u8 {
@@ -205,6 +225,23 @@ pub const Connection = struct {
             .would_block => false,
             .eof => error.PeerClosed,
         };
+    }
+
+    /// Decode before reading, so EOF cannot hide a complete buffered frame.
+    /// The incomplete prefix is smaller than one maximum frame; the sole
+    /// read can add at most one chunk, including a following frame's suffix.
+    pub fn nextFrame(self: *Connection, buffered: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !?protocol.Decoded {
+        if (try protocol.decode(buffered)) |message| return message;
+        if (!try self.readInto(buffered, allocator)) return null;
+        return protocol.decode(buffered);
+    }
+
+    pub fn waitFrame(self: *Connection, buffered: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, deadline: u64) !protocol.Decoded {
+        while (true) {
+            if (try protocol.decode(buffered)) |message| return message;
+            try waitReady(self.fd(), c.POLLIN, deadline);
+            _ = try self.readInto(buffered, allocator);
+        }
     }
 
     pub fn deinit(self: *Connection) void {
