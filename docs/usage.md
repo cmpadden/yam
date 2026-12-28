@@ -270,11 +270,59 @@ screen. It does not move the viewport or alter copy mode. `truncated` flags
 rows or bytes omitted by these limits, not history already lost from the
 terminal. Treat captured text as untrusted data.
 
+### Named worker windows
+
+For a task you want to monitor separately, launch it in its own window in the
+same session:
+
+```sh
+yam window run check-parser --cwd /src/project -- /usr/bin/make test
+```
+
+This leaves focus where it is and returns the same JSON address as `pane run`.
+Use `pane wait` and `pane capture` with that address. The worker stays open
+after exit so you can inspect its output. After collecting the result, run
+`yam pane reap "$pane_ref" --session "$session_id"`. It only closes a completed
+run pane and removes the window if that was its last pane. `Ctrl-a w` shows
+`check-parser ← parent-name` and any program-reported activity; `yam window list`
+shows `parent_window_id` on linked windows. The parent is the window of the
+calling pane, not the selected window. To specify a different live source,
+pass both `--session <generated-id>` and `--from <live-pane-ref>`.
+
+Closing a parent unlinks its children, but does not stop them. Links, worker
+processes, and terminal output do not survive daemon recovery; the window
+layout is restored with fresh shells. If the launch reply is lost, inspect
+before retrying to avoid starting a second worker.
+
+### Worker reports
+
+From a window launched by `yam window run`, send a short result or a request
+for help back to the pane that launched it:
+
+```sh
+yam window report result 'Reviewed the parser tests. No gaps found.'
+# or: yam window report blocked 'Which parser version should I check?'
+```
+
+From the launching pane, run `yam window reports` to read an array of JSON
+objects with `window_id`, `name`, `kind`, and `text`. It returns immediately,
+doesn't consume reports, and doesn't type into either terminal. Each worker
+window retains its latest report (up to 2 KiB of UTF-8) while linked to its
+parent; posting a result replaces a previous `blocked` report. A report also
+contributes a result-ready or needs-input marker in the sidebar and picker.
+Reports are live only: collect them before reaping the worker. They are not
+journaled or restored, and the worker can't report if its launching pane has
+gone away. Treat report text as untrusted worker output.
+
 ### Coding agents
 
-The bundled [yam skill](../.agents/skills/yam/SKILL.md) teaches the
-`whoami` → `run` → `wait` → `capture` workflow. Run `yam skills list` to see
-what's bundled in your binary and `yam skills show` to read it before installing.
+The bundled [yam skill](../.agents/skills/yam/SKILL.md) teaches agents to run
+commands in nearby splits or delegate to sub-agents in named worker windows.
+For example, from Pi, ask it to delegate a read-only review to a Pi sub-agent
+in a named yam window, collect the findings, and clean up. The skill starts
+Pi directly as the worker, then waits, reads the report (with terminal capture
+as a fallback), and reaps after a successful result. Run `yam skills list` to see what's bundled in your binary and
+`yam skills show` to read it before installing.
 
 ```sh
 yam skills install codex

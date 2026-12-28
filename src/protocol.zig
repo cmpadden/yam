@@ -146,6 +146,9 @@ pub const ControlError = extern struct {
         needs_recovery = 11,
         not_a_run = 12,
         capture_failed = 13,
+        run_not_settled = 14,
+        invalid_report = 15,
+        no_live_parent = 16,
     };
 
     code: u8,

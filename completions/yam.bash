@@ -114,7 +114,22 @@ _yam_complete() {
         window)
             action=${words[2]}
             if (( cword == 2 )); then
-                COMPREPLY=( $(compgen -W 'list create focus rename close' -- "$cur") )
+                COMPREPLY=( $(compgen -W 'list create run report reports focus rename close' -- "$cur") )
+                return
+            fi
+            if [[ $action == report || $action == reports ]]; then
+                if [[ $action == report ]] && (( cword == 3 )); then
+                    COMPREPLY=( $(compgen -W 'result blocked' -- "$cur") )
+                fi
+                return
+            fi
+            if [[ $action == run ]]; then
+                if (( command_mode || cword == 3 )); then return; fi
+                case $prev in
+                    --session) _yam_complete_sessions "$cur" ;;
+                    --from|--cwd) ;;
+                    *) COMPREPLY=( $(compgen -W '--cwd --session --from --' -- "$cur") ) ;;
+                esac
                 return
             fi
             case $prev in
@@ -139,13 +154,14 @@ _yam_complete() {
         pane)
             action=${words[2]}
             if (( cword == 2 )); then
-                COMPREPLY=( $(compgen -W 'list split run wait capture focus close resize send-keys' -- "$cur") )
+                COMPREPLY=( $(compgen -W 'list split run wait capture reap focus close resize send-keys' -- "$cur") )
                 return
             fi
-            if [[ $action == wait || $action == capture ]]; then
+            if [[ $action == wait || $action == capture || $action == reap ]]; then
                 if [[ $prev != --timeout-ms && $prev != --lines && $prev != --session ]]; then
-                    local option=--lines
+                    local option=
                     [[ $action == wait ]] && option=--timeout-ms
+                    [[ $action == capture ]] && option=--lines
                     COMPREPLY=( $(compgen -W "--session $option" -- "$cur") )
                 fi
                 return

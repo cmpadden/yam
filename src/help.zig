@@ -36,14 +36,20 @@ pub const Command = enum {
             \\detach [--session <name-or-id>]
             \\delete <name-or-id>
             },
-            .window => .{ .summary = "List, create, focus, rename or close windows", .usage =
+            .window => .{ .summary = "Run commands or manage windows", .usage =
             \\list [--window <id>]
             \\create <name>                 Create and focus
+            \\run <name> [--session <id> --from <ref>] [--cwd <dir>] -- /absolute/program [args...]
+            \\report <result|blocked> <text>  Report to the pane that launched this window
+            \\reports                         Read this pane's worker reports as JSON
             \\focus <id>
             \\rename <name> [--window <id>]
             \\close [--window <id>]
             \\
-            \\All commands accept --session <name-or-id>.
+            \\Run links a new window to the source pane's window without changing focus.
+            \\Run returns a JSON pane address. Use pane wait and pane capture with it.
+            \\Report and reports use the calling pane; no input is sent to either terminal.
+            \\List, create, focus, rename and close accept --session <name-or-id>.
             },
             .pane => .{ .summary = "Run commands or manage panes", .usage =
             \\list
@@ -51,6 +57,7 @@ pub const Command = enum {
             \\run [-v|-h] [--session <id> --beside <ref>] [--cwd <dir>] -- /absolute/program [args...]
             \\wait <ref> [--session <id>] [--timeout-ms <1..300000>]
             \\capture <ref> [--session <id>] [--lines <1..200>]
+            \\reap <ref> [--session <id>]         Close a completed run pane
             \\focus <id>
             \\close [<id>]
             \\resize <direction> [amount] [--pane <id>]
@@ -58,7 +65,7 @@ pub const Command = enum {
             \\
             \\Run, wait and capture return JSON and use live pane references.
             \\Run targets the inherited pane unless both --session and --beside are given.
-            \\Wait/capture use the inherited session ID unless --session is given.
+            \\Wait, capture and reap use the inherited session ID unless --session is given.
             \\Other pane commands accept --session <name-or-id> and --window <id>.
             \\Split: -v, --vertical or -h, --horizontal. Resize: left, right, up, down.
             },

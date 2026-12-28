@@ -561,7 +561,13 @@ const PickerRender = struct {
                 result.query = picker.query.items;
                 for (picker.matches[0..picker.match_count], 0..) |id, index| {
                     const window = if (session.windows[id]) |*window| window else continue;
-                    self.items[result.items.len] = .{ .id = id, .name = window.nameSlice(), .selected = index == picker.selected, .activity = window.activity() };
+                    self.items[result.items.len] = .{
+                        .id = id,
+                        .name = window.nameSlice(),
+                        .selected = index == picker.selected,
+                        .activity = window.activity(),
+                        .parent_name = if (window.delegation) |*link| session.windows[link.parent_window].?.nameSlice() else null,
+                    };
                     result.items = self.items[0 .. result.items.len + 1];
                 }
             },

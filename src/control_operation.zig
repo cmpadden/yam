@@ -18,6 +18,10 @@ pub const Operation = enum(u8) {
     pane_run = 16,
     pane_run_status = 17,
     pane_capture = 18,
+    window_run = 19,
+    pane_reap = 20,
+    window_report = 21,
+    window_reports = 22,
 
     pub fn retrySupported(self: Operation) bool {
         return switch (self) {
