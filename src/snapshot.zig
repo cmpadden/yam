@@ -22,6 +22,7 @@ pub const RenderCache = struct {
     cells: c.GhosttyRenderStateRowCells,
     images: c.GhosttyRenderStateImageIterator,
     defaults: LocalDefaults = .{},
+    palette: ?LocalPalette = null,
 
     pub fn init() !RenderCache {
         var state: c.GhosttyRenderState = null;
@@ -110,14 +111,40 @@ fn overrideColor(terminal: c.GhosttyTerminal, current: c.GhosttyTerminalData, de
 }
 
 const LocalPalette = struct {
-    current: [256]c.GhosttyColorRgb,
-    baseline: [256]c.GhosttyColorRgb,
+    const Colors = [256]c.GhosttyColorRgb;
+    current: Colors,
+    explicit: std.StaticBitSet(256),
 
+    fn read(terminal: c.GhosttyTerminal, data: c.GhosttyTerminalData) !Colors {
+        var colors: Colors = undefined;
+        if (c.ghostty_terminal_get(terminal, data, &colors) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+        return colors;
+    }
+
+    /// Ghostty exposes palette defaults and effective RGB but not the override
+    /// mask. Setting defaults preserves explicit entries. Briefly vary every
+    /// default, then restore it before rendering or processing more VT input.
+    /// Entries that did not follow the change are explicit, even when their
+    /// color equalled the original default. No pane output is forwarded.
     fn query(terminal: c.GhosttyTerminal) !LocalPalette {
-        var result: LocalPalette = undefined;
-        if (c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &result.current) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT, &result.baseline) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
-        return result;
+        const current = try read(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE);
+        const baseline = try read(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT);
+        var probe = baseline;
+        for (&probe) |*rgb| rgb.r ^= 0xff;
+        // A non-built-in probe owns palette storage once the setter succeeds.
+        // Restoring reuses that storage or releases it; it won't allocate.
+        var builtin: Colors = undefined;
+        c.ghostty_color_palette_default(&builtin);
+        if (std.meta.eql(probe, builtin)) probe[0].g ^= 0xff;
+        if (c.ghostty_terminal_set(terminal, c.GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &probe) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+        const probed = read(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE);
+        if (c.ghostty_terminal_set(terminal, c.GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &baseline) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+
+        var explicit: std.StaticBitSet(256) = .empty;
+        for (try probed, current, 0..) |after, before, index| {
+            explicit.setValue(index, std.meta.eql(after, before));
+        }
+        return .{ .current = current, .explicit = explicit };
     }
 
     fn resolve(self: *const LocalPalette, color: frame.Color, default: frame.Color) frame.Color {
@@ -127,7 +154,7 @@ const LocalPalette = struct {
             .ansi => |index| index,
             .indexed => |index| index,
         };
-        return if (std.meta.eql(self.current[index], self.baseline[index])) color else rgbColor(self.current[index]);
+        return if (self.explicit.isSet(index)) rgbColor(self.current[index]) else color;
     }
 };
 
@@ -155,7 +182,14 @@ pub fn captureDirtyInto(
     var dirty_state: c.GhosttyRenderStateDirty = c.GHOSTTY_RENDER_STATE_DIRTY_FALSE;
     if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty_state) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
     if (dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FALSE) return false;
-    const palette = try LocalPalette.query(@ptrCast(terminal));
+    // Ghostty marks palette operations as full damage, even if RGB is unchanged.
+    // Ordinary row updates reuse the mask. Consume the probe's invalidation
+    // immediately so it doesn't force another probe on the next capture.
+    if (dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FULL or cache.palette == null) {
+        cache.palette = try LocalPalette.query(@ptrCast(terminal));
+        if (c.ghostty_render_state_update(cache.state, @ptrCast(terminal)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+    }
+    const palette = &cache.palette.?;
 
     var iterator = cache.iterator;
     if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, @ptrCast(&iterator)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
@@ -387,6 +421,38 @@ test "pane-local OSC colors repaint existing and blank cells without flattening 
     try std.testing.expect(output.cell(7, 1).style.background == .default);
     try std.testing.expect(output.cell(0, 0).style.foreground == .default);
     try std.testing.expectEqual(frame.Color{ .ansi = 1 }, output.cell(1, 0).style.foreground);
+}
+
+test "explicit OSC 4 color equal to the baseline stays distinct from inheritance" {
+    var terminal: c.GhosttyTerminal = null;
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_new(null, &terminal, 8, 2));
+    defer c.ghostty_terminal_free(terminal);
+    var cache = try RenderCache.init();
+    defer cache.deinit();
+    var output = try frame.Frame.init(std.testing.allocator, 8, 2);
+    defer output.deinit();
+
+    const baseline = try LocalPalette.read(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT);
+    const red = baseline[1];
+    const text = "\x1b[31mA\x1b[32mB";
+    c.ghostty_terminal_vt_write(terminal, text.ptr, text.len);
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &output, null, 0));
+    try std.testing.expectEqual(frame.Color{ .ansi = 1 }, output.cell(0, 0).style.foreground);
+
+    var buffer: [64]u8 = undefined;
+    const set = try std.fmt.bufPrint(&buffer, "\x1b]4;1;#{x:0>2}{x:0>2}{x:0>2}\x07", .{ red.r, red.g, red.b });
+    c.ghostty_terminal_vt_write(terminal, set.ptr, set.len);
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &output, null, 0));
+    try std.testing.expectEqual(rgbColor(red), output.cell(0, 0).style.foreground);
+    try std.testing.expectEqual(frame.Color{ .ansi = 2 }, output.cell(1, 0).style.foreground);
+    try std.testing.expectEqualDeep(baseline, try LocalPalette.read(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT));
+    try std.testing.expectEqualDeep(baseline, try LocalPalette.read(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE));
+    try std.testing.expect(!try captureDirtyInto(@ptrCast(terminal), &cache, &output, null, 0));
+
+    const reset = "\x1b]104;1\x07";
+    c.ghostty_terminal_vt_write(terminal, reset.ptr, reset.len);
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &output, null, 0));
+    try std.testing.expectEqual(frame.Color{ .ansi = 1 }, output.cell(0, 0).style.foreground);
 }
 
 test "render cache exposes viewport cursor shape, blinking, and scroll visibility" {
