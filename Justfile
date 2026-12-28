@@ -21,7 +21,7 @@ build: preflight
 # Format + unit/CLI tests by default; pass existing targets to focus (e.g. just check test-pane-run).
 [positional-arguments]
 check *targets: preflight
-    nix develop --command sh -ec 'zig fmt --check build.zig build.zig.zon src; if [ "$#" -eq 0 ]; then set -- test; fi; exec zig build "$@"' check "$@"
+    nix develop --command sh -ec 'zig fmt --check build.zig build.zig.zon src; if [ "$#" -eq 0 ]; then set -- test; fi; exec zig build --summary failures "$@"' check "$@"
 
 test: preflight
     nix develop --command zig build test test-crash

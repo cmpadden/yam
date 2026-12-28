@@ -13,23 +13,25 @@ zig build
 ./zig-out/bin/yam
 ```
 
-For an existing checkout, run `git submodule update --init --recursive` before
-building. `just run` builds and runs the checkout, and `just install` installs
-it under `~/.local`.
+In a new worktree, `just preflight` checks the pinned Ghostty checkout and
+its bundled translate-c without fetching. If the check fails, run
+`git submodule update --init --recursive -- deps/ghostty` in that worktree.
+`just run` builds and runs the checkout, and `just install` installs it under
+`~/.local`.
 
 ## Verify changes
 
-In the Nix shell:
-
 ```sh
-zig fmt --check build.zig build.zig.zon src
-zig build test
-zig build test-crash          # Python 3; isolated SIGKILL recovery tests
-zig build verify -- --seeds 1000 --steps 120
+just check                           # formatting and unit/CLI tests
+just check test-client-backpressure  # targeted live PTY checks
+just test                            # unit and crash recovery suites
+just verify                          # seeded deterministic simulations
 ```
 
-`just test` runs the unit and crash suites. See the [architecture overview](ARCHITECTURE.md)
-and read `.agents/principles.md` before changing production code.
+Pass a Zig build target to `just check` to run it instead of the default
+`test` target. Keep concurrent unit suites in separate worktrees. See the
+[architecture overview](ARCHITECTURE.md) and read `.agents/principles.md`
+before changing production code.
 
 ### Deterministic simulations
 
