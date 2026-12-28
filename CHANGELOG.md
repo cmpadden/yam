@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
+### Changed
+
+- Typing, pasting, and `yam pane send-keys` no longer grow the recovery journal. Input still works in running panes when the journal is full, but saved layout changes remain blocked. An uncertain journal write still blocks input until recovery.
+- New sessions show the first pane and shell prompt sooner.
+- The sidebar and window picker show colored, right-aligned activity indicators and use a chevron to mark the current or selected window.
+- Release archives ship smaller, stripped executables.
+
+### Fixed
+
+- Copy mode no longer follows new output, even after jumping to the bottom. In-place redraws can still change the visible text.
+- Closing the focused pane moves focus into the neighboring split that expands, rather than jumping to the lowest pane ID.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
