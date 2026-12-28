@@ -158,12 +158,16 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     c.cfmakeraw(&raw);
     if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
+    const terminal_appearance = @import("terminal_appearance.zig");
     defer {
         if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
-        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ @import("terminal_appearance.zig").unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ terminal_appearance.focus_unsubscribe ++ terminal_appearance.unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     }
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
     if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
+    // Enabling DEC 1004 can immediately produce a focus event. Don't let
+    // that synthetic input dismiss the attach notice.
+    try writeAll(stdout_fd, terminal_appearance.focus_subscribe);
 
     const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
     if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;

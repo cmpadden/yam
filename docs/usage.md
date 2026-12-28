@@ -106,6 +106,11 @@ Pasting from the terminal clipboard (for example, `Cmd-V` in Ghostty) uses
 bracketed paste when the focused pane application enables it. When it doesn't,
 your terminal's normal paste warnings still apply.
 
+### Terminal integration
+
+- A pane application that enables DEC 1004 gets focus events when you switch
+  panes or when the outer terminal reports a focus change.
+
 ### Window picker
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the

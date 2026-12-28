@@ -738,6 +738,12 @@ pub const Handle = struct {
         return mode.value;
     }
 
+    pub fn reportsFocus(self: Handle) bool {
+        var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_FOCUS_EVENT, .value = false };
+        _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
+        return mode.value;
+    }
+
     /// Encode paste text according to this pane's active bracketed paste mode
     /// (DEC mode 2004), sanitizing unsafe control bytes and translating
     /// newlines when unbracketed. The caller queues the returned bytes through
