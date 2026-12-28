@@ -112,6 +112,18 @@ test "legacy focused-pane closure never guesses replacement focus" {
     try std.testing.expectEqual(pane, session.active().focused_pane.?);
 }
 
+test "schema 3 close-only records preserve lowest-ID replacement focus" {
+    var session = try session_mod.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const id = try session.createWindow("main");
+    const window = session.active();
+    _ = try window.splitFocused(.vertical);
+    const closed = try window.splitFocused(.vertical);
+    const event: codec.Event = .{ .sequence = 4, .monotonic_ns = 0, .wall_seconds = 0, .kind = .pane_closed, .target = .{ .window = id, .pane = closed } };
+    try apply(&session, &.{event});
+    try std.testing.expectEqual(@as(u32, 0), window.focused_pane.?);
+}
+
 test "window replay installs exact identities without generating events" {
     var session = session_mod.Session.initForRestore(std.testing.allocator);
     defer session.deinit();

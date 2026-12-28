@@ -166,6 +166,10 @@ pub const Session = struct {
         facts[count] = .{ .kind = .pane_closed, .target = .{ .window = id, .pane = pane } };
         count += 1;
         const closing_window = window.paneCount() == 1;
+        const replacement = if (!closing_window and window.focused_pane == pane)
+            window.tree.paneInSiblingSplit(pane)
+        else
+            null;
         const next = self.replacementWindow(id);
         if (closing_window) {
             facts[count] = .{ .kind = .window_closed, .target = .{ .window = id } };
@@ -174,6 +178,10 @@ pub const Session = struct {
                 facts[count] = .{ .kind = .window_selected, .target = .{ .window = selected } };
                 count += 1;
             }
+        } else if (replacement) |focused| {
+            // Record the choice so old close-only records keep their original focus on replay.
+            facts[count] = .{ .kind = .pane_focused, .target = .{ .window = id, .pane = focused } };
+            count += 1;
         }
         _ = try self.journal.appendBatch(facts[0..count]);
         if (closing_window) {
@@ -181,6 +189,7 @@ pub const Session = struct {
         } else {
             if (before_destroy) |hook| hook.run(hook.context, window.panes.getPtr(pane).?);
             std.debug.assert(window.removePane(pane));
+            if (replacement) |focused| window.focused_pane = focused;
         }
     }
 
@@ -293,6 +302,19 @@ test "failed closure and deletion preserve all live windows and panes" {
     try std.testing.expectEqual(@as(usize, 1), session.active().paneCount());
     try std.testing.expectEqual(first, session.active_window);
     try std.testing.expectEqual(count, session.journal.events.items.len);
+}
+
+test "exiting the fourth split restores focus to its split partner" {
+    var session = try Session.init(std.testing.allocator);
+    defer session.deinit();
+    const id = try session.createWindow("main");
+    const window = session.active();
+    _ = try window.splitFocused(.vertical);
+    const partner = try window.splitFocused(.vertical);
+    const fourth = try window.splitFocused(.vertical);
+    try session.closePane(id, fourth, true, null);
+    try std.testing.expectEqual(@as(usize, 3), window.paneCount());
+    try std.testing.expectEqual(partner, window.focused_pane.?);
 }
 
 test "final pane exit commits closure and replacement selection together" {
