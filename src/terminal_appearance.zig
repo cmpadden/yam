@@ -2,6 +2,10 @@ const std = @import("std");
 
 pub const subscribe = "\x1b[?2031h\x1b[?996n";
 pub const unsubscribe = "\x1b[?2031l";
+pub const focus_subscribe = "\x1b[?1004h";
+pub const focus_unsubscribe = "\x1b[?1004l";
+pub const Focus = enum { focused, unfocused };
+
 pub const query_colors = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
@@ -14,7 +18,7 @@ pub const Appearance = struct {
 
 const Report = union(enum) { foreground: Rgb, background: Rgb, scheme: Scheme };
 
-/// The outer TTY replies on the input stream. Recognize only the replies we
+/// The outer TTY reports on the input stream. Recognize only the reports we
 /// use, outside bracketed paste. An unrelated or incomplete key is replayed
 /// verbatim; the buffer cannot grow beyond the longest supported RGB reply.
 pub const Decoder = struct {
@@ -22,7 +26,9 @@ pub const Decoder = struct {
     len: usize = 0,
     deadline: ?u64 = null,
 
-    pub const Event = union(enum) { keys: []const u8, report: Report };
+    pub const Event = union(enum) { keys: []const u8, report: Report, focus: Focus };
+    const focus_in = "\x1b[I";
+    const focus_out = "\x1b[O";
     const foreground = "\x1b]10;rgb:";
     const background = "\x1b]11;rgb:";
     const dark = "\x1b[?997;1n";
@@ -59,6 +65,11 @@ pub const Decoder = struct {
                 _ = self.flush();
                 return .{ .report = .{ .scheme = scheme } };
             }
+            if (std.mem.eql(u8, bytes, focus_in) or std.mem.eql(u8, bytes, focus_out)) {
+                const focus: Focus = if (bytes[2] == 'I') .focused else .unfocused;
+                _ = self.flush();
+                return .{ .focus = focus };
+            }
             if (color) {
                 const body = bytes[foreground.len..];
                 const bel = byte == 0x07;
@@ -73,7 +84,8 @@ pub const Decoder = struct {
                 }
                 if (!std.ascii.isHex(byte) and byte != '/' and byte != 0x1b) return .{ .keys = self.flush() };
             } else if (!std.mem.startsWith(u8, foreground, bytes) and !std.mem.startsWith(u8, background, bytes) and
-                !std.mem.startsWith(u8, dark, bytes) and !std.mem.startsWith(u8, light, bytes)) return .{ .keys = self.flush() };
+                !std.mem.startsWith(u8, dark, bytes) and !std.mem.startsWith(u8, light, bytes) and
+                !std.mem.startsWith(u8, focus_in, bytes) and !std.mem.startsWith(u8, focus_out, bytes)) return .{ .keys = self.flush() };
             self.deadline = now_ms +| 30;
         }
         return null;
@@ -141,7 +153,9 @@ pub const Probe = struct {
 
 test "decode split OSC and CSI reports, leaving keys intact" {
     var decoder: Decoder = .{};
-    const input = "x\x1b[A\x1b]11;rgb:ffff/80/0\x1b\\\x1b[?997;2ny";
+    const input = "x\x1b[A\x1b[I\x1b]11;rgb:ffff/80/0\x1b\\\x1b[?997;2n\x1b[Oy";
+    var focus: [2]Focus = undefined;
+    var focus_count: usize = 0;
     var keys: std.ArrayList(u8) = .empty;
     defer keys.deinit(std.testing.allocator);
     var probe: Probe = .{ .queued = .initial };
@@ -151,8 +165,13 @@ test "decode split OSC and CSI reports, leaving keys intact" {
         while (decoder.next(&bytes, at)) |event| switch (event) {
             .keys => |part| try keys.appendSlice(std.testing.allocator, part),
             .report => |report| probe.receive(report),
+            .focus => |value| {
+                focus[focus_count] = value;
+                focus_count += 1;
+            },
         };
     }
+    try std.testing.expectEqualSlices(Focus, &.{ .focused, .unfocused }, focus[0..focus_count]);
     try std.testing.expectEqualStrings("x\x1b[Ay", keys.items);
     try std.testing.expect(probe.take(99) == null);
     const light = probe.take(100).?;

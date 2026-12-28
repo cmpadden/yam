@@ -186,6 +186,8 @@ pub const Server = struct {
     lifecycle_retry_callback: ?*const fn (*anyopaque) void = null,
     presentation: Presentation,
     terminal_input: bracketed_paste.Decoder = .{},
+    outer_focus: ?terminal_appearance.Focus = null,
+    reported_focus: ?pane_mod.LiveRef = null,
     appearance_input: terminal_appearance.Decoder = .{},
     appearance_probe: terminal_appearance.Probe = .{},
     // Keep the last applied defaults while detached, until the next client
@@ -289,6 +291,8 @@ pub const Server = struct {
         const client = if (self.socket_client) |*value| value else return;
         try self.setSidebar(null);
         self.cancelCopyMode();
+        self.outer_focus = null;
+        self.reconcileTerminalFocus();
         client.deinit();
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
@@ -1107,6 +1111,7 @@ pub const Server = struct {
             const original_window_count = session.order_len;
             // Observe ready pane mode changes before routing a framed paste.
             if (self.drainPanes(now_ms)) effects.redraw = true;
+            self.reconcileTerminalFocus();
 
             if (poll_set.attachment) |index| {
                 // One frame per turn bounds socket work under load. A complete
@@ -1146,6 +1151,7 @@ pub const Server = struct {
 
             if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
             try self.reapExitedPanes(now_ms, &effects);
+            self.reconcileTerminalFocus();
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
@@ -1447,7 +1453,7 @@ pub const Server = struct {
 
     fn executeIntent(self: *Server, intent: Intent) !IntentResult {
         const session = &self.session;
-        return switch (intent) {
+        const result: IntentResult = switch (intent) {
             .split => |split| result: {
                 const pane = self.splitPaneWithLaunch(split.target.window, split.target.pane, split.direction, .{ .shell = split.shell }, split.cwd) catch |err| switch (err) {
                     error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed => {
@@ -1505,6 +1511,13 @@ pub const Server = struct {
                 break :result self.windowResult(session.active_window, .{});
             },
         };
+        // Reconcile before a later key in this input batch reaches the new
+        // pane. Ordinary input never needs to re-query terminal modes.
+        switch (intent) {
+            .split, .window_create, .window_select, .window_close, .pane_focus, .pane_close => self.reconcileTerminalFocus(),
+            else => {},
+        }
+        return result;
     }
 
     fn windowResult(self: *const Server, id: session_mod.WindowId, effects: MutationEffects) IntentResult {
@@ -1531,6 +1544,36 @@ pub const Server = struct {
     fn exitCopyMode(self: *Server, handle: ?pane_mod.Handle) void {
         self.ui.mode.copy.exit(handle);
         self.ui.mode = .normal;
+    }
+
+    fn reconcileTerminalFocus(self: *Server) void {
+        const next = if (self.outer_focus == .focused) self.focusedTarget() else null;
+        const pane = if (next) |target| self.session.windows[target.window].?.panes.get(target.pane) else null;
+        const handle = if (pane) |p| p.handle else null;
+        const owner = if (handle) |h| (if (h.fd() >= 0 and h.reportsFocus()) h.live_ref else null) else null;
+        if (std.meta.eql(self.reported_focus, owner)) return;
+        if (self.reported_focus) |previous| {
+            if (self.resolveLivePane(previous, .running)) |target| {
+                const old = self.session.windows[target.window].?.panes.get(target.pane).?.handle.?;
+                self.sendTerminalFocus(old, false);
+            }
+        }
+        self.reported_focus = owner;
+        if (owner != null) self.sendTerminalFocus(handle.?, true);
+    }
+
+    fn sendTerminalFocus(self: *Server, handle: pane_mod.Handle, gained: bool) void {
+        if (handle.fd() < 0 or !handle.reportsFocus()) return;
+        var buffer: [8]u8 = undefined;
+        const bytes = @import("vt_encode.zig").encodeFocus(gained, &buffer) catch |err| {
+            self.diagnostics.pane_input.record(err);
+            return;
+        };
+        handle.input.prepare(bytes.len) catch |err| {
+            self.diagnostics.pane_input.record(err);
+            return;
+        };
+        handle.input.appendPrepared(bytes);
     }
 
     /// Copy and paste belong to the committed focus, not to command targets.
@@ -1612,6 +1655,10 @@ pub const Server = struct {
             switch (event) {
                 .keys => |ordinary| try self.handleInput(context, ordinary, effects),
                 .report => |report| self.appearance_probe.receive(report),
+                .focus => |focus| {
+                    self.outer_focus = focus;
+                    self.reconcileTerminalFocus();
+                },
             }
             if (self.shouldStop() or !self.attached()) break;
         }
@@ -3623,6 +3670,38 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try server.handleTerminalInput(&context, "line 2\n\x1b[201~", 5, &effects);
     try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(effects.redraw);
+}
+
+test "DEC 1004 follows host and pane focus without leaking reports into keys" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(first);
+    const a = server.session.windows[first].?.panes.get(0).?.handle.?;
+    const b = server.session.windows[second].?.panes.get(0).?.handle.?;
+    const enable = "\x1b[?1004h";
+    c.ghostty_terminal_vt_write(@ptrCast(a.terminal()), enable.ptr, enable.len);
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+    try server.handleTerminalInput(&context, "\x1b[", 1, &effects);
+    try std.testing.expectEqualStrings("", a.input.pending());
+    try server.handleTerminalInput(&context, "I\x1b[I", 2, &effects);
+    try std.testing.expectEqualStrings("\x1b[I", a.input.pending());
+    try testControl(&server, .pane_focus, second, 0, "");
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", a.input.pending());
+    try std.testing.expectEqualStrings("", b.input.pending());
+    c.ghostty_terminal_vt_write(@ptrCast(b.terminal()), enable.ptr, enable.len);
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[I", b.input.pending());
+    try server.handleTerminalInput(&context, "\x1b[O", 3, &effects);
+    try testControl(&server, .pane_focus, first, 0, "");
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", b.input.pending());
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", a.input.pending());
+    try server.handleTerminalInput(&context, "\x1b[I", 4, &effects);
+    try server.detach();
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O\x1b[I\x1b[O", a.input.pending());
 }
 
 test "an in-flight terminal paste is canceled on focus change even if focus returns" {
