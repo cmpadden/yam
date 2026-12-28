@@ -1296,6 +1296,7 @@ pub const Server = struct {
                         redraw = true;
                     }
                     if (handle.takeNotification()) |note| {
+                        if (self.attached() and self.outer_focus == .unfocused) self.presentation.stageDesktopNotification(note, now_ms);
                         const formatted = if (note.title_len != 0 and note.body_len != 0)
                             std.fmt.bufPrint(&self.ui.notification_buffer, "{s}: {s}", .{ note.titleSlice(), note.bodySlice() }) catch note.bodySlice()
                         else if (note.body_len != 0)
@@ -1657,6 +1658,7 @@ pub const Server = struct {
                 .report => |report| self.appearance_probe.receive(report),
                 .focus => |focus| {
                     self.outer_focus = focus;
+                    if (focus != .unfocused) self.presentation.pending_desktop_notification = null;
                     self.reconcileTerminalFocus();
                 },
             }
@@ -3702,6 +3704,48 @@ test "DEC 1004 follows host and pane focus without leaking reports into keys" {
     try server.handleTerminalInput(&context, "\x1b[I", 4, &effects);
     try server.detach();
     try std.testing.expectEqualStrings("\x1b[I\x1b[O\x1b[I\x1b[O", a.input.pending());
+}
+
+test "native notifications require outer blur and keep a bounded, rate-limited pending slot" {
+    const Step = struct {
+        fn report(handle: pane_mod.Handle, bytes: []const u8) void {
+            c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), bytes.ptr, bytes.len);
+        }
+    };
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const handle = server.session.active().panes.get(0).?.handle.?;
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+    const note = "\x1b]777;notify;Build;Done\x07";
+    Step.report(handle, note);
+    try std.testing.expect(try server.drainPaneEffects(1));
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+
+    try server.handleTerminalInput(&context, "\x1b[O", 2, &effects);
+    Step.report(handle, note);
+    try std.testing.expect(try server.drainPaneEffects(2));
+    try std.testing.expect(server.presentation.pending_desktop_notification != null);
+    try server.handleTerminalInput(&context, "\x1b[I", 3, &effects);
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+
+    try server.handleTerminalInput(&context, "\x1b[O", 4, &effects);
+    Step.report(handle, "\x1b]9;Stale\x07");
+    _ = try server.drainPaneEffects(4);
+    Step.report(handle, note);
+    _ = try server.drainPaneEffects(5);
+    server.presentation.output.clear();
+    var probe: terminal_appearance.Probe = .{};
+    try server.presentation.queueOutputChunk(server.allocator, &probe, 6);
+    const output = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqualStrings("\x1b]777;notify;Build;Done\x1b\\", output.payload);
+    Step.report(handle, note);
+    _ = try server.drainPaneEffects(7);
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+    Step.report(handle, note);
+    _ = try server.drainPaneEffects(3006);
+    try std.testing.expect(server.presentation.pending_desktop_notification != null);
 }
 
 test "an in-flight terminal paste is canceled on focus change even if focus returns" {

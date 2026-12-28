@@ -63,15 +63,8 @@ pub const Title = struct {
     /// from a valid template. Copy whole printable UTF-8 codepoints only.
     pub fn fromText(text: []const u8) Title {
         var result: Title = .{};
-        const view = std.unicode.Utf8View.init(text) catch return result;
-        var iter = view.iterator();
-        while (iter.nextCodepointSlice()) |bytes| {
-            const cp = std.unicode.utf8Decode(bytes) catch unreachable;
-            if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) continue;
-            if (bytes.len > result.bytes.len - result.len) break;
-            @memcpy(result.bytes[result.len..][0..bytes.len], bytes);
-            result.len += bytes.len;
-        }
+        if (!std.unicode.utf8ValidateSlice(text)) return result;
+        result.len = copyOscText(&result.bytes, text, false);
         return result;
     }
 
@@ -85,6 +78,47 @@ pub const Title = struct {
         try output.appendSlice(allocator, "\x1b\\");
     }
 };
+
+fn copyOscText(out: []u8, text: []const u8, field: bool) usize {
+    var len: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const count = std.unicode.utf8ByteSequenceLength(text[pos]) catch break;
+        if (count > text.len - pos) break;
+        const bytes = text[pos..][0..count];
+        const cp = std.unicode.utf8Decode(bytes) catch break;
+        pos += count;
+        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) continue;
+        if (count > out.len - len) break;
+        @memcpy(out[len..][0..count], if (field and cp == ';') " " else bytes);
+        len += count;
+    }
+    return len;
+}
+
+/// Encode bounded text as a fresh OSC 777, never forwarding the pane's bytes
+/// as controls. Only the title is delimiter-sensitive.
+pub fn desktopNotification(title: []const u8, body: []const u8, out: *[256]u8) ?[]const u8 {
+    const prefix = "\x1b]777;notify;";
+    const suffix = "\x1b\\";
+    @memcpy(out[0..prefix.len], prefix);
+    var pos = prefix.len;
+    const title_len = copyOscText(out[pos..][0..64], title, true);
+    pos += title_len;
+    out[pos] = ';';
+    pos += 1;
+    const body_len = copyOscText(out[pos..][0..160], body, false);
+    if (title_len == 0 and body_len == 0) return null;
+    pos += body_len;
+    @memcpy(out[pos..][0..suffix.len], suffix);
+    return out[0 .. pos + suffix.len];
+}
+
+test "native notification sanitizes controls and title separators" {
+    var out: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b]777;notify;Build result;done; ok界\x1b\\", desktopNotification("Build;result\x07", "done;\x1b ok界\u{009c}\xe7", &out).?);
+    try std.testing.expect(desktopNotification("\x07", "\x1b", &out) == null);
+}
 
 test "OSC title strips controls and bounds output without splitting UTF-8" {
     const title = Title.fromText("work\x07\x1b\\\u{009C}界");

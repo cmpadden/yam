@@ -110,6 +110,11 @@ your terminal's normal paste warnings still apply.
 
 - A pane application that enables DEC 1004 gets focus events when you switch
   panes or when the outer terminal reports a focus change.
+- OSC 9/777 notifications still appear in yam. While the attached terminal
+  reports that it is unfocused, yam also sends the latest notification to the
+  terminal, at most once every three seconds. Native delivery depends on the
+  terminal's notification support and settings. Detached sessions don't send
+  desktop notifications.
 
 ### Window picker
 
