@@ -8,9 +8,9 @@ yam (yet another multiplexer) is a terminal multiplexer with persistent sessions
 
 ## Features
 
-- **Agent activity** — See agent status at a glance in the sidebar and window picker via [OSC 7501](docs/usage.md#program-activity).
-- **Durable sessions** — Automatic snapshots and a journal [restore your layout](ARCHITECTURE.md#durability-and-recovery) with fresh shells after a daemon crash.
-- **Agent skills** — The [bundled skill](#agent-skills) lets Pi, Codex, and Claude Code run tasks in nearby panes without stealing focus.
+- **Agent activity** — See agent status in the sidebar and window picker via [OSC 7501](docs/usage.md#program-activity).
+- **Durable sessions** — [Restore your layout](ARCHITECTURE.md#durability-and-recovery) with fresh shells after a daemon crash.
+- **Agent skills** — [Run tasks in nearby panes](#agent-skills) without stealing focus.
 
 ## Installation
 
