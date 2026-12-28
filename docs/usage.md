@@ -143,6 +143,20 @@ is unfocused. A background pane or window alone isn't enough, and unknown
 focus is treated like focused. Completions observed while detached are
 discarded, not saved for reattachment or session recovery.
 
+### Inline images
+
+yam has experimental Kitty graphics support. In a yam pane attached from
+Kitty or Ghostty, try `kitten icat --transfer-mode=stream image.png`. Use
+stream mode explicitly: yam supports inline static PNG and raw RGB/RGBA, not
+file or shared-memory transfers or animation.
+
+Graphics auto-enable when Kitty or Ghostty reports pixel dimensions. For
+other compatible terminals, use `YAM_KITTY_GRAPHICS=1` when starting or
+attaching the client. Use `YAM_KITTY_GRAPHICS=8x16` (substitute your actual
+cell size in pixels) if the terminal doesn't report its size in pixels. Set
+`YAM_KITTY_GRAPHICS=0` to turn graphics off. Live pane images can be redrawn
+on reattach, but aren't saved for recovery after the daemon stops.
+
 ### Window picker
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the
