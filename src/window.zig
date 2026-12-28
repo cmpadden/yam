@@ -121,17 +121,13 @@ pub const Pane = struct {
 
     pub const max_input_bytes = pane_bridge.InputQueue.max_bytes;
 
-    pub fn prepareInput(self: *Pane, length: usize) !*pane_bridge.InputQueue {
+    pub fn queueInput(self: *Pane, bytes: []const u8) !void {
         if (self.run) |run| if (run.exit != null or run.output != .open) return error.RunInputClosed;
         // A reaped shell can remain in the durable layout at journal capacity.
         const handle = self.handle orelse return error.RunInputClosed;
         if (handle.fd() < 0) return error.RunInputClosed;
-        try handle.input.prepare(length);
-        return handle.input;
-    }
-
-    pub fn queueInput(self: *Pane, bytes: []const u8) !void {
-        (try self.prepareInput(bytes.len)).appendPrepared(bytes);
+        try handle.input.prepare(bytes.len);
+        handle.input.appendPrepared(bytes);
     }
 
     pub fn inputPending(self: *const Pane) bool {

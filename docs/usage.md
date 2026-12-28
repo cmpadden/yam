@@ -28,11 +28,14 @@ for what happens when the daemon itself stops.
 
 ### When session history fills
 
-yam stays up for viewing and inspection, but rejects changes to the saved
-layout and input to panes. Exited shells leave their last screen visible.
-`yam session inspect <id>` reports `journal_full=1`. Start a new session to
-continue working, or use `yam session delete <id>` to remove the full session
-and its history.
+When `yam session inspect <id>` reports `journal_full=1`, yam rejects changes
+to the saved layout, but typing, pasting, and `yam pane send-keys` still work in
+running panes. Exited shells leave their last screen visible. Start a new
+session if you need to change the layout, or use `yam session delete <id>` to
+remove the full session and its history.
+
+If a journal write is uncertain instead (`journal_needs_recovery=1`), pane
+input is blocked until the daemon is restarted and the journal is recovered.
 
 ## Default bindings
 

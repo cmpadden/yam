@@ -87,7 +87,7 @@ pub const Log = struct {
     }
 
     /// A checkpoint watermark must never outrun flushed facts, including
-    /// buffered input/attachment bookkeeping. An uncertain writer is fenced.
+    /// buffered presentation bookkeeping. An uncertain writer is fenced.
     pub fn flush(self: *Log) !void {
         if (self.append_failed) return error.JournalNeedsRecovery;
         if (!self.needs_sync) return;

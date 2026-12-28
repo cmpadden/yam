@@ -303,7 +303,7 @@ pub const Server = struct {
     }
 
     /// Client/presentation bookkeeping is not replayed. At capacity the
-    /// transport and view still work; accepted pane input is not exempt.
+    /// transport and view still work without appending these events.
     fn recordClientEvent(self: *Server, kind: journal.Kind, target: journal.Target, detail: journal.Event.Detail) !void {
         try self.recordClientEvents(&.{.{ .kind = kind, .target = target, .detail = detail }});
     }
@@ -1705,10 +1705,8 @@ pub const Server = struct {
                     if (byte == config.prefix) {
                         self.ui.mode = .prefix;
                     } else {
-                        // Forward the longest ordinary run as one PTY write and
-                        // one accepted-input event. A paste must not become
-                        // thousands of writes, file opens, clock reads, and
-                        // journal entries.
+                        // Queue the longest ordinary run together, rather than
+                        // attempting a PTY write for each byte.
                         const start = byte_index - 1;
                         byte_index = ordinaryInputEnd(input, byte_index, config.prefix);
                         try self.writeInteractive(input[start..byte_index], now_ms, effects);
@@ -2118,13 +2116,15 @@ fn ordinaryInputEnd(input: []const u8, start: usize, prefix: u8) usize {
 fn writePane(session: *session_mod.Session, target: Server.PaneTarget, bytes: []const u8) !void {
     const window = &session.windows[target.window].?;
     const pane = window.panes.getPtr(target.pane) orelse return error.PaneNotFound;
-    const input = try pane.prepareInput(bytes.len);
-    try session.record(.pane_input_accepted, .{ .window = target.window, .pane = target.pane }, .{ .bytes = bytes.len });
-    input.appendPrepared(bytes);
+    // Input is a live PTY effect, not a durable fact. Capacity doesn't affect
+    // delivery, but an uncertain write still fences this session's writer.
+    if (session.journal.append_failed) return error.JournalNeedsRecovery;
+    try pane.queueInput(bytes);
+    const handle = pane.handle.?;
     // A failed write cannot make progress on a later POLLOUT. Its caller
     // reports the error; discard the undeliverable remainder here.
-    _ = pane.handle.?.flushInput() catch |err| {
-        input.discard();
+    _ = handle.flushInput() catch |err| {
+        handle.input.discard();
         return err;
     };
 }
@@ -2679,13 +2679,26 @@ test "runtime window creation failure does not publish compensating lifecycle ev
     try std.testing.expectEqual(@as(u64, 1), recovered.sequence);
 }
 
-test "failed input bookkeeping does not enqueue terminal bytes for later delivery" {
-    var session = try session_mod.Session.init(std.testing.allocator);
-    defer session.deinit();
-    _ = try createWindow(&session, "/bin/sh", null, .{ .columns = 80, .rows = 24 }, "work", null);
-    try std.testing.expectError(error.JournalAppendFailed, session.journal.enableDurability("/nonexistent/yam/events.log"));
-    try std.testing.expectError(error.JournalNeedsRecovery, writePane(&session, .{ .window = session.active_window, .pane = 0 }, "must not be delivered"));
-    try std.testing.expect(!session.active().panes.get(0).?.inputPending());
+test "an uncertain journal append fences interactive input, paste, and send-keys" {
+    const durability = @import("durability.zig");
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    try server.session.journal.enableDurability(paths.eventsPath());
+    const sequence = server.session.journal.next_sequence;
+    durability.injectTestFailure(.partial_append);
+    defer durability.injectTestFailure(.none);
+    const id = server.session.active_window;
+    try std.testing.expectError(error.JournalAppendFailed, server.session.renameWindow(id, "uncertain"));
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+    try std.testing.expectError(error.JournalNeedsRecovery, server.handleInput(&context, "key", &effects));
+    try std.testing.expectError(error.JournalNeedsRecovery, server.pasteFocused("paste", 0, &effects));
+    try std.testing.expectError(error.JournalNeedsRecovery, testControl(&server, .pane_send_keys, id, 0, "send"));
+    try std.testing.expect(!server.session.active().panes.get(0).?.inputPending());
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
 }
 
 test "failed rename commit preserves the prior window name" {
@@ -3232,15 +3245,14 @@ test "background pane intents use explicit targets and retry without reselection
     try std.testing.expectEqual(main, server.session.active_window);
 
     const events = server.session.journal.events.items[start..];
-    const kinds = [_]journal.Kind{ .pane_split, .pane_resized, .pane_input_accepted, .window_renamed, .pane_split, .pane_closed, .pane_closed, .pane_closed, .window_closed };
+    const kinds = [_]journal.Kind{ .pane_split, .pane_resized, .window_renamed, .pane_split, .pane_closed, .pane_closed, .pane_closed, .window_closed };
     try std.testing.expectEqual(kinds.len, events.len);
     for (events, kinds) |event, kind| {
         try std.testing.expectEqual(kind, event.kind);
         try std.testing.expectEqual(@as(?session_mod.WindowId, background), event.target.window);
     }
     try std.testing.expectEqual(@as(?layout.PaneId, 0), events[1].target.pane);
-    try std.testing.expectEqual(@as(?layout.PaneId, 0), events[2].target.pane);
-    try std.testing.expectEqual(@as(?layout.PaneId, 0), events[4].split_source);
+    try std.testing.expectEqual(@as(?layout.PaneId, 0), events[3].split_source);
     const sequence = server.session.journal.next_sequence;
     try std.testing.expectEqualDeep(closed, try testControlReply(&server, .pane_close, background, no_pane, "", close_retry));
     try std.testing.expectEqualDeep(resize, try testControlReply(&server, .pane_resize, background, 0, grow_right, resize_retry));
@@ -3356,10 +3368,10 @@ test "ordinary input pressure rejects a whole run and still handles subsequent c
     try server.handleInput(&context, "qz", &effects);
     const pending = pane.handle.?.input.pending();
     if (pending.len != 0) try std.testing.expectEqual(@as(u8, 'z'), pending[pending.len - 1]);
-    try std.testing.expectEqual(sequence + 1, server.session.journal.next_sequence);
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
 }
 
-test "interactive input and rename are rejected without publication at journal capacity" {
+test "interactive input is allowed, but rename is rejected at journal capacity" {
     var server = try testInputServer("/bin/sh");
     defer server.deinit();
     server.session.journal.limit_reached = true;
@@ -3367,15 +3379,19 @@ test "interactive input and rename are rejected without publication at journal c
     const config = config_mod.Config{};
     const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
-    try server.handleInput(&context, "rejected", &effects);
-    try std.testing.expect(!server.session.active().panes.get(0).?.inputPending());
-    try std.testing.expect(effects.redraw);
-    try std.testing.expect(std.mem.startsWith(u8, server.ui.notification_buffer[0..server.ui.notification_len], "Session history full"));
+    const handle = server.session.active().panes.get(0).?.handle.?;
+    try server.handleInput(&context, "ordinary-input-at-capacity", &effects);
+    try expectPaneOutput(handle, "ordinary-input-at-capacity");
+    try std.testing.expect(!effects.redraw);
+    try std.testing.expectEqual(null, server.ui.notification_until_ms);
+    try testControl(&server, .pane_send_keys, server.session.active_window, 0, "\x15send-keys-at-capacity");
+    try expectPaneOutput(handle, "send-keys-at-capacity");
 
     try server.handleInput(&context, &.{ config.prefix, config.binding(.rename_window).keys[0], 'x', config.binding(.rename_accept).keys[0] }, &effects);
     try std.testing.expect(server.ui.mode == .normal);
     try std.testing.expect(!effects.layout_changed);
     try std.testing.expectEqualStrings("main", server.session.active().nameSlice());
+    try std.testing.expect(std.mem.startsWith(u8, server.ui.notification_buffer[0..server.ui.notification_len], "Session history full"));
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
 }
 
@@ -3425,7 +3441,7 @@ test "yanking complete lines in either direction exits copy mode" {
     }
 }
 
-test "paste picker pastes the selected entry with bracketed framing without reordering history" {
+test "paste picker sends the selected entry without reordering or journaling it" {
     const shell = "/bin/sh";
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
@@ -3433,22 +3449,21 @@ test "paste picker pastes the selected entry with bracketed framing without reor
     const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     const window = server.session.active();
     const pane = window.panes.getPtr(window.focused_pane.?).?;
-    const terminal = pane.handle.?.terminal();
+    const handle = pane.handle.?;
+    const terminal = handle.terminal();
     c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
-    _ = try server.session.paste_history.push(server.allocator, "old");
+    _ = try server.session.paste_history.push(server.allocator, "older-picker-entry");
     _ = try server.session.paste_history.push(server.allocator, "newest");
 
     var effects: Server.InputEffects = .{};
-    const before = server.session.journal.events.items.len;
+    const before = server.session.journal.next_sequence;
     try server.handleInput(&context, &.{ config.prefix, '=', 0x0e, 0x1b }, &effects);
     try std.testing.expect(server.ui.mode == .normal);
-    try std.testing.expectEqual(before, server.session.journal.events.items.len);
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try server.handleInput(&context, &.{ config.prefix, '=', 0x0e, '\r' }, &effects);
     try std.testing.expect(server.ui.mode == .normal);
-    const events = server.session.journal.events.items[before..];
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
-    try std.testing.expectEqual("old".len + bracketed_paste.frame_bytes, events[0].detail.bytes);
+    try expectPaneOutput(handle, "older-picker-entry");
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expectEqualStrings("newest", server.session.paste_history.latest());
 }
 
@@ -3540,17 +3555,17 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     // Simulate draining the composed transaction before rendering again.
     server.presentation.render_bytes.clearRetainingCapacity();
 
-    const before = server.session.journal.events.items.len;
+    server.session.journal.limit_reached = true;
+    const before = server.session.journal.next_sequence;
     var effects: Server.InputEffects = .{};
     try server.handleTerminalInput(&context, "\x1b[20", 1, &effects);
-    try server.handleTerminalInput(&context, "0~line 1\n\x01cline 2\x1b[2", 2, &effects);
-    try std.testing.expectEqual(before, server.session.journal.events.items.len);
+    try server.handleTerminalInput(&context, "0~paste-line-1\n\x01cpaste-line-2\x1b[2", 2, &effects);
+    try std.testing.expectEqual(handle.live_ref, server.paste_target.?);
     try server.handleTerminalInput(&context, "01~", 3, &effects);
-    const events = server.session.journal.events.items[before..];
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
-    try std.testing.expectEqual("line 1\n\x01cline 2".len + bracketed_paste.frame_bytes, events[0].detail.bytes);
+    try expectPaneOutput(handle, "paste-line-2");
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(!effects.layout_changed);
+    try std.testing.expect(!effects.redraw);
 
     try server.handleTerminalInput(&context, "\x1b[200~line 1\n", 4, &effects);
     c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.disable.ptr, bracketed_paste.disable.len);
@@ -3558,7 +3573,7 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try std.testing.expect(!server.presentation.bracketed_paste_enabled);
     try std.testing.expect(std.mem.indexOf(u8, server.presentation.render_bytes.items, bracketed_paste.disable) != null);
     try server.handleTerminalInput(&context, "line 2\n\x1b[201~", 5, &effects);
-    try std.testing.expectEqual(before + 1, server.session.journal.events.items.len);
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(effects.redraw);
 }
 
@@ -3581,6 +3596,7 @@ test "an in-flight terminal paste is canceled on focus change even if focus retu
     const before = server.session.journal.next_sequence;
     try server.handleTerminalInput(&context, "\x01c\x1b[201~", 2, &effects);
     try std.testing.expectEqual(before, server.session.journal.next_sequence);
+    try std.testing.expectEqualStrings("Bracketed paste no longer available in this pane", server.ui.notification_buffer[0..server.ui.notification_len]);
     try std.testing.expect(!effects.layout_changed);
 
     try server.handleTerminalInput(&context, "\x1b[200~next paste", 3, &effects);
@@ -3611,6 +3627,7 @@ test "a stale paste target cannot route to a new terminal in the same slot" {
     const before = server.session.journal.next_sequence;
     try server.handleTerminalInput(&context, "\x1b[201~", 2, &effects);
     try std.testing.expectEqual(before, server.session.journal.next_sequence);
+    try std.testing.expectEqualStrings("Bracketed paste no longer available in this pane", server.ui.notification_buffer[0..server.ui.notification_len]);
     try std.testing.expect(server.paste_target == null);
 }
 
@@ -3808,20 +3825,31 @@ test "failed split leaves the tree unchanged and records a diagnostic" {
     try std.testing.expectEqual(error.NoFocusedPane, server.diagnostics.spawn.last_error.?);
 }
 
-test "ordinary input reaches the focused pane as one batch and records one event" {
+fn expectPaneOutput(handle: pane_mod.Handle, text: []const u8) !void {
+    var buffer: [4096]u8 = undefined;
+    for (0..1000) |_| {
+        if (handle.drain() == .bytes) {
+            const capture = try handle.captureTail(24, &buffer);
+            if (std.mem.indexOf(u8, capture.text, text) != null) return;
+        }
+        _ = c.usleep(1_000);
+    }
+    return error.TestExpectedPaneOutput;
+}
+
+test "ordinary input reaches the focused pane without advancing the journal" {
     const shell = "/bin/sh";
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
     const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
 
-    const before = server.session.journal.events.items.len;
+    const before = server.session.journal.next_sequence;
     var effects = Server.InputEffects{};
-    try server.handleInput(&context, "echo hi", &effects);
-    const events = server.session.journal.events.items[before..];
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(journal.Kind.pane_input_accepted, events[0].kind);
-    try std.testing.expectEqual(@as(usize, 7), events[0].detail.bytes);
+    const handle = server.session.active().panes.get(0).?.handle.?;
+    try server.handleInput(&context, "ordinary-input-with-room", &effects);
+    try expectPaneOutput(handle, "ordinary-input-with-room");
+    try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(!effects.redraw);
     try std.testing.expect(!effects.layout_changed);
 }

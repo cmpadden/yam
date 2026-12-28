@@ -785,7 +785,7 @@ test "control pane target is window-scoped and preserves active window" {
     try std.testing.expectError(error.ControlPaneNotFound, client_mod.requestControl(daemon.paths.socketPath().ptr, missing, "\x00"));
 }
 
-test "control send and receipt-only focus do not publish either projection" {
+test "control send leaves the journal unchanged and receipt-only focus does not publish projections" {
     const protocol = @import("protocol.zig");
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
@@ -794,6 +794,11 @@ test "control send and receipt-only focus do not publish either projection" {
     const path = daemon.durability_paths.checkpointPath().ptr;
     const before = (try checkpoint.summary(path)).applied_sequence.?;
     const retry: @import("request_receipt.zig").Request = .{ .id = @splat(1), .base_sequence = before + 1 };
+    const fd = c.yam_state_open_readonly(daemon.durability_paths.eventsPath().ptr);
+    try std.testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    var journal_bytes_before: u64 = 0;
+    try std.testing.expect(c.yam_state_file_size(fd, &journal_bytes_before));
     try registry.remove(daemon.paths.metadataPath().ptr);
     var runner = TestDaemonThread{ .daemon = &daemon };
     try runner.start("/bin/sh");
@@ -803,6 +808,10 @@ test "control send and receipt-only focus do not publish either projection" {
     const sent = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "x");
     try std.testing.expectEqual(target, sent.window_id);
     try std.testing.expectEqual(@as(u32, 0), sent.pane_id);
+    try std.testing.expectError(error.RequestUnsupported, client_mod.requestControlRetry(daemon.paths.socketPath().ptr, request, "x", retry));
+    var journal_bytes_after: u64 = 0;
+    try std.testing.expect(c.yam_state_file_size(fd, &journal_bytes_after));
+    try std.testing.expectEqual(journal_bytes_before, journal_bytes_after);
     try std.testing.expectEqual(before, (try checkpoint.summary(path)).applied_sequence.?);
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
 
@@ -815,7 +824,7 @@ test "control send and receipt-only focus do not publish either projection" {
 
     request.operation = @backingInt(protocol.Control.Operation.window_rename);
     _ = try client_mod.requestControl(daemon.paths.socketPath().ptr, request, "renamed");
-    try std.testing.expectEqual(before + 3, (try checkpoint.summary(path)).applied_sequence.?);
+    try std.testing.expectEqual(before + 2, (try checkpoint.summary(path)).applied_sequence.?);
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
 
     request.operation = @backingInt(protocol.Control.Operation.window_create);
@@ -823,9 +832,8 @@ test "control send and receipt-only focus do not publish either projection" {
     runner.stopAndJoin();
     try std.testing.expectEqual(@as(usize, 2), (try registry.read(daemon.paths.metadataPath().ptr)).window_count);
     const facts = daemon.server.session.journal.eventsSince(before + 1);
-    try std.testing.expectEqual(.pane_input_accepted, facts[0].kind);
-    try std.testing.expectEqual(.request_recorded, facts[1].kind);
-    try std.testing.expectEqual(.window_renamed, facts[2].kind);
+    try std.testing.expectEqual(.request_recorded, facts[0].kind);
+    try std.testing.expectEqual(.window_renamed, facts[1].kind);
 }
 
 test "durable control retry returns its original outcome before and after restart" {
@@ -1031,7 +1039,7 @@ test "full history retains the last exited pane and still allows live deletion" 
     try expectMetadata(&daemon, true, 1);
 
     message.clearRetainingCapacity();
-    // Ordinary input, prefix split, and prefix detach in the same frame.
+    // Input to the closed PTY, prefix split, and prefix detach in one frame.
     try protocol.encodeBytes(.input, "unused\x01v\x01d", &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try client.write(message.items));
     try expectMetadata(&daemon, false, 1);

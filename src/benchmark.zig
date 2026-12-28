@@ -78,9 +78,9 @@ fn benchmarkAttachHandshake() !void {
     report("daemon attach handshake", lifecycle_iterations, total_ns);
 }
 
-/// End-to-end control requests include connection setup, journal persistence,
-/// and acknowledgement. Rename additionally publishes a checkpoint. Samples are
-/// sequential on one warm daemon; no percentile is a shared-CI SLO.
+/// Both control requests include connection setup and acknowledgement. Send-keys
+/// queues live PTY input; rename commits to the journal and publishes a
+/// checkpoint. Samples are sequential on one warm daemon, not a shared-CI SLO.
 fn benchmarkControlLatency() !void {
     const samples = 100;
     var value = try daemon.Daemon.create(std.heap.page_allocator, .{ .columns = 80, .rows = 24 });
@@ -105,7 +105,7 @@ fn benchmarkControlLatency() !void {
     value.deinit();
     // Keep these out of the ns/op + ops/s table parsed by compare-benchmarks.py.
     std.debug.print("\nEnd-to-end control latency (100 sequential requests):\n", .{});
-    reportPercentiles("send-keys (journal, no checkpoint)", &send_times);
+    reportPercentiles("send-keys (live PTY, no journal or checkpoint)", &send_times);
     reportPercentiles("window rename (journal and checkpoint)", &rename_times);
 }
 
@@ -133,9 +133,10 @@ fn benchmarkProtocol() !void {
 fn benchmarkJournal() !void {
     var log = journal.Log.init(std.heap.page_allocator);
     defer log.deinit();
+    // Scroll bookkeeping is non-strict; this in-memory benchmark does no file I/O.
     const started = monotonicNanoseconds();
     for (0..hot_path_iterations) |index| {
-        const sequence = try log.append(.pane_input_accepted, .{ .window = 1, .pane = 2 }, .{ .bytes = index % 4096 });
+        const sequence = try log.append(.pane_scrolled, .{ .window = 1, .pane = 2 }, .{ .scroll_offset = index % 4096 });
         std.mem.doNotOptimizeAway(sequence);
     }
     report("journal in-memory append", hot_path_iterations, monotonicNanoseconds() - started);
