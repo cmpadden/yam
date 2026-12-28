@@ -77,6 +77,10 @@ activity from screen text. Closing the pane removes its report.
 
 ### Copy mode
 
+Copy mode pauses output from the selected pane so its screen and scrollback
+stay stable. Programs that fill the PTY buffer may block on writes until you
+leave copy mode. Other panes continue to update.
+
 | Key | Action |
 | --- | --- |
 | `h` / `j` / `k` / `l` | Move the copy cursor. |

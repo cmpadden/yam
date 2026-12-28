@@ -60,12 +60,16 @@ pub const Poll = struct {
         return self.fds.items.len - 1;
     }
 
-    pub fn registerPanes(self: *Poll, allocator: std.mem.Allocator, windows: *const Windows) !void {
+    pub fn registerPanes(self: *Poll, allocator: std.mem.Allocator, windows: *const Windows, paused: ?pane_mod.LiveRef) !void {
         for (windows, 0..) |*slot, window_index| {
             const window = if (slot.*) |*window| window else continue;
             var iterator = window.panes.iterator();
             while (iterator.next()) |entry| {
                 const handle = entry.value_ptr.handle orelse continue;
+                // With the fd out of the poll set, a noisy pane cannot wake
+                // the loop or change the grid in copy mode. The kernel PTY
+                // queue supplies bounded buffering and backpressure.
+                if (std.meta.eql(paused, @as(?pane_mod.LiveRef, handle.live_ref))) continue;
                 const fd = handle.fd();
                 if (fd < 0) continue;
                 const events: c_short = @intCast(c.POLLIN | if (entry.value_ptr.inputPending()) c.POLLOUT else 0);
@@ -81,7 +85,7 @@ pub const Poll = struct {
 
     /// Flushes pending pane input and drains ready PTY output under a shared
     /// byte budget. Redraw on active output or visible activity changes.
-    pub fn drain(self: *const Poll, windows: *Windows, active_window: session_mod.WindowId, show_activity: bool, paste_target: ?pane_mod.LiveRef, fixed_viewport: ?pane_mod.LiveRef, now_ms: u64) DrainResult {
+    pub fn drain(self: *const Poll, windows: *Windows, active_window: session_mod.WindowId, show_activity: bool, paste_target: ?pane_mod.LiveRef, now_ms: u64) DrainResult {
         var result: DrainResult = .{};
         // Avoid a busy pane monopolizing the event loop. Remaining PTY bytes
         // stay readable and are picked up by the next poll turn.
@@ -101,10 +105,7 @@ pub const Poll = struct {
             // other panes a scheduling point even while a command floods us.
             const active = target.location.window == active_window;
             const previous = if (!result.redraw and !active and show_activity) handle.programStatus().activity() else null;
-            const drained = if (std.meta.eql(fixed_viewport, @as(?pane_mod.LiveRef, handle.live_ref)))
-                handle.drainPreservingViewport()
-            else
-                handle.drain();
+            const drained = handle.drain();
             switch (drained) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);
@@ -229,7 +230,7 @@ test "readiness for a replaced pane does not flush input through a reused fd" {
     var poll: Poll = .{};
     defer poll.deinit(allocator);
     _ = try poll.register(allocator, 42, c.POLLIN);
-    try poll.registerPanes(allocator, &windows);
+    try poll.registerPanes(allocator, &windows, null);
     pane.handle.?.deinit();
     pane.handle = null;
     pane.handle = try pane_mod.Handle.spawn("/bin/sh", 8, 2);
@@ -237,7 +238,7 @@ test "readiness for a replaced pane does not flush input through a reused fd" {
     // Simulate the replacement reusing the fd reported by the snapshot.
     poll.fds.items[1].fd = pane.handle.?.fd();
     poll.fds.items[1].revents = c.POLLOUT;
-    _ = poll.drain(&windows, 0, false, null, null, 1);
+    _ = poll.drain(&windows, 0, false, null, 1);
     try std.testing.expectEqualStrings("queued", pane.handle.?.input.pending());
 }
 
