@@ -6,6 +6,12 @@
 
 yam (yet another multiplexer) is a terminal multiplexer with persistent sessions. It uses `libghostty` for terminal emulation and has built-in, experimental support for [Kitty graphics](ARCHITECTURE.md#kitty-image-presentation).
 
+## Features
+
+- **Agent activity** — See agent status at a glance in the sidebar and window picker via [OSC 7501](docs/usage.md#program-activity).
+- **Durable sessions** — Automatic snapshots and a journal [restore your layout](ARCHITECTURE.md#durability-and-recovery) with fresh shells after a daemon crash.
+- **Agent skills** — The [bundled skill](#agent-skills) lets Pi, Codex, and Claude Code run tasks in nearby panes without stealing focus.
+
 ## Installation
 
 ```sh
