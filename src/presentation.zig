@@ -37,6 +37,9 @@ pub const Presentation = struct {
     /// One ANSI transaction retained while bounded output slices drain.
     render_bytes: ansi.Buffer = .empty,
     images: kitty_output.State = kitty_output.empty,
+    /// Geometry of reusable slots. After resize, keep the IDs for deletion
+    /// but do not assume the outer terminal left the placements intact.
+    image_geometry: ?Size = null,
     render_start: usize = 0,
     /// OSC 52 is retained separately so its protocol chunks cannot interleave
     /// with a frame transaction in the outer terminal stream.
@@ -126,6 +129,7 @@ pub const Presentation = struct {
         self.overlay_damage = prepared.overlay_damage;
         self.separators = prepared.separators;
         prepared.* = undefined;
+        self.image_geometry = null;
         self.title = null;
         self.frame_dirty = true;
         self.full_redraw_pending = true;
@@ -136,6 +140,7 @@ pub const Presentation = struct {
         self.render_bytes.clearRetainingCapacity();
         self.render_start = 0;
         self.images = kitty_output.empty;
+        self.image_geometry = null;
         self.clipboard_bytes.clearRetainingCapacity();
         self.clipboard_start = 0;
         self.pending_desktop_notification = null;
@@ -430,7 +435,9 @@ pub const Presentation = struct {
         }
         try compositor.compose(session.active(), self.separators.items, options.separator_color, options.modal_theme, sidebar, overlay, &self.desired, &self.damage, &self.overlay_damage, full, now_ms);
         const previous_images = self.images;
-        const scene = try compositor.composeImages(session.active(), size, &self.overlay_damage, if (full) &.{} else &previous_images, now_ms);
+        const same_geometry = std.meta.eql(self.image_geometry, @as(?Size, size));
+        const scene = try compositor.composeImages(session.active(), size, &self.overlay_damage, if (same_geometry) &previous_images else &.{}, now_ms);
+        const erase_screen = full and !scene.retainsPlacements();
         self.render_bytes.clearRetainingCapacity();
         self.render_start = 0;
         errdefer self.render_bytes.clearRetainingCapacity();
@@ -439,8 +446,10 @@ pub const Presentation = struct {
         // updates atomically without flicker. Terminals that do not support
         // private mode 2026 safely ignore it.
         try self.render_bytes.appendSlice(allocator, "\x1b[?2026h");
-        if (full) try ansi.fullRedraw(allocator, &self.desired, &self.render_bytes) else try ansi.presentDamaged(allocator, &self.presented, &self.desired, &self.damage, &self.render_bytes);
-        const next_images = try kitty_output.append(allocator, &self.render_bytes, previous_images, &scene, size, full);
+        if (full) {
+            try ansi.fullRedraw(allocator, &self.desired, &self.render_bytes, if (erase_screen) .clear_screen else .preserve_images);
+        } else try ansi.presentDamaged(allocator, &self.presented, &self.desired, &self.damage, &self.render_bytes);
+        const next_images = try kitty_output.append(allocator, &self.render_bytes, previous_images, &scene, size, erase_screen or !same_geometry);
         const name_bytes = @max(window_mod.NameMax, @sizeOf(@FieldType(journal.Event.Detail.Name, "bytes")));
         var title_text: [text_fmt.Format.maxExpandedBytes(name_bytes)]u8 = undefined;
         const title = ansi.Title.fromText(try options.config.terminal_title_format.expand(.{
@@ -472,6 +481,7 @@ pub const Presentation = struct {
         self.title = title;
         self.bracketed_paste_enabled = enable_paste;
         self.images = next_images;
+        self.image_geometry = size;
     }
 };
 

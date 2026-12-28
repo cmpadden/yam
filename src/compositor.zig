@@ -75,21 +75,24 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
 pub fn composeImages(window: *window_mod.Window, geometry: Size, overlay: *const frame.Damage, previous: []const ?graphics.Placement, now_ms: u64) !graphics.Scene {
     var scene: graphics.Scene = .{};
     if (geometry.cell_width == 0 or geometry.cell_height == 0) return scene;
-    var panes = window.panes.iterator();
-    while (panes.next()) |entry| {
-        const pane = entry.value_ptr;
-        if (!pane.open) continue;
-        const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
-        const handle = &(pane.handle orelse continue);
-        if (pane.renderDeferred(now_ms)) {
-            // Do not borrow pixels from a terminal in the middle of a hold.
-            for (previous) |old| if (old) |p| {
-                if (p.pane == entry.key_ptr.* and std.meta.eql(p.pane_rect, rect) and !p.overlapsOverlay(geometry, overlay)) scene.add(p, null);
-            };
-            continue;
+    // Reserve space for held placements first: the attachment owns the only
+    // coherent pixels and we cannot recover them once the slot is erased.
+    for ([_]bool{ true, false }) |held| {
+        var panes = window.panes.iterator();
+        while (panes.next()) |entry| {
+            const pane = entry.value_ptr;
+            if (!pane.open or pane.renderDeferred(now_ms) != held) continue;
+            const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
+            const handle = &(pane.handle orelse continue);
+            if (held) {
+                for (previous) |old| if (old) |p| {
+                    if (std.meta.eql(p.pane, handle.live_ref) and std.meta.eql(p.pane_rect, rect) and !p.overlapsOverlay(geometry, overlay)) scene.add(p, null);
+                };
+            } else {
+                const cache = handle.renderCache();
+                try graphics.collect(&scene, handle.terminal(), cache.state, cache.images, handle.live_ref, rect, geometry, overlay);
+            }
         }
-        const cache = handle.renderCache();
-        try graphics.collect(&scene, handle.terminal(), cache.state, cache.images, entry.key_ptr.*, rect, geometry, overlay);
     }
     return scene;
 }
