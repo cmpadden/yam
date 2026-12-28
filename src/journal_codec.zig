@@ -105,7 +105,7 @@ pub const Kind = enum {
     pane_closed,
     pane_focused,
     pane_resized,
-    pane_input_accepted,
+    pane_input_accepted, // Historical bookkeeping; live input no longer emits this kind.
     pane_scrolled,
     pane_process_exited,
     session_deleted,
@@ -113,8 +113,8 @@ pub const Kind = enum {
     window_layout_changed,
 };
 
-/// Mux facts affect recoverable workspace state. Input/attachment bookkeeping
-/// is intentionally buffered: terminal bytes and process effects are not replay.
+/// Mux facts affect recoverable workspace state. Presentation bookkeeping is
+/// buffered; like historical input events, it does not affect mux replay.
 pub fn changesMuxState(kind: Kind) bool {
     return switch (kind) {
         .session_created, .session_named, .session_deleted, .window_created, .window_closed, .window_selected, .window_renamed, .pane_split, .pane_closed, .pane_focused, .pane_resized, .pane_process_exited, .request_recorded, .window_layout_changed => true,

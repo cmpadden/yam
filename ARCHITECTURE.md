@@ -68,7 +68,9 @@ plus its journal tail, or from complete new-format history if the checkpoint is
 missing or corrupt.
 
 Recovery starts **fresh shells**, not the former commands or processes. Terminal
-input, terminal contents, and external effects are not replayed or undone.
+input (including paste and `send-keys`) goes to a bounded live PTY queue without
+appending to the journal. Old input events are still readable. Terminal input,
+terminal contents, and external effects are not replayed or undone.
 
 An exclusive persistent owner lock protects history independently of runtime
 metadata. Incomplete final transactions are discarded; corrupt complete facts,
@@ -82,10 +84,11 @@ Events are stored under `~/.yam/sessions/<generated-id>/events.log`. History is
 retained up to **16 MiB per session**, including one transaction reserved for
 explicit deletion. The first capacity rejection stops ordinary appends for that
 daemon run (`journal_full=1` in `yam session inspect`), without fencing the
-writer or rewriting history. The daemon rejects unrecordable mux changes and
-pane input; clients can still attach, resize their view, scroll, and detach
-without journaling those presentation events. If a shell exits and cannot be
-closed durably, yam reaps it and closes its PTY but retains its last terminal
+writer or rewriting history. The daemon rejects unrecordable mux changes, but
+pane input still works. Clients can also attach, resize their view, scroll, and
+detach without journaling those presentation events. An uncertain write
+(`journal_needs_recovery=1`) still fences pane input. If a shell exits and cannot
+be closed durably, yam reaps it and closes its PTY but retains its last terminal
 view and layout until deletion or restart. The in-memory event view is bounded.
 `yam session delete <id>` also cleans up retained offline sessions. Legacy TSV
 logs remain readable, but old snapshot-only histories do not retroactively
