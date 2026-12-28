@@ -169,10 +169,18 @@ pub fn parse(bytes: []const u8) !Record {
 }
 
 pub fn read(path: [*:0]const u8) !Record {
+    return (try readOptional(path)) orelse error.RegistryReadFailed;
+}
+
+fn readOptional(path: [*:0]const u8) !?Record {
     var bytes: [record_capacity]u8 = undefined;
-    if (!c.yam_registry_read(path, &bytes, bytes.len)) return error.RegistryReadFailed;
+    switch (c.yam_registry_read(path, &bytes, bytes.len)) {
+        0 => return null,
+        1 => {},
+        else => return error.RegistryReadFailed,
+    }
     const length = std.mem.indexOfScalar(u8, &bytes, 0) orelse return error.RegistryReadFailed;
-    return parse(bytes[0..length]);
+    return try parse(bytes[0..length]);
 }
 
 /// Discovers syntactically valid metadata records. It deliberately does not
@@ -194,23 +202,18 @@ pub const Discovery = struct {
     liveness: Liveness,
 };
 
-/// Refuses to reuse a live or potentially live session identity. A confirmed
-/// stale record authorizes removal of its owner-owned socket before restore;
-/// listener creation itself never unlinks an existing path.
+/// Caller holds the owner lock. Missing metadata can mean the previous owner
+/// died before publishing it; a live endpoint or unreadable record still
+/// prevents cleanup.
 pub fn prepareRestore(id: transport.SessionId) !void {
     const paths = try Paths.init(id);
-    const record = read(paths.metadataPath().ptr) catch |err| switch (err) {
-        error.RegistryReadFailed => return,
-        else => return err,
-    };
-    if (!std.mem.eql(u8, record.id.slice(), id.slice())) return error.InvalidRegistry;
-    switch (liveness(&paths, record)) {
-        .live, .indeterminate => return error.SessionAlreadyLive,
-        .stale => {
-            try transport.removeStaleSocket(paths.socketPath().ptr);
-            try remove(paths.metadataPath().ptr);
-        },
+    const record = try readOptional(paths.metadataPath().ptr);
+    if (record) |value| {
+        if (!std.mem.eql(u8, value.id.slice(), id.slice())) return error.InvalidRegistry;
+        if (liveness(&paths, value) != .stale) return error.SessionAlreadyLive;
     }
+    try transport.removeStaleSocket(paths.socketPath().ptr);
+    if (record != null) try remove(paths.metadataPath().ptr);
 }
 
 /// Reads every trusted metadata file under the runtime root, probes the
@@ -243,7 +246,10 @@ pub fn discover(allocator: std.mem.Allocator) ![]Discovery {
             if (!std.mem.eql(u8, current.id.slice(), record.id.slice())) continue;
             const current_state = liveness(&paths, current);
             if (current_state == .stale) {
-                transport.removeStaleSocket(paths.socketPath().ptr) catch continue;
+                transport.removeStaleSocket(paths.socketPath().ptr) catch {
+                    try results.append(allocator, .{ .record = current, .liveness = .indeterminate });
+                    continue;
+                };
                 remove(paths.metadataPath().ptr) catch continue;
             } else {
                 try results.append(allocator, .{ .record = current, .liveness = current_state });

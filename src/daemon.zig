@@ -319,6 +319,54 @@ test "durable owner lock protects live history even without registry metadata" {
     try std.testing.expect(durability.hasJournal(daemon.durability_paths.eventsPath().ptr));
 }
 
+test "restore reclaims an unpublished orphan socket but preserves live sockets and unreadable metadata" {
+    const size: Size = .{ .columns = 80, .rows = 24 };
+    var original = try Daemon.create(std.testing.allocator, size);
+    const paths = original.paths;
+    defer durability.removeSession(original.durability_paths.eventsPath().ptr);
+    _ = try original.server.session.createWindow("main");
+    try original.publish();
+    try registry.remove(paths.metadataPath().ptr);
+    original.listener.deinit();
+    original.server.deinit();
+    original.owner.deinit();
+
+    // Model the socket left after bind/listen and before metadata publication.
+    // Closing a plain Unix socket leaves its filesystem entry intact.
+    defer _ = c.unlink(paths.socketPath().ptr);
+    const address = try std.Io.net.UnixAddress.init(paths.socketPath());
+    {
+        var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
+        defer listener.deinit(std.testing.io);
+        // A full listen queue must not be mistaken for a missing endpoint.
+        var peers: [4]transport.Connection = undefined;
+        var count: usize = 0;
+        defer for (peers[0..count]) |*peer| peer.deinit();
+        while (count < peers.len) : (count += 1) {
+            peers[count] = transport.Connection.connectNonblocking(paths.socketPath().ptr) catch break;
+        }
+        try std.testing.expect(count > 0 and count < peers.len);
+        try std.testing.expectError(error.StaleSocketRemoveFailed, Daemon.restore(std.testing.allocator, size, paths.id));
+        try std.testing.expectEqual(@as(c_int, 0), c.access(paths.socketPath().ptr, c.F_OK));
+    }
+
+    // An empty metadata file is unreadable, not absent.
+    {
+        const fd = c.open(paths.metadataPath().ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL, @as(c_int, 0o600));
+        try std.testing.expect(fd >= 0);
+        _ = c.close(fd);
+        defer registry.remove(paths.metadataPath().ptr) catch {};
+        try std.testing.expectError(error.RegistryReadFailed, Daemon.restore(std.testing.allocator, size, paths.id));
+        try std.testing.expectEqual(@as(c_int, 0), c.access(paths.metadataPath().ptr, c.F_OK));
+        try std.testing.expectEqual(@as(c_int, 0), c.access(paths.socketPath().ptr, c.F_OK));
+    }
+
+    var restored = try Daemon.restore(std.testing.allocator, size, paths.id);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.server.session.openCount());
+    _ = try registry.read(paths.metadataPath().ptr);
+}
+
 test "checkpoint failure leaves only checkpoint work pending" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();

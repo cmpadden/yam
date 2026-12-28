@@ -60,17 +60,6 @@ bool yam_process_alive(int pid) {
   return errno == EPERM;
 }
 
-bool yam_socket_remove_stale(const char *path) {
-  if (!path)
-    return false;
-  struct stat value;
-  if (lstat(path, &value) != 0)
-    return errno == ENOENT;
-  if (!S_ISSOCK(value.st_mode) || value.st_uid != geteuid())
-    return false;
-  return unlink(path) == 0 || errno == ENOENT;
-}
-
 static bool sync_parent_directory(const char *path);
 
 static int open_private_directory(const char *path) {
@@ -495,25 +484,25 @@ bool yam_registry_publish(const char *path, const char *content) {
   return true;
 }
 
-bool yam_registry_read(const char *path, char *destination,
+int yam_registry_read(const char *path, char *destination,
                        unsigned long capacity) {
   if (!path || !destination || capacity < 2)
-    return false;
-  const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    return -1;
+  const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0)
-    return false;
+    return errno == ENOENT ? 0 : -1;
   struct stat metadata;
   if (fstat(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
       metadata.st_uid != geteuid()) {
     (void)close(fd);
-    return false;
+    return -1;
   }
   const ssize_t count = read(fd, destination, (size_t)capacity - 1);
   const bool closed = close(fd) == 0;
   if (count <= 0 || !closed || (size_t)count == (size_t)capacity - 1)
-    return false;
+    return -1;
   destination[count] = '\0';
-  return true;
+  return 1;
 }
 
 bool yam_registry_list(const char *root, char *destination,
@@ -655,6 +644,38 @@ static bool address_for_path(const char *path, struct sockaddr_un *address,
   return true;
 }
 
+bool yam_socket_remove_stale(const char *path) {
+  struct sockaddr_un address;
+  socklen_t length;
+  if (!address_for_path(path, &address, &length))
+    return false;
+  struct stat value;
+  if (lstat(path, &value) != 0)
+    return errno == ENOENT;
+  if (!S_ISSOCK(value.st_mode) || value.st_uid != geteuid())
+    return false;
+
+  // A stream connect can return ECONNREFUSED when a live listener's queue
+  // is full (Darwin). A datagram connect checks the bound endpoint's type
+  // without entering that queue: a live stream yields EPROTOTYPE, while an
+  // orphaned inode yields ECONNREFUSED. All other outcomes preserve the path.
+  const int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return false;
+  const bool orphaned = set_nonblocking(fd) &&
+      connect(fd, (const struct sockaddr *)&address, length) != 0 &&
+      errno == ECONNREFUSED;
+  (void)close(fd);
+  if (!orphaned)
+    return false;
+  struct stat current;
+  if (lstat(path, &current) != 0)
+    return errno == ENOENT;
+  if (current.st_dev != value.st_dev || current.st_ino != value.st_ino)
+    return false;
+  return unlink(path) == 0 || errno == ENOENT;
+}
+
 YamListener *yam_listener_create(const char *path) {
   struct sockaddr_un address;
   socklen_t length;
@@ -664,7 +685,7 @@ YamListener *yam_listener_create(const char *path) {
   if (fd < 0)
     return NULL;
   // Existing socket paths are never replaced here. Stale removal requires a
-  // separate registry/PID liveness decision before listener creation.
+  // separate liveness decision under the session owner lock.
   if (bind(fd, (const struct sockaddr *)&address, length) != 0) {
     (void)close(fd);
     return NULL;
