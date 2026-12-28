@@ -102,9 +102,9 @@ pub const Poll = struct {
             const active = target.location.window == active_window;
             const previous = if (!result.redraw and !active and show_activity) handle.programStatus().activity() else null;
             const drained = if (std.meta.eql(fixed_viewport, @as(?pane_mod.LiveRef, handle.live_ref)))
-                handle.drainPreservingViewport()
+                handle.drainPreservingViewport(now_ms)
             else
-                handle.drain();
+                handle.drain(now_ms);
             switch (drained) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);

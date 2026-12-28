@@ -1170,7 +1170,12 @@ pub const Server = struct {
             self.presentation.invalidate(self.attached(), effects.redraw, self.bracketedPasteTarget(now_ms) != null);
             try self.queueOutputChunk();
 
-            if (session.openCount() != 0 and self.presentation.due(self.attached(), monotonicMilliseconds())) {
+            const present_at_ms = monotonicMilliseconds();
+            const present_frame = session.openCount() != 0 and self.presentation.due(self.attached(), present_at_ms);
+            // Give progress a turn before preparing the next frame without
+            // making a steady stream of reports postpone that frame.
+            if (self.attached()) try self.presentation.queueProgress(self.allocator, focusedHandle(session), present_at_ms);
+            if (present_frame) {
                 const options = renderOptions(&config, session, &self.ui, self.presentation.full_redraw_pending);
                 try self.render(options);
                 self.presentation.full_redraw_pending = false;
@@ -2088,10 +2093,14 @@ fn windowPosition(session: *const session_mod.Session, id: session_mod.WindowId)
     return null;
 }
 
-fn focusedRef(session: *const session_mod.Session) ?pane_mod.LiveRef {
-    const window = &(session.windows[session.active_window] orelse return null);
+fn focusedHandle(session: *const session_mod.Session) ?pane_mod.Handle {
+    const window = if (session.windows[session.active_window]) |*window| window else return null;
     const pane = window.panes.get(window.focused_pane orelse return null) orelse return null;
-    return (pane.handle orelse return null).live_ref;
+    return pane.handle;
+}
+
+fn focusedRef(session: *const session_mod.Session) ?pane_mod.LiveRef {
+    return if (focusedHandle(session)) |handle| handle.live_ref else null;
 }
 
 fn resizeDirection(config: *const config_mod.Config, byte: u8) ?window_mod.Direction {
@@ -2345,6 +2354,73 @@ test "socket presentation streams large output without interleaving clipboard or
     try server.queueOutputChunk();
     const clipboard = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqualStrings("\x1b]52;c;eWFt\x07", clipboard.payload);
+}
+
+test "focused progress refreshes, coalesces behind output, and does not revive stale reports" {
+    const Step = struct {
+        fn report(handle: pane_mod.Handle, bytes: []const u8) void {
+            c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), bytes.ptr, bytes.len);
+        }
+        fn expect(server: *Server, now_ms: u64, expected: ?[]const u8) !void {
+            const presentation = &server.presentation;
+            try presentation.queueProgress(server.allocator, focusedHandle(&server.session), now_ms);
+            if (expected) |payload| {
+                const frame = (try protocol.decode(&presentation.output.bytes)).?;
+                try std.testing.expectEqual(protocol.Tag.output, frame.tag);
+                try std.testing.expectEqualStrings(payload, frame.payload);
+                presentation.output.clear();
+            } else try std.testing.expectEqual(@as(usize, 0), presentation.output.pending());
+        }
+    };
+    const allocator = std.testing.allocator;
+    var server = try Server.initDetached(allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    const id = try server.session.createWindow("main");
+    try server.session.selectWindow(id);
+    const window = server.session.active();
+    const left = window.focused_pane.?;
+    const right = try window.splitFocused(.horizontal);
+    const a = try pane_mod.Handle.spawn("/bin/sh", 20, 10);
+    try window.attachHandle(left, a);
+    const b = try pane_mod.Handle.spawn("/bin/sh", 20, 10);
+    try window.attachHandle(right, b);
+    window.focused_pane = left;
+
+    Step.report(a, "\x1b]9;4;1;50\x07");
+    try Step.expect(&server, 1, "\x1b]9;4;1;50\x1b\\");
+    Step.report(b, "\x1b]9;4;2\x07");
+    try Step.expect(&server, 2, null);
+    Step.report(a, "\x1b]9;4;1;50\x07");
+    try Step.expect(&server, 3, "\x1b]9;4;1;50\x1b\\");
+    window.focused_pane = right;
+    try Step.expect(&server, 4, "\x1b]9;4;2\x1b\\");
+    window.focused_pane = left;
+    try Step.expect(&server, 5, "\x1b]9;4;1;50\x1b\\");
+
+    try server.presentation.render_bytes.appendSlice(allocator, "frame transaction");
+    Step.report(a, "\x1b]9;4;1;60\x07");
+    try Step.expect(&server, 6, null);
+    Step.report(a, "\x1b]9;4;4;70\x07");
+    try Step.expect(&server, 7, null);
+    var probe: terminal_appearance.Probe = .{};
+    try server.presentation.queueOutputChunk(allocator, &probe, 7);
+    Step.report(a, "\x1b]9;4;3\x07");
+    try Step.expect(&server, 8, "frame transaction");
+    try Step.expect(&server, 9, "\x1b]9;4;3\x1b\\");
+    Step.report(a, "\x1b]9;4;0\x07");
+    try Step.expect(&server, 10, @import("ansi.zig").clear_progress);
+    Step.report(a, "\x1b]9;4;1;\x07");
+    try Step.expect(&server, 11, "\x1b]9;4;1;\x1b\\");
+    Step.report(a, "\x1bc");
+    try Step.expect(&server, 12, @import("ansi.zig").clear_progress);
+
+    window.focused_pane = right;
+    try Step.expect(&server, 14_998, "\x1b]9;4;2\x1b\\");
+    server.presentation.resetAttachment();
+    try Step.expect(&server, 14_999, "\x1b]9;4;2\x1b\\");
+    try Step.expect(&server, 15_000, @import("ansi.zig").clear_progress);
+    server.presentation.resetAttachment();
+    try Step.expect(&server, 15_001, null);
 }
 
 test "server relayout applies split geometry to both pane PTYs" {
@@ -3878,7 +3954,7 @@ test "failed split leaves the tree unchanged and records a diagnostic" {
 fn expectPaneOutput(handle: pane_mod.Handle, text: []const u8) !void {
     var buffer: [4096]u8 = undefined;
     for (0..1000) |_| {
-        if (handle.drain() == .bytes) {
+        if (handle.drain(0) == .bytes) {
             const capture = try handle.captureTail(24, &buffer);
             if (std.mem.indexOf(u8, capture.text, text) != null) return;
         }

@@ -22,6 +22,9 @@ const window_mod = @import("window.zig");
 
 const render_interval_ms: u64 = 8;
 const max_pane_labels = pane_label.keys.len;
+// Match Ghostty's idle lifetime so switching panes cannot revive an old bar.
+const progress_lifetime_ms = 15_000;
+const ProgressKey = struct { owner: pane_mod.LiveRef, revision: u64 };
 
 /// Derived from the active window and attachment. At most one frame and one
 /// clipboard transaction retain bytes while the bounded output queue drains.
@@ -43,6 +46,7 @@ pub const Presentation = struct {
     title: ?ansi.Title = null,
     /// Last paste mode queued for this attachment, derived from the focused pane.
     bracketed_paste_enabled: bool = false,
+    progress_queued: ?ProgressKey = null,
     frame_dirty: bool = false,
     /// Mux chrome can change even when every terminal cell stays clean.
     sidebar_dirty: bool = false,
@@ -130,6 +134,7 @@ pub const Presentation = struct {
         self.clipboard_bytes.clearRetainingCapacity();
         self.clipboard_start = 0;
         self.bracketed_paste_enabled = false;
+        self.progress_queued = null;
         self.title = null;
         self.frame_dirty = false;
         self.full_redraw_pending = false;
@@ -194,6 +199,32 @@ pub const Presentation = struct {
             bytes.clearRetainingCapacity();
             start.* = 0;
         }
+    }
+
+    /// Project the latest focused report only at a transaction boundary. No
+    /// progress bytes or intermediate updates accumulate behind blocked output.
+    pub fn queueProgress(self: *Presentation, allocator: std.mem.Allocator, focused: ?pane_mod.Handle, now_ms: u64) !void {
+        if (self.output.pending() != 0 or self.transactionPending()) return;
+        const report = if (focused) |handle| (if (handle.fd() >= 0) handle.progressReport() else null) else null;
+        if (report) |value| {
+            if (now_ms -| value.reported_at_ms < progress_lifetime_ms) {
+                const key: ProgressKey = .{ .owner = focused.?.live_ref, .revision = value.revision };
+                if (std.meta.eql(self.progress_queued, @as(?ProgressKey, key))) return;
+                var buffer: [16]u8 = undefined;
+                const state = @backingInt(value.state);
+                const bytes = if (value.progress) |percent|
+                    try std.fmt.bufPrint(&buffer, "\x1b]9;4;{d};{d}\x1b\\", .{ state, percent })
+                else
+                    // Ghostty treats omitted .set as 0%, but an empty value as unknown.
+                    try std.fmt.bufPrint(&buffer, "\x1b]9;4;{d}{s}\x1b\\", .{ state, if (value.state == .set) ";" else "" });
+                try self.queueProtocol(allocator, .output, bytes);
+                self.progress_queued = key;
+                return;
+            }
+        }
+        if (self.progress_queued == null) return;
+        try self.queueProtocol(allocator, .output, ansi.clear_progress);
+        self.progress_queued = null;
     }
 
     /// Prepare a terminal-local clipboard write from the canonical session

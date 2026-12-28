@@ -20,9 +20,10 @@ typedef struct {
 } YamProgramStatus;
 
 typedef struct {
-  bool active;
   uint8_t state;
   int8_t progress;
+  uint64_t revision;
+  uint64_t reported_at_ms;
 } YamProgressReport;
 
 typedef struct {
@@ -80,7 +81,7 @@ ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
 
 /// Drain currently available PTY output into libghostty. Returns the byte
 /// count, 0 for EOF, or -1 on error. EAGAIN/EWOULDBLOCK are reported as -2.
-ssize_t yam_pane_drain(YamPane *pane);
+ssize_t yam_pane_drain(YamPane *pane, uint64_t now_ms);
 
 typedef struct {
   int code;   // -1 if the process didn't exit normally or status is unavailable
