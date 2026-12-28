@@ -1,11 +1,12 @@
 const std = @import("std");
-const attachment = @import("attachment.zig");
+const Size = @import("geometry.zig").Size;
 const bracketed_paste = @import("bracketed_paste.zig");
 const config_mod = @import("config.zig");
 const copy_mode = @import("copy_mode.zig");
 const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
+const test_socket = @import("test_socket.zig");
 const pane_runtime = @import("pane_runtime.zig");
 const pane_mod = @import("pane.zig");
 const pane_label = @import("pane_label.zig");
@@ -23,10 +24,6 @@ const handshake_timeout_ms: u64 = 5_000;
 const snapshot_notice_timeout_ms: u64 = 2_000;
 const repeat_time_ms: u64 = 500;
 const max_pane_labels = pane_label.keys.len;
-
-/// Selects whether an in-process terminal disconnect tears down this server
-/// or merely removes its attachment. Socket daemon clients always retain it.
-pub const DisconnectPolicy = enum { stop_session, retain_session };
 
 pub const Presentation = presentation_mod.Presentation;
 
@@ -136,9 +133,8 @@ pub const PendingAttachment = struct {
 
 /// Errors the event loop deliberately tolerates rather than propagates: a
 /// failed peer handshake or a dropped pane write must not take down the
-/// session. A daemon has no stderr and an in-process server's stderr is the
-/// user's terminal, so instead of logging, the loop records the most recent
-/// failure here and surfaces it in the session-details modal.
+/// session. The loop records the most recent failure and surfaces it in the
+/// session-details modal.
 pub const Diagnostics = struct {
     pub const Failure = pane_runtime.Failure;
 
@@ -165,10 +161,8 @@ pub const Publication = struct {
 pub const Server = struct {
     allocator: std.mem.Allocator,
     session: session_mod.Session,
-    attachment: attachment.Slot,
     diagnostics: Diagnostics = .{},
-    /// A socket attachment owns its accepted connection here. Stdio clients
-    /// leave this null because their descriptors are owned by the wrapper.
+    /// The sole live terminal attachment owns its accepted connection here.
     socket_client: ?transport.Connection = null,
     /// Bound the unauthenticated/pre-attach surface to a single socket. A
     /// second candidate is rejected by the listener without disturbing an
@@ -202,13 +196,9 @@ pub const Server = struct {
     running: bool = true,
     poll: pane_runtime.Poll = .{},
     pane_exits: pane_runtime.Exits = .{},
-    /// Session geometry is retained while detached. An attachment replacement
-    /// updates it before the runtime recomputes pane rectangles and emits its
-    /// mandatory full redraw.
-    size: attachment.Size,
+    /// Last committed client geometry, also used to lay out panes while detached.
+    size: Size,
     /// Stable durable identity exported to every pane process as YAM_SESSION.
-    /// In-process sessions leave this null and explicitly clear any inherited
-    /// value in the child.
     session_id: ?[transport.SessionId.length + 1]u8 = null,
     /// Launch defaults are initialized for the daemon run and reused by
     /// control requests, so a script observes the same spawn policy as a
@@ -216,31 +206,24 @@ pub const Server = struct {
     launch_shell: ?[*:0]const u8 = null,
     launch_command: ?[*:0]const u8 = null,
 
-    pub fn init(allocator: std.mem.Allocator, initial_attachment: attachment.Attachment) !Server {
-        var value = try initDetached(allocator, initial_attachment.size);
-        value.attachment = attachment.Slot.init(initial_attachment);
-        return value;
-    }
-
     /// A daemon is allowed to start before its first terminal client connects.
     /// It still needs a nonzero retained geometry to create the initial PTY;
     /// the first attach replaces it and forces a complete redraw.
-    pub fn initDetached(allocator: std.mem.Allocator, size: attachment.Size) !Server {
+    pub fn initDetached(allocator: std.mem.Allocator, size: Size) !Server {
         return initDetachedWithSession(allocator, size, try session_mod.Session.init(allocator));
     }
 
-    pub fn initDetachedForRestore(allocator: std.mem.Allocator, size: attachment.Size) !Server {
+    pub fn initDetachedForRestore(allocator: std.mem.Allocator, size: Size) !Server {
         return initDetachedWithSession(allocator, size, session_mod.Session.initForRestore(allocator));
     }
 
-    fn initDetachedWithSession(allocator: std.mem.Allocator, size: attachment.Size, session: session_mod.Session) !Server {
+    fn initDetachedWithSession(allocator: std.mem.Allocator, size: Size, session: session_mod.Session) !Server {
         var owned_session = session;
         errdefer owned_session.deinit();
         if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
         return .{
             .allocator = allocator,
             .session = owned_session,
-            .attachment = .{ .value = null },
             .presentation = try Presentation.init(allocator, size),
             .size = size,
         };
@@ -277,36 +260,38 @@ pub const Server = struct {
         self.* = undefined;
     }
 
-    /// Replaces the sole client while retaining all session-owned PTYs, panes,
-    /// layouts, and libghostty state. The caller applies the new geometry and
-    /// uses `takeRedraw` before presenting any ANSI bytes.
-    pub fn attach(self: *Server, client: attachment.Attachment) !void {
-        if (self.attachment.attached()) return error.SessionAlreadyAttached;
-        const size_changed = !std.meta.eql(client.size, self.size);
-        if (size_changed) _ = try self.transitionGeometry(client.size);
-        try self.recordClientEvent(.client_attached, .{}, .none);
-        self.attachment.attach(client, &self.presentation.output);
-        self.presentation.resetAttachment();
+    pub fn attached(self: *const Server) bool {
+        return self.socket_client != null;
+    }
+
+    /// Takes ownership of a validated candidate, even if promotion fails.
+    fn attachSocket(self: *Server, connection: transport.Connection, size: Size) !void {
+        var owned = connection;
+        errdefer owned.deinit();
+        if (self.attached()) return error.SessionAlreadyAttached;
+
+        // Stage the first reply before committing geometry or journal facts.
+        // A detached server cannot flush it, and failed promotion discards it.
+        errdefer self.presentation.output.clear();
+        try self.queueAccepted();
+        try self.transitionGeometry(size, .attach);
+
+        self.socket_client = owned;
+        self.appearance_probe.queued = .initial;
         self.cancelCopyMode();
         self.ui.resetForAttach();
-        if (!size_changed) {
-            // The retained frames and pane geometry already have this size.
-            // Attachment requests a full redraw independently, so rebuilding
-            // all frame/row storage here only adds handshake latency.
-            self.presentation.title = null;
-            self.presentation.frame_dirty = true;
-        }
-        _ = self.notifyLifecycle(.{ .registry = true });
+        self.presentation.title = null;
+        self.presentation.frame_dirty = true;
+        self.presentation.full_redraw_pending = true;
     }
 
     pub fn detach(self: *Server) !void {
-        if (!self.attachment.attached()) return;
+        const client = if (self.socket_client) |*value| value else return;
         try self.setSidebar(null);
         self.cancelCopyMode();
-        if (self.socket_client) |*client| client.deinit();
+        client.deinit();
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
-        self.attachment.detach(&self.presentation.output);
         self.terminal_input.reset();
         self.appearance_input = .{};
         self.appearance_probe = .{};
@@ -320,15 +305,19 @@ pub const Server = struct {
     /// Client/presentation bookkeeping is not replayed. At capacity the
     /// transport and view still work; accepted pane input is not exempt.
     fn recordClientEvent(self: *Server, kind: journal.Kind, target: journal.Target, detail: journal.Event.Detail) !void {
-        std.debug.assert(kind == .client_attached or kind == .client_detached or kind == .resized or kind == .pane_scrolled);
-        self.session.record(kind, target, detail) catch |err| switch (err) {
-            error.JournalLimitReached => {}, // Observable through journal_full.
+        try self.recordClientEvents(&.{.{ .kind = kind, .target = target, .detail = detail }});
+    }
+
+    fn recordClientEvents(self: *Server, facts: []const journal.Log.Fact) !void {
+        for (facts) |fact| std.debug.assert(fact.kind == .client_attached or fact.kind == .client_detached or fact.kind == .resized or fact.kind == .pane_scrolled);
+        _ = self.session.journal.appendBatch(facts) catch |err| switch (err) {
+            error.JournalLimitReached => return, // Observable through journal_full.
             else => return err,
         };
     }
 
     /// Installs a daemon-owned observer after Daemon has reached its stable
-    /// address. In-process runtime callers leave it unset.
+    /// address.
     pub fn observeLifecycle(self: *Server, context: *anyopaque, callback: *const fn (*anyopaque, Publication) bool, retry_callback: *const fn (*anyopaque) void) void {
         self.lifecycle_context = context;
         self.lifecycle_callback = callback;
@@ -339,36 +328,6 @@ pub const Server = struct {
         const context = self.lifecycle_context orelse return false;
         const callback = self.lifecycle_callback orelse return false;
         return callback(context, publication);
-    }
-
-    /// Applies the transport policy at a client boundary. A daemon preserves
-    /// session/PTY state on disconnect; the legacy in-process wrapper stops
-    /// only its own loop after the detach event has been recorded.
-    pub fn clientDisconnected(self: *Server, retain_session: bool) !void {
-        if (retain_session) {
-            try self.detach();
-        } else {
-            self.cancelCopyMode();
-            self.paste_target = null;
-            if (self.attachment.attached()) try self.recordClientEvent(.client_detached, .{}, .none);
-            self.stop();
-        }
-    }
-
-    /// Takes ownership of an accepted Unix connection after its attach
-    /// handshake has been validated by the transport dispatcher.
-    pub fn attachSocket(self: *Server, connection: transport.Connection, size: attachment.Size) !void {
-        var owned = connection;
-        errdefer owned.deinit();
-        if (self.attachment.attached()) return error.SessionAlreadyAttached;
-        try self.attach(.{
-            .input_fd = owned.fd(),
-            .output_fd = owned.fd(),
-            .resize_fd = owned.fd(),
-            .size = size,
-        });
-        self.socket_client = owned;
-        self.appearance_probe.queued = .initial;
     }
 
     /// Accepts at most one prospective socket client. The server, rather than
@@ -393,8 +352,8 @@ pub const Server = struct {
         return true;
     }
 
-    /// Takes ownership of one prospective connection. The listener must not
-    /// call this while a client is attached or another handshake is pending.
+    /// Takes ownership of one prospective connection on success, even if a
+    /// different client is already attached.
     pub fn beginHandshake(self: *Server, connection: transport.Connection) !void {
         if (self.pending_attachment != null) return error.HandshakeInProgress;
         self.pending_attachment = .{ .connection = connection, .accepted_at_ms = monotonicMilliseconds() };
@@ -413,11 +372,6 @@ pub const Server = struct {
         var owned = self.pending_attachment.?;
         self.pending_attachment = null;
         defer owned.received.deinit(self.allocator);
-        if (message.tag != .ping and message.tag != .control and message.tag != .control_retry and (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid())) {
-            reject(&owned.connection, self.allocator);
-            owned.connection.deinit();
-            return error.InvalidAttach;
-        }
         if (message.tag == .ping and message.payload.len == 0) {
             defer owned.connection.deinit();
             var reply: std.ArrayListUnmanaged(u8) = .empty;
@@ -470,9 +424,16 @@ pub const Server = struct {
             self.pending_control = control;
             return false;
         }
-        try self.attachHandshake(owned.connection, message);
+        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid()) {
+            reject(&owned.connection, self.allocator);
+            owned.connection.deinit();
+            return error.InvalidAttach;
+        }
+        const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
+        try self.attachSocket(owned.connection, hello.geometry.size());
         protocol.consume(&owned.received, message);
         std.mem.swap(std.ArrayListUnmanaged(u8), &owned.received, &self.active_received);
+        _ = self.notifyLifecycle(.{ .registry = true });
         return true;
     }
 
@@ -490,44 +451,8 @@ pub const Server = struct {
         return true;
     }
 
-    /// Validates the mandatory first message and consumes the connection on
-    /// every path. A failed accepted reply detaches the just-promoted client,
-    /// avoiding an active socket whose acknowledgement was never queued.
-    pub fn attachHandshake(self: *Server, connection: transport.Connection, message: protocol.Decoded) !void {
-        var owned = connection;
-        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) {
-            owned.deinit();
-            return error.InvalidAttach;
-        }
-        const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
-        if (!hello.valid()) {
-            owned.deinit();
-            return error.IncompatibleProtocol;
-        }
-        try self.attachSocket(owned, hello.geometry.size());
-        self.queueAccepted() catch |err| {
-            try self.detach();
-            return err;
-        };
-    }
-
-    /// Reads a prospective client's first envelope without transferring socket
-    /// ownership. The listener retains it until this returns a complete,
-    /// validated attach message, which prevents partial handshakes from
-    /// becoming live session attachments.
-    pub fn readAttach(self: *Server, connection: *transport.Connection, buffered: *std.ArrayListUnmanaged(u8)) !bool {
-        _ = self;
-        const message = try connection.nextFrame(buffered, std.heap.c_allocator) orelse return false;
-        defer protocol.consume(buffered, message);
-        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach)) return error.InvalidAttach;
-        const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
-        if (!hello.valid()) return error.IncompatibleProtocol;
-        return true;
-    }
-
-    /// Reads and dispatches complete frames from the active socket client.
-    /// Raw `.input` payloads are returned to the caller because mux prefix/UI
-    /// dispatch remains part of the ongoing server-loop migration.
+    /// Reads and dispatches one complete frame from the active socket client.
+    /// The caller dispatches and consumes `.input` after observing pane modes.
     pub fn advanceSocket(self: *Server) !?[]const u8 {
         const client = if (self.socket_client) |*value| value else return error.NoSocketClient;
         const message = client.nextFrame(&self.active_received, self.allocator) catch {
@@ -669,7 +594,7 @@ pub const Server = struct {
             if (only_window) |id| if (id >= self.session.windows.len or self.session.windows[id] == null) return error.WindowNotFound;
             if (operation == .session_inspect) {
                 var bytes: [512]u8 = undefined;
-                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\njournal_recovered_tail_bytes={d}\njournal_needs_recovery={d}\njournal_full={d}\njournal_next_sequence={d}\nrequest_sequence_floor={d}\njournal_max_bytes={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attachment.attached()), self.session.journal.recovered_tail_bytes, @intFromBool(self.session.journal.append_failed), @intFromBool(self.session.journal.limit_reached), self.session.journal.next_sequence, self.session.journal.requests.floor, @import("durability.zig").max_journal_bytes }));
+                try reply.appendSlice(self.allocator, try std.fmt.bufPrint(&bytes, "session_id={s}\nwindows={d}\nactive_window={d}\nattached={d}\njournal_recovered_tail_bytes={d}\njournal_needs_recovery={d}\njournal_full={d}\njournal_next_sequence={d}\nrequest_sequence_floor={d}\njournal_max_bytes={d}\n", .{ self.sessionIdSlice(), self.session.openCount(), self.session.active_window, @intFromBool(self.attached()), self.session.journal.recovered_tail_bytes, @intFromBool(self.session.journal.append_failed), @intFromBool(self.session.journal.limit_reached), self.session.journal.next_sequence, self.session.journal.requests.floor, @import("durability.zig").max_journal_bytes }));
             } else if (operation == .pane_list) {
                 const start: usize = if (only_window) |id| windowPosition(&self.session, id) orelse return error.WindowNotFound else 0;
                 const end: usize = if (only_window != null) start + 1 else self.session.order_len;
@@ -795,7 +720,7 @@ pub const Server = struct {
             } else {
                 _ = self.reconcileInputFocus();
             }
-            if (self.attachment.attached()) {
+            if (self.attached()) {
                 self.presentation.frame_dirty = true;
                 if (effects.view == .layout) {
                     self.presentation.full_redraw_pending = true;
@@ -821,8 +746,8 @@ pub const Server = struct {
         const pane = try self.splitPaneWithLaunch(source.window, source.pane, direction, .{ .direct = .{ .argv = launch.argv(), .control = control } }, if (launch.cwd) |cwd| cwd.ptr else null);
         const handle = self.session.windows[source.window].?.panes.get(pane).?.handle.?;
         self.ui.clearLabels();
-        self.presentation.frame_dirty = self.attachment.attached();
-        self.presentation.full_redraw_pending = self.attachment.attached();
+        self.presentation.frame_dirty = self.attached();
+        self.presentation.full_redraw_pending = self.attached();
         _ = self.notifyLifecycle(.{ .checkpoint = true });
         // Once committed, the returned reference is useful even if the child
         // died before release. Its actual waitpid outcome remains observable.
@@ -941,10 +866,12 @@ pub const Server = struct {
     }
 
     fn queueOutputChunk(self: *Server) !void {
-        try self.presentation.queueOutputChunk(self.allocator, self.socket_client != null, &self.appearance_probe, monotonicMilliseconds());
+        if (!self.attached()) return;
+        try self.presentation.queueOutputChunk(self.allocator, &self.appearance_probe, monotonicMilliseconds());
     }
 
     fn queueClipboard(self: *Server, text: []const u8) !void {
+        if (!self.attached()) return;
         if (try self.presentation.prepareClipboard(self.allocator, text)) try self.queueOutputChunk();
     }
 
@@ -953,41 +880,43 @@ pub const Server = struct {
         protocol.consume(&self.active_received, message);
     }
 
-    /// Applies an attached client's current geometry. Socket resize messages
-    /// and the in-process SIGWINCH polling path share this state transition.
-    /// Returns whether a layout/render invalidation was required.
-    pub fn resize(self: *Server, size: attachment.Size) !bool {
+    /// Applies framed geometry and reports whether it changed.
+    pub fn resize(self: *Server, size: Size) !bool {
         if (std.meta.eql(size, self.size)) return false;
-        _ = try self.transitionGeometry(size);
+        try self.transitionGeometry(size, .resize);
         self.ui.clearRepeat();
         self.ui.clearLabels();
         return true;
     }
 
-    fn registerAttachmentPoll(self: *Server) !pane_runtime.AttachmentPoll {
-        const client = self.attachment.value orelse return .{};
-        return self.poll.registerAttachment(self.allocator, client, self.presentation.output.pending() != 0);
-    }
-
-    /// Prepares PTY/layout changes, durably records them, then atomically
-    /// publishes retained geometry and presentation storage.
-    fn transitionGeometry(self: *Server, size: attachment.Size) !bool {
-        var prepared: ?Presentation.PreparedResize = try self.prepareResize(size);
+    /// Prepare PTY/layout changes, record resize and any accompanying attach
+    /// together, then commit retained geometry and presentation storage.
+    fn transitionGeometry(self: *Server, size: Size, reason: enum { attach, resize }) !void {
+        var prepared: ?Presentation.PreparedResize = if (!std.meta.eql(size, self.size)) try self.prepareResize(size) else null;
         defer if (prepared) |*value| value.deinit(self.allocator);
+        var facts: [2]journal.Log.Fact = undefined;
+        var count: usize = 0;
         if (size.columns != self.size.columns or size.rows != self.size.rows) {
-            self.recordClientEvent(.resized, .{}, .{ .resize = .{ .columns = size.columns, .rows = size.rows } }) catch |err| {
-                try self.rollbackRelayout();
-                return err;
-            };
+            facts[count] = .{ .kind = .resized, .detail = .{ .resize = .{ .columns = size.columns, .rows = size.rows } } };
+            count += 1;
         }
-        self.presentation.commitResize(self.allocator, &prepared.?);
-        prepared = null;
-        self.size = size;
-        self.clampCopyCursorToFocusedPane();
-        return true;
+        if (reason == .attach) {
+            facts[count] = .{ .kind = .client_attached };
+            count += 1;
+        }
+        if (count != 0) self.recordClientEvents(facts[0..count]) catch |err| {
+            if (prepared != null) try self.rollbackRelayout();
+            return err;
+        };
+        if (prepared) |*value| {
+            self.presentation.commitResize(self.allocator, value);
+            prepared = null;
+            self.size = size;
+            self.clampCopyCursorToFocusedPane();
+        }
     }
 
-    fn prepareResize(self: *Server, size: attachment.Size) !Presentation.PreparedResize {
+    fn prepareResize(self: *Server, size: Size) !Presentation.PreparedResize {
         if (size.columns < 3 or size.rows == 0) return error.InvalidTerminalSize;
         var prepared = try Presentation.prepareResize(self.allocator, size);
         errdefer prepared.deinit(self.allocator);
@@ -1031,7 +960,7 @@ pub const Server = struct {
 
     /// Outer frame dimensions are retained separately. A rail is optional
     /// chrome, so it must never make any of the session's windows unlayoutable.
-    fn paneBoundsAt(self: *const Server, size: attachment.Size, sidebar_width: ?u16) layout.Rect {
+    fn paneBoundsAt(self: *const Server, size: Size, sidebar_width: ?u16) layout.Rect {
         return presentation_mod.paneBounds(&self.session, size, sidebar_width, null);
     }
 
@@ -1039,7 +968,7 @@ pub const Server = struct {
         return self.paneBoundsAt(self.size, self.ui.sidebar_width);
     }
 
-    fn prepareRelayout(self: *Server, bounds: layout.Rect, size: attachment.Size, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+    fn prepareRelayout(self: *Server, bounds: layout.Rect, size: Size, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         self.relayoutAt(bounds, size, separators) catch |err| {
             try self.rollbackRelayout();
             return err;
@@ -1067,7 +996,7 @@ pub const Server = struct {
         self.ui.mode.copy.clampCursor(rect.width, rect.height);
     }
 
-    fn relayoutAt(self: *Server, bounds: layout.Rect, size: attachment.Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
+    fn relayoutAt(self: *Server, bounds: layout.Rect, size: Size, active_separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         for (&self.session.windows, 0..) |*maybe_window, index| {
             if (maybe_window.*) |*window| {
                 var scratch: std.ArrayListUnmanaged(layout.Separator) = .empty;
@@ -1131,25 +1060,15 @@ pub const Server = struct {
             .bell = self.ui.pending_bell,
         }, now_ms);
         self.ui.pending_bell = false;
-        try self.queueOutputChunk();
     }
 
-    /// Runs all live mux work for an in-process attachment. Terminal setup and
-    /// restoration are deliberately outside this loop in runtime.
-    pub fn run(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy) !void {
-        return self.runWithListener(shell, disconnect_policy, null, null);
-    }
-
-    /// Runs live mux work while polling a Unix listener, pending handshake,
-    /// active client, and every pane PTY in one poll set. This is also the
-    /// daemon entry point; a null listener retains the in-process client mode.
-    pub fn runWithListener(self: *Server, shell: [*:0]const u8, disconnect_policy: DisconnectPolicy, listener: ?*transport.Listener, stop_requested: ?*const std.atomic.Value(bool)) !void {
+    /// Polls the Unix listener, framed clients, and pane PTYs in one loop.
+    pub fn run(self: *Server, shell: [*:0]const u8, listener: *transport.Listener, stop_requested: ?*const std.atomic.Value(bool)) !void {
         const config = config_mod.load();
         const context = InputContext{
             .config = &config,
             .shell = config.shell(shell),
             .command = config.command(),
-            .disconnect_policy = disconnect_policy,
         };
         self.launch_shell = context.shell;
         self.launch_command = context.command;
@@ -1158,7 +1077,6 @@ pub const Server = struct {
             self.launch_command = null;
         }
         const session = &self.session;
-        const attachment_slot = &self.attachment;
         if (session.openCount() == 0) {
             const first_window = try createWindow(session, context.shell, context.command, self.size, "main", self.sessionId());
             try session.selectWindow(first_window);
@@ -1169,12 +1087,6 @@ pub const Server = struct {
         // enters the ordinary PTY poll loop.
         try pane_runtime.spawnMissingPanes(&session.windows, context.shell, self.sessionId(), self.appearance);
         try self.relayout();
-        if (attachment_slot.attached()) {
-            try self.recordClientEvent(.client_attached, .{}, .none);
-            try self.render(RenderOptions.fromConfig(&config, true));
-            self.presentation.markPresented(0);
-        }
-
         // A delete response is the sole terminal acknowledgement that must
         // outlive deletion itself; keep polling until the requester's bounded
         // reply has been accepted by its socket kernel buffer.
@@ -1196,59 +1108,37 @@ pub const Server = struct {
             // Observe ready pane mode changes before routing a framed paste.
             if (self.drainPanes(now_ms)) effects.redraw = true;
 
-            if (poll_set.attachment.input) |input_index| {
-                // One frame per turn bounds socket work under load. A
-                // complete suffix schedules a fresh nonblocking poll so
-                // listener, PTY and presentation work still get a turn.
-                const input_ready = (poll_fds.items[input_index].revents & transport.read_poll_events) != 0 or
-                    self.activeFrameReady();
-                if (input_ready) {
-                    var raw_input: [4096]u8 = undefined;
-                    var socket_input: ?[]const u8 = null;
-                    const input: []const u8 = if (self.socket_client != null) input: {
-                        socket_input = try self.advanceSocket();
-                        break :input socket_input orelse &.{};
-                    } else input: {
-                        const client = attachment_slot.value orelse break :input &.{};
-                        const count = c.read(client.input_fd, &raw_input, raw_input.len);
-                        if (count <= 0) {
-                            try self.clientDisconnected(disconnect_policy == .retain_session);
-                            if (self.shouldStop()) break;
-                            continue;
-                        }
-                        break :input raw_input[0..@intCast(count)];
-                    };
-                    try self.handleTerminalInput(&context, input, now_ms, &effects);
-                    // Prefix detach clears the active receive buffer as part
-                    // of closing the socket, so only consume a still-live
-                    // input envelope.
-                    if (socket_input) |bytes| if (self.socket_client != null) self.consumeSocketInput(bytes);
+            if (poll_set.attachment) |index| {
+                // One frame per turn bounds socket work under load. A complete
+                // suffix schedules a fresh nonblocking poll for the next turn.
+                // A control request serviced above may already have detached
+                // the socket from this poll snapshot.
+                if (self.attached() and ((poll_fds.items[index].revents & transport.read_poll_events) != 0 or self.activeFrameReady())) {
+                    if (try self.advanceSocket()) |input| {
+                        try self.handleTerminalInput(&context, input, now_ms, &effects);
+                        // Prefix detach clears the active receive buffer.
+                        if (self.attached()) self.consumeSocketInput(input);
+                    }
                 }
             }
 
             if (self.terminal_input.expireKeys(now_ms)) |keys| {
                 try self.handleInput(&context, self.appearance_input.flush(), &effects);
-                if (attachment_slot.attached()) try self.handleInput(&context, keys, &effects);
+                if (self.attached()) try self.handleInput(&context, keys, &effects);
             }
             if (self.appearance_input.deadline) |deadline| {
                 if (now_ms >= deadline) try self.handleInput(&context, self.appearance_input.flush(), &effects);
             }
             if (self.appearance_probe.take(now_ms)) |appearance| self.applyAppearance(appearance);
 
-            // Input can detach the client, so output readiness from the same
-            // poll snapshot is handled afterward and only for a still-current
-            // attachment. A socket uses one combined poll entry for both.
-            if (poll_set.attachment.output) |index| {
-                if (attachment_slot.value) |client| {
-                    const events = poll_fds.items[index].revents;
-                    if ((events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) {
-                        // For a socket, the input path owns EOF. Keep later
-                        // frames readable even when this poll reports HUP.
-                        if (self.socket_client == null) try self.clientDisconnected(disconnect_policy == .retain_session);
-                    } else if ((events & c.POLLOUT) != 0) {
-                        const sink: output_queue.Queue.Sink = if (self.socket_client) |*socket| .{ .socket = socket } else .{ .terminal = client.output_fd };
-                        _ = self.presentation.output.flush(sink) catch {
-                            try self.clientDisconnected(disconnect_policy == .retain_session);
+            // Input owns EOF so buffered frames survive POLLHUP. Only write
+            // for a still-current socket after processing input.
+            if (poll_set.attachment) |index| {
+                const events = poll_fds.items[index].revents;
+                if (self.socket_client) |*client| {
+                    if ((events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) == 0 and (events & c.POLLOUT) != 0) {
+                        _ = self.presentation.output.flush(client) catch {
+                            try self.detach();
                         };
                     }
                 }
@@ -1267,44 +1157,27 @@ pub const Server = struct {
                 effects.redraw = true;
             }
 
-            // Socket dimensions are authoritative attach/resize frame data.
-            // A Unix socket is not a TTY, so querying it would fail and must
-            // never overwrite the retained client geometry with the daemon's
-            // initial fallback size.
-            const new_size = if (attachment_slot.value) |client|
-                if (self.socket_client == null) attachment.terminalSize(client.resize_fd, client.graphics_mode) catch self.size else self.size
-            else
-                self.size;
-            const geometry_resized = try self.resize(new_size);
-            if (geometry_resized) effects.layout_changed = true;
-            // A resize prepares the current tree at its new geometry before
-            // committing. Other tree mutations still require an ordinary
-            // relayout before composing this presentation transaction.
+            // Framed resize already commits its relayout. Independent tree
+            // mutations still need relayout before composing a frame.
             if (effects.layout_changed) {
-                if (!geometry_resized) try self.relayout();
+                try self.relayout();
                 effects.redraw = true;
                 self.presentation.full_redraw_pending = true;
             }
             // A detached daemon keeps draining PTYs but has no outer terminal to
             // present to. Discard presentation dirtiness so it cannot turn into a
             // render-interval busy loop or a stale output queue.
-            self.presentation.invalidate(attachment_slot.attached(), effects.redraw, self.bracketedPasteTarget(now_ms) != null);
+            self.presentation.invalidate(self.attached(), effects.redraw, self.bracketedPasteTarget(now_ms) != null);
             try self.queueOutputChunk();
 
-            if (session.openCount() != 0 and self.presentation.due(attachment_slot.attached(), monotonicMilliseconds())) {
-                const full = self.presentation.full_redraw_pending or attachment_slot.takeRedraw();
-                self.render(renderOptions(&config, session, &self.ui, full)) catch |err| switch (err) {
-                    error.Backpressure, error.MessageTooLarge => try self.detach(),
-                    else => return err,
-                };
+            if (session.openCount() != 0 and self.presentation.due(self.attached(), monotonicMilliseconds())) {
+                const options = renderOptions(&config, session, &self.ui, self.presentation.full_redraw_pending);
+                try self.render(options);
                 self.presentation.full_redraw_pending = false;
                 self.presentation.markPresented(monotonicMilliseconds());
+                try self.queueOutputChunk();
             }
         }
-        // A client detach is distinct from deletion. The current in-process
-        // wrapper still tears down its in-memory state after returning, but it
-        // must not forge a deletion event; the daemon will retain it. Explicit
-        // deletion and last-window shutdown emit this event.
         if (session.openCount() == 0 and !self.delete_requested) try session.record(.session_deleted, .{}, .none);
     }
 
@@ -1314,17 +1187,17 @@ pub const Server = struct {
         listener: ?usize,
         pending: ?usize,
         control: ?usize,
-        attachment: pane_runtime.AttachmentPoll,
+        attachment: ?usize,
     };
 
-    fn buildPollSet(self: *Server, listener: ?*transport.Listener) !PollSet {
+    fn buildPollSet(self: *Server, listener: *transport.Listener) !PollSet {
         const allocator = self.allocator;
         self.poll.reset();
         // Do not accept another connection while a handshake or control reply
         // is in flight: let concurrent peers wait in the kernel listen backlog
         // for a fraction of a millisecond instead of rejecting with ControlBusy.
         const listener_index: ?usize = if (self.pending_attachment == null and self.pending_control == null)
-            if (listener) |value| try self.poll.register(allocator, value.fd(), c.POLLIN) else null
+            try self.poll.register(allocator, listener.fd(), c.POLLIN)
         else
             null;
         const pending_index: ?usize = if (self.pending_attachment) |pending|
@@ -1335,18 +1208,21 @@ pub const Server = struct {
             try self.poll.register(allocator, pending.connection.fd(), c.POLLOUT)
         else
             null;
-        const attachment_poll = try self.registerAttachmentPoll();
+        const attachment_poll: ?usize = if (self.socket_client) |client| poll: {
+            const events: c_short = @intCast(c.POLLIN | if (self.presentation.output.pending() != 0) c.POLLOUT else 0);
+            break :poll try self.poll.register(allocator, client.fd(), events);
+        } else null;
         try self.poll.registerPanes(allocator, &self.session.windows);
         return .{ .listener = listener_index, .pending = pending_index, .control = control_index, .attachment = attachment_poll };
     }
 
     /// Accepts a new candidate, advances an in-progress handshake, and expires
     /// a stalled one. Failures are tolerated and recorded in diagnostics.
-    fn serviceListener(self: *Server, listener: ?*transport.Listener, poll_set: PollSet) void {
+    fn serviceListener(self: *Server, listener: *transport.Listener, poll_set: PollSet) void {
         const poll_fds = self.poll.fds.items;
         if (poll_set.listener) |index| {
             if ((poll_fds[index].revents & c.POLLIN) != 0) {
-                _ = self.acceptPending(listener.?) catch |err| self.diagnostics.handshake.record(err);
+                _ = self.acceptPending(listener) catch |err| self.diagnostics.handshake.record(err);
             }
         }
         if (poll_set.pending) |index| {
@@ -1389,7 +1265,7 @@ pub const Server = struct {
 
     fn drainPanes(self: *Server, now_ms: u64) bool {
         const window_picker_open = self.ui.mode == .picker and self.ui.mode.picker == .windows;
-        const show_activity = self.attachment.attached() and (window_picker_open or
+        const show_activity = self.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
         const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, now_ms);
@@ -1484,12 +1360,11 @@ pub const Server = struct {
     // ------------------------------------------------------------------
 
     /// Run-scoped values every input handler needs. `config` is loaded once
-    /// per `runWithListener`, never per byte or per frame.
+    /// per `run`, never per byte or per frame.
     pub const InputContext = struct {
         config: *const config_mod.Config,
         shell: [*:0]const u8,
         command: ?[*:0]const u8,
-        disconnect_policy: DisconnectPolicy,
     };
 
     /// What the loop must do after a batch of input. Handlers only ever set
@@ -1706,7 +1581,7 @@ pub const Server = struct {
                 .keys => |keys| try self.handleTerminalKeys(context, keys, now_ms, effects),
                 .begin => {
                     try self.handleInput(context, self.appearance_input.flush(), effects);
-                    if (self.shouldStop() or !self.attachment.attached()) break;
+                    if (self.shouldStop() or !self.attached()) break;
                     self.paste_target = self.bracketedPasteTarget(now_ms);
                     if (self.ui.mode == .prefix) self.ui.mode = .normal;
                 },
@@ -1727,19 +1602,18 @@ pub const Server = struct {
                     self.showNotice("Incomplete or oversized terminal paste discarded", now_ms, effects);
                 },
             }
-            if (self.shouldStop() or !self.attachment.attached()) break;
+            if (self.shouldStop() or !self.attached()) break;
         }
     }
 
     fn handleTerminalKeys(self: *Server, context: *const InputContext, keys: []const u8, now_ms: u64, effects: *InputEffects) !void {
-        if (self.socket_client == null) return self.handleInput(context, keys, effects);
         var input = keys;
         while (self.appearance_input.next(&input, now_ms)) |event| {
             switch (event) {
                 .keys => |ordinary| try self.handleInput(context, ordinary, effects),
                 .report => |report| self.appearance_probe.receive(report),
             }
-            if (self.shouldStop() or !self.attachment.attached()) break;
+            if (self.shouldStop() or !self.attached()) break;
         }
     }
 
@@ -1820,7 +1694,7 @@ pub const Server = struct {
                 .prefix => {
                     self.ui.mode = .normal;
                     self.handlePrefixCommand(context, byte, now_ms, effects) catch |err| try self.reportInteractiveFailure(err, now_ms, effects);
-                    if (self.shouldStop() or !self.attachment.attached()) break;
+                    if (self.shouldStop() or !self.attached()) break;
                 },
                 .normal => {
                     const consumed = self.handleRepeatByte(config, byte, now_ms, effects) catch |err| consumed: {
@@ -1982,7 +1856,7 @@ pub const Server = struct {
         if (byte == config.prefix) {
             try self.writeInteractive(&.{byte}, now_ms, effects);
         } else if (config.matches(.detach, byte)) {
-            try self.clientDisconnected(context.disconnect_policy == .retain_session);
+            try self.detach();
         } else if (config.matches(.new_window, byte)) {
             var name: [32]u8 = undefined;
             const value = try std.fmt.bufPrint(&name, "window-{d}", .{session.openCount()});
@@ -2165,7 +2039,7 @@ pub const Server = struct {
     }
 };
 
-fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[*:0]const u8, size: attachment.Size, name: []const u8, session_id: ?[*:0]const u8) !session_mod.WindowId {
+fn createWindow(session: *session_mod.Session, shell: [*:0]const u8, command: ?[*:0]const u8, size: Size, name: []const u8, session_id: ?[*:0]const u8) !session_mod.WindowId {
     try session.journal.checkAppendAllowed(false);
     const id = try session.availableWindow();
     var window = window_mod.Window.init(session.allocator, name);
@@ -2255,8 +2129,8 @@ fn writePane(session: *session_mod.Session, target: Server.PaneTarget, bytes: []
     };
 }
 
-fn terminalSize(fd: c_int) !attachment.Size {
-    return attachment.terminalSize(fd, .disabled);
+fn terminalSize(fd: c_int) !Size {
+    return @import("attachment.zig").terminalSize(fd, .disabled);
 }
 
 /// Rejections are terminal: one bounded envelope is attempted and the socket
@@ -2285,7 +2159,7 @@ test "prefix and repeat resize bindings use the configured step" {
     const initial = window.panes.get(0).?.rect.width;
     var config: config_mod.Config = .{};
     config_mod.parseLine(&config, "pane-resize-step = 3");
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     const key = config.binding(.resize_right).keys[0];
     try server.handleInput(&context, &.{ config.prefix, key }, &effects);
@@ -2310,15 +2184,15 @@ test "render emits the configured terminal title only when the payload changes" 
     config_mod.parseLine(&config, "terminal-title-format = #{session_name}:#{window_index} #{window_name}");
     const options = Server.RenderOptions.fromConfig(&config, false);
     try server.render(options);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;work:0 logs\x1b\\"));
-    server.presentation.output.bytes.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.render_bytes.items, "\x1b]2;work:0 logs\x1b\\"));
+    server.presentation.render_bytes.clearRetainingCapacity();
     try server.render(options);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;"));
-    server.presentation.output.bytes.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, server.presentation.render_bytes.items, "\x1b]2;"));
+    server.presentation.render_bytes.clearRetainingCapacity();
 
     try server.session.renameWindow(server.session.active_window, "build");
     try server.render(options);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.output.bytes.items, "\x1b]2;work:0 build\x1b\\"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, server.presentation.render_bytes.items, "\x1b]2;work:0 build\x1b\\"));
     try std.testing.expectEqualStrings("work:0 build", server.presentation.title.?.slice());
 }
 
@@ -2404,28 +2278,25 @@ test "ordinary pane input is batched up to the next prefix" {
     try std.testing.expectEqual(@as(usize, 1), ordinaryInputEnd("x\x01c", 1, 0x01));
 }
 
-test "attachment polling deduplicates a shared socket descriptor" {
-    var server = try Server.init(std.testing.allocator, .{
-        .input_fd = 42,
-        .output_fd = 42,
-        .resize_fd = 42,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+test "the attachment uses one poll entry and requests writes only with queued output" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
-    try server.presentation.output.append(std.testing.allocator, "pending");
+    var peer = try test_socket.attach(&server, server.size);
+    defer peer.deinit();
+    var listener = try transport.Listener.create("/tmp/yam-server-attachment-poll-test.sock");
+    defer listener.deinit();
 
-    server.poll.reset();
-    const indices = try server.registerAttachmentPoll();
-    try std.testing.expectEqual(indices.input, indices.output);
-    try std.testing.expectEqual(@as(usize, 1), server.poll.fds.items.len);
-    try std.testing.expect((server.poll.fds.items[indices.input.?].events & c.POLLIN) != 0);
-    try std.testing.expect((server.poll.fds.items[indices.input.?].events & c.POLLOUT) != 0);
-
-    server.attachment.value.?.output_fd = 43;
-    server.poll.reset();
-    const split_indices = try server.registerAttachmentPoll();
-    try std.testing.expect(split_indices.input != split_indices.output);
+    const attached = (try server.buildPollSet(&listener)).attachment.?;
     try std.testing.expectEqual(@as(usize, 2), server.poll.fds.items.len);
+    try std.testing.expectEqual(server.socket_client.?.fd(), server.poll.fds.items[attached].fd);
+    try std.testing.expectEqual(@as(c_short, c.POLLIN | c.POLLOUT), server.poll.fds.items[attached].events);
+
+    server.presentation.output.clear();
+    const idle = (try server.buildPollSet(&listener)).attachment.?;
+    try std.testing.expectEqual(@as(c_short, c.POLLIN), server.poll.fds.items[idle].events);
+
+    try server.detach();
+    try std.testing.expect((try server.buildPollSet(&listener)).attachment == null);
 }
 
 test "socket presentation streams large output without interleaving clipboard or color probes" {
@@ -2442,6 +2313,9 @@ test "socket presentation streams large output without interleaving clipboard or
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
+    const acceptance = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.accepted, acceptance.tag);
+    server.presentation.output.clear();
     try server.queueOutputChunk();
     const startup = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqualStrings(terminal_appearance.subscribe ++ terminal_appearance.query_colors, startup.payload);
@@ -2478,12 +2352,7 @@ test "socket presentation streams large output without interleaving clipboard or
 
 test "server relayout applies split geometry to both pane PTYs" {
     const shell = "/bin/sh";
-    var server = try Server.init(std.testing.allocator, .{
-        .input_fd = 0,
-        .output_fd = 1,
-        .resize_fd = 0,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     const window_id = try createWindow(&server.session, shell.ptr, null, server.size, "main", null);
     try server.session.selectWindow(window_id);
@@ -2503,7 +2372,7 @@ test "prefix zoom fills the terminal and restores the split view" {
     var server = try testInputServer(shell);
     defer server.deinit();
     const config: config_mod.Config = .{};
-    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null };
     const toggle = &.{ config.prefix, 'z' };
     var effects: Server.InputEffects = .{};
     const window = server.session.active();
@@ -2564,7 +2433,7 @@ test "sidebar toggle resizes PTYs without changing split ratios or journaling" {
     try server.relayout();
     var config: config_mod.Config = .{};
     config_mod.parseLine(&config, "sidebar-width = 34");
-    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null };
     const journal_count = server.session.journal.events.items.len;
     const focus = window.focused_pane.?;
     const ratios = try @import("mux_geometry.zig").capture(&window.tree);
@@ -2713,16 +2582,16 @@ test "failed attach preparation leaves the server detached at its retained size"
     var server = try Server.initDetached(failing.allocator(), .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     const original_cells = server.presentation.desired.cells.ptr;
-    failing.fail_index = failing.alloc_index;
+    // Allow the acceptance envelope and its queue storage, then fail the
+    // first geometry allocation.
+    var pair = try test_socket.Pair.open();
+    defer pair.client.deinit();
+    failing.fail_index = failing.alloc_index + 2;
 
-    try std.testing.expectError(error.OutOfMemory, server.attach(.{
-        .input_fd = 3,
-        .output_fd = 4,
-        .resize_fd = 3,
-        .size = .{ .columns = 120, .rows = 40 },
-    }));
-    try std.testing.expect(!server.attachment.attached());
-    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
+    try std.testing.expectError(error.OutOfMemory, server.attachSocket(pair.incoming, .{ .columns = 120, .rows = 40 }));
+    try std.testing.expectEqual(@as(usize, 0), server.presentation.output.pending());
+    try std.testing.expect(!server.attached());
+    try std.testing.expectEqual(Size{ .columns = 80, .rows = 24 }, server.size);
     try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
 }
 
@@ -2828,52 +2697,69 @@ test "failed rename commit preserves the prior window name" {
     try std.testing.expectEqualStrings("before", server.session.active().nameSlice());
 }
 
-test "failed attach journal write does not install the client" {
+test "failed attach journal write rolls back geometry and closes the candidate" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
-    try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/dev/null/events.log"));
+    const id = try createWindow(&server.session, "/bin/sh", null, server.size, "main", null);
+    try server.session.selectWindow(id);
+    try server.relayout();
+    const pane = server.session.active().panes.getPtr(0).?;
+    const original_rect = pane.rect;
+    const original_pty_size = try terminalSize(pane.handle.?.fd());
+    const original_size = server.size;
+    const original_cells = server.presentation.desired.cells.ptr;
+    const original_sequence = server.session.journal.next_sequence;
 
-    try std.testing.expectError(error.JournalNeedsRecovery, server.attach(.{
-        .input_fd = 3,
-        .output_fd = 4,
-        .resize_fd = 3,
-        .size = .{ .columns = 80, .rows = 24 },
-    }));
-    try std.testing.expect(!server.attachment.attached());
+    const durability = @import("durability.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+    try server.session.journal.enableDurability(paths.eventsPath());
+    var pair = try test_socket.Pair.open();
+    defer pair.client.deinit();
+    try test_socket.sendAttach(&pair.client, .{ .columns = 120, .rows = 40 });
+    try server.beginHandshake(pair.incoming);
+    durability.injectTestFailure(.partial_append);
+    defer durability.injectTestFailure(.none);
+    try std.testing.expectError(error.JournalAppendFailed, server.advanceHandshake());
+    try std.testing.expect(!server.attached());
+    try std.testing.expect(server.pending_attachment == null);
+    try std.testing.expectEqual(original_size, server.size);
+    try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
+    try std.testing.expectEqual(original_rect, pane.rect);
+    try std.testing.expectEqual(original_pty_size, try terminalSize(pane.handle.?.fd()));
+    try std.testing.expectEqual(original_sequence, server.session.journal.next_sequence);
+    try std.testing.expectEqual(original_sequence - 1, (try durability.recoverEventSequence(paths.eventsPath().ptr)).sequence);
+    try std.testing.expectEqual(@as(usize, 0), server.presentation.output.pending());
+    var unused: [1]u8 = undefined;
+    try std.testing.expectEqual(transport.Connection.Read.eof, try pair.client.read(&unused));
 }
 
 test "failed resize journal write rolls back prepared geometry" {
-    var server = try Server.init(std.testing.allocator, .{
-        .input_fd = 1,
-        .output_fd = 2,
-        .resize_fd = 1,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
+    var peer = try test_socket.attach(&server, server.size);
+    defer peer.deinit();
     const original_cells = server.presentation.desired.cells.ptr;
     try std.testing.expectError(error.JournalAppendFailed, server.session.journal.enableDurability("/dev/null/events.log"));
 
     try std.testing.expectError(error.JournalNeedsRecovery, server.resize(.{ .columns = 120, .rows = 40 }));
-    try std.testing.expect(server.attachment.attached());
-    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
+    try std.testing.expect(server.attached());
+    try std.testing.expectEqual(Size{ .columns = 80, .rows = 24 }, server.size);
     try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
 }
 
 test "failed resize preparation retains attachment and geometry" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var server = try Server.init(failing.allocator(), .{
-        .input_fd = 1,
-        .output_fd = 2,
-        .resize_fd = 1,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var server = try Server.initDetached(failing.allocator(), .{ .columns = 80, .rows = 24 });
     defer server.deinit();
+    var peer = try test_socket.attach(&server, server.size);
+    defer peer.deinit();
     const original_cells = server.presentation.desired.cells.ptr;
     failing.fail_index = failing.alloc_index;
 
     try std.testing.expectError(error.OutOfMemory, server.resize(.{ .columns = 120, .rows = 40 }));
-    try std.testing.expect(server.attachment.attached());
-    try std.testing.expectEqual(attachment.Size{ .columns = 80, .rows = 24 }, server.size);
+    try std.testing.expect(server.attached());
+    try std.testing.expectEqual(Size{ .columns = 80, .rows = 24 }, server.size);
     try std.testing.expectEqual(original_cells, server.presentation.desired.cells.ptr);
 }
 
@@ -2881,32 +2767,26 @@ test "detached server accepts its first client" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
 
-    try std.testing.expect(!server.attachment.attached());
-    try server.attach(.{
-        .input_fd = 3,
-        .output_fd = 4,
-        .resize_fd = 3,
-        .size = .{ .columns = 120, .rows = 40 },
-    });
-    try std.testing.expect(server.attachment.attached());
-    try std.testing.expect(server.attachment.takeRedraw());
+    try std.testing.expect(!server.attached());
+    var peer = try test_socket.attach(&server, .{ .columns = 120, .rows = 40 });
+    defer peer.deinit();
+    try std.testing.expect(server.attached());
+    try std.testing.expect(server.presentation.full_redraw_pending);
     try std.testing.expectEqual(journal.Kind.resized, server.session.journal.events.items[1].kind);
     try std.testing.expectEqual(journal.Kind.client_attached, server.session.journal.events.items[2].kind);
+    try std.testing.expectEqual(@as(u8, 2), server.session.journal.events.items[1].batch_count);
+    try std.testing.expectEqual(@as(u8, 1), server.session.journal.events.items[2].batch_index);
 }
 
 test "same-size attach retains presentation storage and requests redraw" {
     var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     const desired_cells = server.presentation.desired.cells.ptr;
-    try server.attach(.{
-        .input_fd = 3,
-        .output_fd = 4,
-        .resize_fd = 3,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var peer = try test_socket.attach(&server, .{ .columns = 80, .rows = 24 });
+    defer peer.deinit();
 
     try std.testing.expectEqual(desired_cells, server.presentation.desired.cells.ptr);
-    try std.testing.expect(server.attachment.takeRedraw());
+    try std.testing.expect(server.presentation.full_redraw_pending);
 }
 
 test "server accepts only one pending socket handshake" {
@@ -3022,28 +2902,6 @@ test "server promotes a complete framed socket attach" {
     server.consumeSocketInput(input);
 }
 
-test "socket attachment retains handshake dimensions without a TTY query" {
-    const path = "/tmp/yam-server-socket-size-test.sock";
-    var listener = try transport.Listener.create(path);
-    defer listener.deinit();
-    var client = try transport.Connection.connect(path);
-    defer client.deinit();
-    var incoming: ?transport.Connection = null;
-    for (0..100) |_| if (listener.accept()) |connection| {
-        incoming = connection;
-        break;
-    };
-    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
-    defer server.deinit();
-    try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 160, .rows = 48 });
-    // This is the same distinction made in runWithListener: socket geometry
-    // is retained because its descriptor has no TIOCGWINSZ state.
-    const new_size = if (server.socket_client == null) terminalSize(server.attachment.value.?.resize_fd) catch server.size else server.size;
-    _ = try server.resize(new_size);
-    try std.testing.expectEqual(@as(u16, 160), server.size.columns);
-    try std.testing.expectEqual(@as(u16, 48), server.size.rows);
-}
-
 test "server dispatches framed socket resize and detach" {
     const path = "/tmp/yam-server-command-test.sock";
     var listener = try transport.Listener.create(path);
@@ -3062,7 +2920,7 @@ test "server dispatches framed socket resize and detach" {
     defer bytes.deinit(std.testing.allocator);
     // Both grid and pixel-only resizes must work with a full output queue.
     try server.presentation.output.bytes.resize(std.testing.allocator, output_queue.max_pending_bytes);
-    for ([_]attachment.Size{
+    for ([_]Size{
         .{ .columns = 100, .rows = 30 },
         .{ .columns = 100, .rows = 30, .cell_width = 9, .cell_height = 18 },
     }) |size| {
@@ -3081,9 +2939,9 @@ test "server dispatches framed socket resize and detach" {
     _ = try client.write(bytes.items);
     for (0..100) |_| {
         _ = try server.advanceSocket();
-        if (!server.attachment.attached()) break;
+        if (!server.attached()) break;
     }
-    try std.testing.expect(!server.attachment.attached());
+    try std.testing.expect(!server.attached());
 }
 
 test "buffered socket work is immediate and survives EOF after a maximum frame" {
@@ -3124,7 +2982,7 @@ test "buffered socket work is immediate and survives EOF after a maximum frame" 
     try std.testing.expectEqualStrings("third", third);
     server.consumeSocketInput(third);
     try std.testing.expect((try server.advanceSocket()) == null);
-    try std.testing.expect(!server.attachment.attached());
+    try std.testing.expect(!server.attached());
 }
 
 test "active socket EOF detaches without deleting session state" {
@@ -3143,7 +3001,7 @@ test "active socket EOF detaches without deleting session state" {
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 80, .rows = 24 });
     client.deinit();
     _ = try server.advanceSocket();
-    try std.testing.expect(!server.attachment.attached());
+    try std.testing.expect(!server.attached());
     try std.testing.expectEqual(@as(usize, 1), server.session.openCount());
 }
 
@@ -3191,33 +3049,45 @@ test "server owns a validated accepted socket attachment" {
     defer server.deinit();
     try server.attachSocket(incoming orelse return error.TestExpectedConnection, .{ .columns = 120, .rows = 40 });
     try std.testing.expect(server.socket_client != null);
-    try std.testing.expect(server.attachment.value.?.input_fd >= 0);
-    try std.testing.expect(server.attachment.value.?.input_fd != client.fd());
+    try std.testing.expect(server.socket_client.?.fd() >= 0);
+    try std.testing.expect(server.socket_client.?.fd() != client.fd());
     try server.detach();
     try std.testing.expect(server.socket_client == null);
 }
 
 test "server retains session state while replacing its sole attachment" {
-    var server = try Server.init(std.testing.allocator, .{
-        .input_fd = 1,
-        .output_fd = 2,
-        .resize_fd = 1,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
     _ = try server.session.createWindow("main");
+    var former = try test_socket.attach(&server, .{ .columns = 90, .rows = 30 });
+    defer former.deinit();
+    server.presentation.output.clear();
+    try server.queueProtocol(.output, "stale");
+    try server.presentation.render_bytes.appendSlice(server.allocator, "old frame");
+    const retained_size = server.size;
+    const original_fd = server.socket_client.?.fd();
+    var challenger = try test_socket.Pair.open();
+    defer challenger.client.deinit();
+    try test_socket.sendAttach(&challenger.client, .{ .columns = 120, .rows = 40 });
+    try server.beginHandshake(challenger.incoming);
+    try std.testing.expectError(error.SessionAlreadyAttached, server.advanceHandshake());
+    try std.testing.expectEqual(retained_size, server.size);
+    try std.testing.expectEqual(original_fd, server.socket_client.?.fd());
+    const queued = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqualStrings("stale", queued.payload);
 
     try server.detach();
-    try std.testing.expect(!server.attachment.attached());
-    try server.attach(.{
-        .input_fd = 3,
-        .output_fd = 4,
-        .resize_fd = 3,
-        .size = .{ .columns = 120, .rows = 40 },
-    });
+    try std.testing.expect(!server.attached());
+    try std.testing.expectEqual(retained_size, server.size);
+    try std.testing.expectEqual(@as(usize, 0), server.presentation.output.pending());
+    try std.testing.expect(!server.presentation.transactionPending());
+    var peer = try test_socket.attach(&server, .{ .columns = 120, .rows = 40 });
+    defer peer.deinit();
     try std.testing.expectEqual(@as(usize, 1), server.session.openCount());
-    try std.testing.expect(server.attachment.takeRedraw());
-    try std.testing.expectEqual(@as(c_int, 4), server.attachment.value.?.output_fd);
+    try std.testing.expect(server.presentation.full_redraw_pending);
+    const first = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.accepted, first.tag);
+    try std.testing.expectEqual(@as(usize, protocol.Header.bytes_len), server.presentation.output.pending());
     try std.testing.expectEqual(@as(u16, 120), server.size.columns);
     try std.testing.expectEqual(@as(u16, 40), server.size.rows);
 }
@@ -3233,16 +3103,13 @@ test "diagnostics count tolerated failures and retain the latest error" {
     try std.testing.expectEqual(@as(u32, 0), diagnostics.pane_input.count);
 }
 
-/// Input-dispatch tests drive `handleInput` directly with a real shell pane,
-/// but no attached terminal and no poll loop.
+/// Input-dispatch tests drive `handleInput` directly with a real shell pane.
+/// No poll loop runs, so the peer can close after the attach handshake.
 fn testInputServer(shell: [*:0]const u8) !Server {
-    var server = try Server.init(std.testing.allocator, .{
-        .input_fd = 0,
-        .output_fd = 1,
-        .resize_fd = 0,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     errdefer server.deinit();
+    var peer = try test_socket.attach(&server, server.size);
+    defer peer.deinit();
     const window_id = try createWindow(&server.session, shell, null, server.size, "main", null);
     try server.session.selectWindow(window_id);
     try server.relayout();
@@ -3280,7 +3147,7 @@ fn testStartCopy(server: *Server) !pane_mod.Handle {
     const text = "search term";
     c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, &[_]u8{ config.prefix, '[' } ++ "/term\rVg", &effects);
     try std.testing.expectEqual(handle.live_ref, server.ui.mode.copy.owner);
@@ -3387,7 +3254,7 @@ test "interactive focus and repeat resize commit the resolved pane" {
     try server.relayout();
     const window = server.session.active();
     const config: config_mod.Config = .{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     const focus_left = config.binding(.focus_left).keys[0];
     const resize_right = config.binding(.resize_right).keys[0];
     var effects: Server.InputEffects = .{};
@@ -3466,13 +3333,10 @@ test "copy state is released at detach and at ordinary or retained process exit"
 }
 
 test "ordinary input pressure rejects a whole run and still handles subsequent commands" {
-    var server = try Server.init(std.testing.allocator, .{
-        .input_fd = 0,
-        .output_fd = 1,
-        .resize_fd = 0,
-        .size = .{ .columns = 80, .rows = 24 },
-    });
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer server.deinit();
+    var peer = try test_socket.attach(&server, server.size);
+    defer peer.deinit();
     _ = try server.session.createWindow("main");
     const pane = server.session.active().panes.getPtr(0).?;
     pane.handle = try pane_mod.Handle.spawn("/bin/sh", 80, 24);
@@ -3480,7 +3344,7 @@ test "ordinary input pressure rejects a whole run and still handles subsequent c
     try pane.queueInput(accepted);
     const sequence = server.session.journal.next_sequence;
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, &.{ 'a', 'b', config.prefix, config.binding(.session_details).keys[0] }, &effects);
     try std.testing.expectEqualStrings(accepted, pane.handle.?.input.pending());
@@ -3501,7 +3365,7 @@ test "interactive input and rename are rejected without publication at journal c
     server.session.journal.limit_reached = true;
     const sequence = server.session.journal.next_sequence;
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, "rejected", &effects);
     try std.testing.expect(!server.session.active().panes.get(0).?.inputPending());
@@ -3521,7 +3385,7 @@ test "linewise visual selection moves its endpoint to the line end" {
     defer server.deinit();
     const config = config_mod.Config{};
     var effects = Server.InputEffects{};
-    try server.handleInput(&.{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session }, &.{ config.prefix, '[' }, &effects);
+    try server.handleInput(&.{ .config = &config, .shell = shell.ptr, .command = null }, &.{ config.prefix, '[' }, &effects);
     server.ui.mode.copy.cursor.x = 17;
     server.ui.mode.copy.cursor.y = 12;
 
@@ -3537,7 +3401,7 @@ test "yanking complete lines in either direction exits copy mode" {
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     const window = server.session.active();
     const handle = window.panes.get(window.focused_pane.?).?.handle.?;
     const text = "aaaa\r\nbbbb\r\ncccc";
@@ -3566,7 +3430,7 @@ test "paste picker pastes the selected entry with bracketed framing without reor
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     const window = server.session.active();
     const pane = window.panes.getPtr(window.focused_pane.?).?;
     const terminal = pane.handle.?.terminal();
@@ -3593,7 +3457,7 @@ test "layout picker previews without mutation and commits an arrangement that su
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, &.{ config.prefix, 'v' }, &effects);
     const window = server.session.active();
@@ -3644,7 +3508,7 @@ test "oversized paste is rejected without changing the yank buffer or queueing p
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     const text = try std.testing.allocator.alloc(u8, window_mod.Pane.max_input_bytes + 1);
     defer std.testing.allocator.free(text);
     @memset(text, 'A');
@@ -3664,7 +3528,7 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     const options = Server.RenderOptions.fromConfig(&config, false);
     const window = server.session.active();
     const handle = window.panes.get(window.focused_pane.?).?.handle.?;
@@ -3672,10 +3536,9 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
     try server.render(options);
     try std.testing.expect(server.presentation.bracketed_paste_enabled);
-    try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, bracketed_paste.enable) != null);
-    // The event loop drains the previous presentation before starting another.
-    try std.testing.expect(!server.presentation.transactionPending());
-    server.presentation.output.bytes.clearRetainingCapacity();
+    try std.testing.expect(std.mem.indexOf(u8, server.presentation.render_bytes.items, bracketed_paste.enable) != null);
+    // Simulate draining the composed transaction before rendering again.
+    server.presentation.render_bytes.clearRetainingCapacity();
 
     const before = server.session.journal.events.items.len;
     var effects: Server.InputEffects = .{};
@@ -3693,7 +3556,7 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.disable.ptr, bracketed_paste.disable.len);
     try server.render(options);
     try std.testing.expect(!server.presentation.bracketed_paste_enabled);
-    try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, bracketed_paste.disable) != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.presentation.render_bytes.items, bracketed_paste.disable) != null);
     try server.handleTerminalInput(&context, "line 2\n\x1b[201~", 5, &effects);
     try std.testing.expectEqual(before + 1, server.session.journal.events.items.len);
     try std.testing.expect(effects.redraw);
@@ -3708,7 +3571,7 @@ test "an in-flight terminal paste is canceled on focus change even if focus retu
     const terminal = server.session.active().panes.get(0).?.handle.?.terminal();
     c.ghostty_terminal_vt_write(@ptrCast(terminal), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleTerminalInput(&context, "\x1b[200~paste", 1, &effects);
     try std.testing.expectEqual(focusedRef(&server.session), server.paste_target);
@@ -3736,7 +3599,7 @@ test "a stale paste target cannot route to a new terminal in the same slot" {
     const original = server.session.active().panes.get(0).?.handle.?;
     c.ghostty_terminal_vt_write(@ptrCast(original.terminal()), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleTerminalInput(&context, "\x1b[200~stale", 1, &effects);
     try std.testing.expectEqual(original.live_ref, server.paste_target.?);
@@ -3788,7 +3651,7 @@ test "shrinking the terminal keeps copy mode cursor motions in bounds" {
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
     var effects = Server.InputEffects{};
     try server.handleInput(&context, &.{ config.prefix, '[', '$', 'G' }, &effects);
     try std.testing.expect(try server.resize(.{ .columns = 40, .rows = 10 }));
@@ -3805,7 +3668,7 @@ test "prefix snapshot command requests a checkpoint without changing the layout"
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
 
     var effects = Server.InputEffects{};
     try server.handleInput(&context, &.{ config.prefix, 'S' }, &effects);
@@ -3819,7 +3682,7 @@ test "prefix commands open and dismiss modals and rename the window" {
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
 
     // Prefix then `?` opens session details; any bound key dismisses it.
     var effects = Server.InputEffects{};
@@ -3852,7 +3715,7 @@ test "active modes consume prefix bytes until dismissed in the same input batch"
     var server = try testInputServer("/bin/sh");
     defer server.deinit();
     const config: config_mod.Config = .{};
-    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     try server.handleInput(&context, &.{ config.prefix, 'w', config.prefix, '?' }, &effects);
     try std.testing.expect(server.ui.mode == .picker);
@@ -3873,7 +3736,7 @@ test "prefix split creates a pane with its own process and prefix close removes 
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
 
     var effects = Server.InputEffects{};
     try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
@@ -3914,7 +3777,7 @@ test "prefix split inherits the focused shell cwd without an OSC report" {
     try waitForPaneCwd(source, "/dev");
 
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell, .command = null };
     var effects = Server.InputEffects{};
     try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
     try std.testing.expect(effects.layout_changed);
@@ -3929,7 +3792,7 @@ test "failed split leaves the tree unchanged and records a diagnostic" {
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
 
     // Without a focused pane there is nothing to split. The command is
     // tolerated: no tree change, no error escapes, and the failure is visible.
@@ -3950,7 +3813,7 @@ test "ordinary input reaches the focused pane as one batch and records one event
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     const config = config_mod.Config{};
-    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &config, .shell = shell.ptr, .command = null };
 
     const before = server.session.journal.events.items.len;
     var effects = Server.InputEffects{};
@@ -3990,7 +3853,7 @@ test "control session_delete does not wait for unread attachment presentation by
     var server = try testInputServer(shell.ptr);
     defer server.deinit();
     server.launch_shell = shell.ptr;
-    try server.presentation.output.append(std.testing.allocator, "unread-ansi-frame");
+    try server.queueProtocol(.output, "unread-ansi-frame");
     try std.testing.expect(server.presentation.output.pending() != 0);
 
     var control = PendingControl{ .connection = undefined };

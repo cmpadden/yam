@@ -1,5 +1,5 @@
 const std = @import("std");
-const attachment = @import("attachment.zig");
+const Size = @import("geometry.zig").Size;
 const client_mod = @import("client.zig");
 const checkpoint = @import("checkpoint.zig");
 const registry = @import("registry.zig");
@@ -26,11 +26,11 @@ pub const Daemon = struct {
 
     pub const PersistenceHealth = struct { pending: bool, last_error: ?anyerror };
 
-    pub fn create(allocator: std.mem.Allocator, size: attachment.Size) !Daemon {
+    pub fn create(allocator: std.mem.Allocator, size: Size) !Daemon {
         return createNamed(allocator, size, "session");
     }
 
-    pub fn createNamed(allocator: std.mem.Allocator, size: attachment.Size, name: []const u8) !Daemon {
+    pub fn createNamed(allocator: std.mem.Allocator, size: Size, name: []const u8) !Daemon {
         var value = try prepareNew(allocator, size, name);
         errdefer value.deinit();
         try value.publish();
@@ -40,11 +40,11 @@ pub const Daemon = struct {
     /// The launching client already knows the socket path. Let the daemon
     /// publish once it has installed the initial window, rather than writing
     /// an empty checkpoint and advertising the foreground process's PID.
-    pub fn prepareNew(allocator: std.mem.Allocator, size: attachment.Size, name: []const u8) !Daemon {
+    pub fn prepareNew(allocator: std.mem.Allocator, size: Size, name: []const u8) !Daemon {
         return createUnpublished(allocator, size, try transport.SessionId.generate(), name, false, null);
     }
 
-    fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8, restoring: bool, owned: ?durability.Owner) !Daemon {
+    fn createUnpublished(allocator: std.mem.Allocator, size: Size, id: transport.SessionId, name: []const u8, restoring: bool, owned: ?durability.Owner) !Daemon {
         var owner = owned;
         errdefer if (owner) |*value| value.deinit();
         if (name.len == 0 or name.len > 63 or !std.unicode.utf8ValidateSlice(name) or std.mem.indexOfAny(u8, name, "\n\r\t\x00") != null) return error.InvalidSessionName;
@@ -80,7 +80,7 @@ pub const Daemon = struct {
 
     /// Rehydrates only yam-owned metadata from a checkpoint. The server will
     /// spawn fresh shells for its restored panes when its loop starts.
-    pub fn restore(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId) !Daemon {
+    pub fn restore(allocator: std.mem.Allocator, size: Size, id: transport.SessionId) !Daemon {
         const paths = try durability.Paths.init(id);
         var owner = try durability.Owner.acquire(paths.ownerPath().ptr);
         defer owner.deinit();
@@ -134,7 +134,7 @@ pub const Daemon = struct {
     /// assertion cannot leave a daemon thread running indefinitely.
     pub fn runUntil(self: *Daemon, shell: [*:0]const u8, stop_requested: ?*const std.atomic.Value(bool)) !void {
         self.server.observeLifecycle(self, publishLifecycle, retryPublicationLifecycle);
-        try self.server.runWithListener(shell, .retain_session, &self.listener, stop_requested);
+        try self.server.run(shell, &self.listener, stop_requested);
         // A normal delete or final-window shutdown has no live session to
         // retain. Crash paths do not execute this cleanup and leave only the
         // persistent diagnostic record; registry discovery never calls it.
@@ -179,25 +179,19 @@ pub const Daemon = struct {
         self.last_publish_error = failure;
     }
 
-    /// Advances listener-side lifecycle work. The later server tick will call
-    /// this alongside PTY polling; keeping it on Daemon ensures discovery
-    /// metadata changes only after authoritative socket state transitions.
-    pub fn advanceListener(self: *Daemon, now_ms: u64) !void {
-        const was_attached = self.server.attachment.attached();
+    // Step the transport without running the poll loop in lifecycle tests.
+    fn advanceListener(self: *Daemon, now_ms: u64) !void {
+        const was_attached = self.server.attached();
         _ = try self.server.acceptPending(&self.listener);
         _ = self.server.expirePendingHandshake(now_ms);
         if (self.server.pending_attachment != null) _ = self.server.advanceHandshake() catch {};
-        if (was_attached != self.server.attachment.attached()) try self.publishRegistry();
+        if (was_attached != self.server.attached()) try self.publishRegistry();
     }
 
-    /// Advances an attached client's framed command stream. It is deliberately
-    /// separate from listener acceptance so the eventual PTY poll tick can
-    /// dispatch raw input payloads between both transport phases.
-    pub fn advanceActive(self: *Daemon) !?[]const u8 {
-        if (!self.server.attachment.attached() or self.server.socket_client == null) return null;
-        const was_attached = self.server.attachment.attached();
+    fn advanceActive(self: *Daemon) !?[]const u8 {
+        if (!self.server.attached()) return null;
         const input = try self.server.advanceSocket();
-        if (was_attached != self.server.attachment.attached()) try self.publishRegistry();
+        if (!self.server.attached()) try self.publishRegistry();
         return input;
     }
 
@@ -217,7 +211,7 @@ pub const Daemon = struct {
             .pid = registry.currentPid(),
             .created_unix_seconds = self.created_unix_seconds,
             .window_count = self.server.session.openCount(),
-            .attached = self.server.attachment.attached(),
+            .attached = self.server.attached(),
             .name = self.server.session.name.?.bytes,
             .name_len = self.server.session.name.?.length,
             .backend_version = registry.BackendVersion.parse(@import("build_options").version),
@@ -299,7 +293,7 @@ fn expectRuntimeRemoved(daemon: *const Daemon) !void {
 }
 
 test "new CLI session publishes only after its first window is installed" {
-    const size: attachment.Size = .{ .columns = 120, .rows = 36 };
+    const size: Size = .{ .columns = 120, .rows = 36 };
     var value = try Daemon.prepareNew(std.testing.allocator, size, "startup");
     defer value.deinit();
     try std.testing.expectError(error.RegistryReadFailed, registry.read(value.paths.metadataPath().ptr));
@@ -348,13 +342,17 @@ test "checkpoint failure leaves only checkpoint work pending" {
 }
 
 test "attachment changes publish discovery without advancing the checkpoint" {
-    const size: attachment.Size = .{ .columns = 80, .rows = 24 };
+    const size: Size = .{ .columns = 80, .rows = 24 };
     var daemon = try Daemon.create(std.testing.allocator, size);
     defer daemon.deinit();
     daemon.server.observeLifecycle(&daemon, Daemon.publishLifecycle, Daemon.retryPublicationLifecycle);
     const path = daemon.durability_paths.checkpointPath().ptr;
     const before = (try checkpoint.summary(path)).applied_sequence;
-    try daemon.server.attach(.{ .input_fd = 0, .output_fd = 1, .resize_fd = 0, .size = size });
+    var peer = try transport.Connection.connect(daemon.paths.socketPath().ptr);
+    defer peer.deinit();
+    try @import("test_socket.zig").sendAttach(&peer, size);
+    try std.testing.expect(try daemon.server.acceptPending(&daemon.listener));
+    try std.testing.expect(try daemon.server.advanceHandshake());
     try std.testing.expect((try registry.read(daemon.paths.metadataPath().ptr)).attached);
     try std.testing.expectEqual(before, (try checkpoint.summary(path)).applied_sequence);
     try daemon.server.detach();
@@ -655,9 +653,9 @@ test "daemon promotes a listener client and refreshes attached metadata" {
     _ = try client.write(hello.items);
     for (0..100) |_| {
         try daemon.advanceListener(0);
-        if (daemon.server.attachment.attached()) break;
+        if (daemon.server.attached()) break;
     }
-    try std.testing.expect(daemon.server.attachment.attached());
+    try std.testing.expect(daemon.server.attached());
 }
 
 test "daemon refreshes attached state after socket detach" {
@@ -672,16 +670,16 @@ test "daemon refreshes attached state after socket detach" {
     _ = try client.write(hello.items);
     for (0..100) |_| {
         try daemon.advanceListener(0);
-        if (daemon.server.attachment.attached()) break;
+        if (daemon.server.attached()) break;
     }
     hello.clearRetainingCapacity();
     try protocol.encodeBytes(.detach, "", &hello, std.testing.allocator);
     _ = try client.write(hello.items);
     for (0..100) |_| {
         _ = try daemon.advanceActive();
-        if (!daemon.server.attachment.attached()) break;
+        if (!daemon.server.attached()) break;
     }
-    try std.testing.expect(!daemon.server.attachment.attached());
+    try std.testing.expect(!daemon.server.attached());
 }
 
 test "daemon socket client can detach and reattach the retained session" {
@@ -698,9 +696,9 @@ test "daemon socket client can detach and reattach the retained session" {
     _ = try first.write(hello.items);
     for (0..100) |_| {
         try daemon.advanceListener(0);
-        if (daemon.server.attachment.attached()) break;
+        if (daemon.server.attached()) break;
     }
-    try std.testing.expect(daemon.server.attachment.attached());
+    try std.testing.expect(daemon.server.attached());
     try std.testing.expectEqual(@as(usize, 1), daemon.server.session.openCount());
 
     hello.clearRetainingCapacity();
@@ -708,9 +706,9 @@ test "daemon socket client can detach and reattach the retained session" {
     _ = try first.write(hello.items);
     for (0..100) |_| {
         _ = try daemon.advanceActive();
-        if (!daemon.server.attachment.attached()) break;
+        if (!daemon.server.attached()) break;
     }
-    try std.testing.expect(!daemon.server.attachment.attached());
+    try std.testing.expect(!daemon.server.attached());
 
     var second = try transport.Connection.connect(daemon.paths.socketPath().ptr);
     defer second.deinit();
@@ -719,9 +717,9 @@ test "daemon socket client can detach and reattach the retained session" {
     _ = try second.write(hello.items);
     for (0..100) |_| {
         try daemon.advanceListener(0);
-        if (daemon.server.attachment.attached()) break;
+        if (daemon.server.attached()) break;
     }
-    try std.testing.expect(daemon.server.attachment.attached());
+    try std.testing.expect(daemon.server.attached());
     try std.testing.expectEqual(@as(usize, 1), daemon.server.session.openCount());
     try std.testing.expectEqual(@as(u16, 120), daemon.server.size.columns);
 }
@@ -958,7 +956,19 @@ test "live daemon poll loop accepts, detaches, and reattaches socket clients" {
     message.clearRetainingCapacity();
     try protocol.encodeFixed(protocol.Attach, .attach, protocol.Attach.init(120, 40), &message, std.testing.allocator);
     try std.testing.expectEqual(message.items.len, try second.write(message.items));
-    try expectAccepted(&second);
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(std.testing.allocator);
+    const deadline = transport.monotonicMilliseconds() + 5_000;
+    const accepted = try second.waitFrame(&received, std.testing.allocator, deadline);
+    try std.testing.expectEqual(protocol.Tag.accepted, accepted.tag);
+    protocol.consume(&received, accepted);
+    const probe = try second.waitFrame(&received, std.testing.allocator, deadline);
+    try std.testing.expectEqual(protocol.Tag.output, probe.tag);
+    try std.testing.expectEqualStrings(@import("terminal_appearance.zig").subscribe ++ @import("terminal_appearance.zig").query_colors, probe.payload);
+    protocol.consume(&received, probe);
+    const redraw = try second.waitFrame(&received, std.testing.allocator, deadline);
+    try std.testing.expectEqual(protocol.Tag.output, redraw.tag);
+    try std.testing.expect(std.mem.indexOf(u8, redraw.payload, "\x1b[2J") != null);
     try expectMetadata(&daemon, true, 1);
 
     // Window creation is a server-owned layout mutation; its metadata must be

@@ -123,12 +123,17 @@ pub const Presentation = struct {
     }
 
     pub fn resetAttachment(self: *Presentation) void {
+        self.output.clear();
         self.render_bytes.clearRetainingCapacity();
         self.render_start = 0;
         self.images = kitty_output.empty;
         self.clipboard_bytes.clearRetainingCapacity();
         self.clipboard_start = 0;
         self.bracketed_paste_enabled = false;
+        self.title = null;
+        self.frame_dirty = false;
+        self.full_redraw_pending = false;
+        self.last_render_ms = 0;
     }
 
     /// Present immediately after idle. While a transaction drains, retain
@@ -168,7 +173,7 @@ pub const Presentation = struct {
 
     /// Drain each transaction completely before starting the next; slicing a
     /// Kitty APC or OSC 52 across writes is fine, splicing them is not.
-    pub fn queueOutputChunk(self: *Presentation, allocator: std.mem.Allocator, framed: bool, probe: *terminal_appearance.Probe, now_ms: u64) !void {
+    pub fn queueOutputChunk(self: *Presentation, allocator: std.mem.Allocator, probe: *terminal_appearance.Probe, now_ms: u64) !void {
         if (self.output.pending() != 0) return;
         if (self.render_start == 0 and self.clipboard_start == 0) {
             if (probe.queued) |request| {
@@ -183,8 +188,7 @@ pub const Presentation = struct {
         const start = if (clipboard) &self.clipboard_start else &self.render_start;
         if (start.* >= bytes.items.len) return;
         const end = @min(bytes.items.len, start.* + protocol.max_payload_bytes);
-        const slice = bytes.items[start.*..end];
-        if (framed) try self.queueProtocol(allocator, .output, slice) else try self.output.appendBounded(allocator, slice);
+        try self.queueProtocol(allocator, .output, bytes.items[start.*..end]);
         start.* = end;
         if (end == bytes.items.len) {
             bytes.clearRetainingCapacity();
@@ -560,7 +564,7 @@ test "presentation coalesces dirty frames until both cadence and output allow re
     try presentation.render_bytes.appendSlice(allocator, "frame");
     try std.testing.expect(!presentation.due(true, 18));
     var probe: terminal_appearance.Probe = .{};
-    try presentation.queueOutputChunk(allocator, false, &probe, 18);
+    try presentation.queueOutputChunk(allocator, &probe, 18);
     try std.testing.expect(!presentation.transactionPending());
     try std.testing.expect(!presentation.due(true, 18));
     presentation.output.bytes.clearRetainingCapacity();
