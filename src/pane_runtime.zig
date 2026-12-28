@@ -1,6 +1,5 @@
 const std = @import("std");
 const c = @import("c");
-const attachment = @import("attachment.zig");
 const layout = @import("layout.zig");
 const pane_mod = @import("pane.zig");
 const session_mod = @import("session.zig");
@@ -34,8 +33,6 @@ pub const DrainResult = struct {
     paste_target_closed: bool = false,
     input_failures: Failure = .{},
 };
-
-pub const AttachmentPoll = struct { input: ?usize = null, output: ?usize = null };
 
 /// A single poll snapshot. Non-pane descriptors come first; the suffix
 /// maps readiness back to live pane identities, not just reusable fd numbers.
@@ -80,18 +77,6 @@ pub const Poll = struct {
                 });
             }
         }
-    }
-
-    /// Registers each descriptor once. Socket attachments use one descriptor
-    /// for both directions, preventing two entries from producing stale events
-    /// after one side disconnects the shared attachment.
-    pub fn registerAttachment(self: *Poll, allocator: std.mem.Allocator, client: attachment.Attachment, output_pending: bool) !AttachmentPoll {
-        const shared_fd = client.input_fd == client.output_fd;
-        const input_events: c_short = @intCast(c.POLLIN | if (shared_fd and output_pending) c.POLLOUT else 0);
-        const input_index = try self.register(allocator, client.input_fd, input_events);
-        if (!output_pending) return .{ .input = input_index };
-        if (shared_fd) return .{ .input = input_index, .output = input_index };
-        return .{ .input = input_index, .output = try self.register(allocator, client.output_fd, c.POLLOUT) };
     }
 
     /// Flushes pending pane input and drains ready PTY output under a shared

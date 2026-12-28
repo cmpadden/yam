@@ -7,7 +7,8 @@ const pane = @import("pane.zig");
 const frame = @import("frame.zig");
 const graphics = @import("graphics.zig");
 const snapshot = @import("snapshot.zig");
-const attachment = @import("attachment.zig");
+const Size = @import("geometry.zig").Size;
+const test_socket = @import("test_socket.zig");
 const protocol = @import("protocol.zig");
 
 fn write(terminal: c.GhosttyTerminal, bytes: []const u8) void {
@@ -15,7 +16,7 @@ fn write(terminal: c.GhosttyTerminal, bytes: []const u8) void {
 }
 
 test "graphics geometry round-trips in attach and resize, rejecting partial pixel dimensions" {
-    const size: attachment.Size = .{ .columns = 80, .rows = 24, .cell_width = 8, .cell_height = 16 };
+    const size: Size = .{ .columns = 80, .rows = 24, .cell_width = 8, .cell_height = 16 };
     const attach = protocol.Attach.fromSize(size);
     try std.testing.expect(attach.valid());
     try std.testing.expectEqual(size, attach.geometry.size());
@@ -30,10 +31,11 @@ test "Kitty images round-trip across panes, clipping, zoom, overlays, window swi
     try @import("png.zig").install();
     defer _ = c.ghostty_sys_set(c.GHOSTTY_SYS_OPT_DECODE_PNG, null);
     const alloc = std.testing.allocator;
-    const size: attachment.Size = .{ .columns = 21, .rows = 8, .cell_width = 8, .cell_height = 16 };
-    const client: attachment.Attachment = .{ .input_fd = 0, .output_fd = 1, .resize_fd = 0, .size = size };
-    var server = try Server.init(alloc, client);
+    const size: Size = .{ .columns = 21, .rows = 8, .cell_width = 8, .cell_height = 16 };
+    var server = try Server.initDetached(alloc, size);
     defer server.deinit();
+    var peer = try test_socket.attach(&server, size);
+    defer peer.deinit();
     const first = try server.session.createWindow("images");
     const second = try server.session.createWindow("empty");
     try server.session.selectWindow(first);
@@ -62,7 +64,7 @@ test "Kitty images round-trip across panes, clipping, zoom, overlays, window swi
     const cfg: config.Config = .{};
     var options = Server.RenderOptions.fromConfig(&cfg, true);
     try server.render(options);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, server.presentation.output.bytes.items, "a=T,f=32"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, server.presentation.render_bytes.items, "a=T,f=32"));
     outer.take(&server);
     var scene = try outer.images();
     try std.testing.expectEqual(@as(usize, 2), scene.len);
@@ -78,7 +80,7 @@ test "Kitty images round-trip across panes, clipping, zoom, overlays, window swi
         }
     }
 
-    const context = Server.InputContext{ .config = &cfg, .shell = "/bin/sh", .command = null, .disconnect_policy = .retain_session };
+    const context = Server.InputContext{ .config = &cfg, .shell = "/bin/sh", .command = null };
     var effects: Server.InputEffects = .{};
     const zoom = &.{ cfg.prefix, 'z' };
     try server.handleInput(&context, zoom, &effects);
@@ -94,7 +96,7 @@ test "Kitty images round-trip across panes, clipping, zoom, overlays, window swi
 
     options.full = false;
     try server.render(options);
-    try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, "\x1b_G") == null);
+    try std.testing.expect(std.mem.indexOf(u8, server.presentation.render_bytes.items, "\x1b_G") == null);
     outer.take(&server);
 
     options.rename = "renaming";
@@ -130,18 +132,17 @@ test "Kitty images round-trip across panes, clipping, zoom, overlays, window swi
     try server.detach();
     write(outer.terminal, @import("kitty_output.zig").cleanup());
     try std.testing.expectEqual(@as(usize, 0), (try outer.images()).len);
-    try server.attach(client);
+    var replacement = try test_socket.attach(&server, size);
+    defer replacement.deinit();
     try server.render(options);
     outer.take(&server);
     try std.testing.expectEqual(@as(usize, 1), (try outer.images()).len);
 
     try server.detach();
-    var text_client = client;
-    text_client.size.cell_width = 0;
-    text_client.size.cell_height = 0;
-    try server.attach(text_client);
+    var text_only = try test_socket.attach(&server, .{ .columns = size.columns, .rows = size.rows });
+    defer text_only.deinit();
     try server.render(options);
-    try std.testing.expect(std.mem.indexOf(u8, server.presentation.output.bytes.items, "\x1b_G") == null);
+    try std.testing.expect(std.mem.indexOf(u8, server.presentation.render_bytes.items, "\x1b_G") == null);
     var limit: u64 = undefined;
     try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_get(@ptrCast(l.handle.?.terminal()), c.GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT, &limit));
     try std.testing.expectEqual(@as(u64, 0), limit);
@@ -152,9 +153,9 @@ const Terminal = struct {
     cache: snapshot.RenderCache,
     desired: frame.Frame,
     overlay: frame.Damage,
-    size: attachment.Size,
+    size: Size,
 
-    fn init(size: attachment.Size) !Terminal {
+    fn init(size: Size) !Terminal {
         var terminal: c.GhosttyTerminal = null;
         if (c.ghostty_terminal_new(null, &terminal, size.columns, size.rows) != c.GHOSTTY_SUCCESS) return error.TerminalInitFailed;
         errdefer c.ghostty_terminal_free(terminal);
@@ -174,10 +175,8 @@ const Terminal = struct {
     }
 
     fn take(self: *Terminal, server: *Server) void {
-        const output = &server.presentation.output;
-        write(self.terminal, output.bytes.items[output.start..]);
-        output.bytes.clearRetainingCapacity();
-        output.start = 0;
+        write(self.terminal, server.presentation.render_bytes.items);
+        server.presentation.render_bytes.clearRetainingCapacity();
     }
 
     fn images(self: *Terminal) !graphics.Scene {
