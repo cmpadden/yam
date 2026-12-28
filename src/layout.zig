@@ -255,6 +255,23 @@ pub const Tree = struct {
         return result.removed;
     }
 
+    /// First pane in layout order from the sibling branch that expands when
+    /// `pane` is removed. A lone pane has no sibling.
+    pub fn paneInSiblingSplit(self: *const Tree, pane: PaneId) ?PaneId {
+        const sibling = self.findSibling(self.root orelse return null, pane, null) orelse return null;
+        var first: [1]PaneId = undefined;
+        _ = self.collectPanes(sibling, &first);
+        return first[0];
+    }
+
+    fn findSibling(self: *const Tree, node: NodeId, pane: PaneId, sibling: ?NodeId) ?NodeId {
+        return switch (self.nodes.items[node]) {
+            .pane => |id| if (id == pane) sibling else null,
+            .split => |split| self.findSibling(split.first, pane, split.second) orelse
+                self.findSibling(split.second, pane, split.first),
+        };
+    }
+
     /// Fill the output with live panes in split order: left before right and
     /// top before bottom at each split. Stops when the output is full.
     pub fn panesInLayoutOrder(self: *const Tree, out: []PaneId) []PaneId {

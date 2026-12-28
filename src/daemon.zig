@@ -479,18 +479,18 @@ test "restore replays a new split without spawning or replaying input" {
     try std.testing.expectEqual(@as(usize, 0), restored.server.session.journal.events.items.len);
 }
 
-test "pane closure derives identical focus before and after node compaction" {
+test "restore replays a pane closure and its sibling focus after node compaction" {
     var original = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     const id = original.paths.id;
     _ = try original.server.session.createWindow("main");
     const window = original.server.session.active();
     _ = try window.splitFocused(.horizontal);
     window.focused_pane = 0;
-    _ = try window.splitFocused(.vertical);
+    const partner = try window.splitFocused(.vertical);
     window.focused_pane = 0;
     try original.publish();
     try original.server.session.closePane(0, 0, false, null);
-    const expected = window.focused_pane;
+    try std.testing.expectEqual(partner, window.focused_pane.?);
     try registry.remove(original.paths.metadataPath().ptr);
     original.listener.deinit();
     original.server.deinit();
@@ -498,8 +498,7 @@ test "pane closure derives identical focus before and after node compaction" {
     original = undefined;
     var restored = try Daemon.restore(std.testing.allocator, .{ .columns = 80, .rows = 24 }, id);
     defer restored.deinit();
-    try std.testing.expectEqual(expected, restored.server.session.active().focused_pane);
-    try std.testing.expectEqual(@as(u32, 1), expected.?);
+    try std.testing.expectEqual(partner, restored.server.session.active().focused_pane.?);
 }
 
 test "restore replays final pane exit and replacement window atomically" {

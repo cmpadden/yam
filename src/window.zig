@@ -237,7 +237,8 @@ pub const Window = struct {
         _ = self.panes.remove(pane);
         if (self.focused_pane == pane or self.paneCount() <= 1) self.zoomed = false;
         if (self.focused_pane == pane) {
-            // Re-derive a focused pane from the (possibly collapsed) tree.
+            // Keep the fallback used by schema 3 close-only journal records.
+            // New closes record the replacement as a separate focus fact.
             self.focused_pane = self.firstPaneId();
             self.open = self.focused_pane != null;
         }
