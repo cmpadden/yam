@@ -58,8 +58,10 @@ tag**: older workflow versions may launch a paid macOS runner.
 2. On the Mac, use a clean checkout of that tag with submodules initialized.
    Run `nix develop -c bash scripts/package-release.sh "$TAG"`. For tags that
    predate the script, use its absolute path from a current `main` checkout.
-   The script runs formatting, unit and crash tests, builds ReleaseSafe, checks
-   the extracted binary, and writes the archive and release notes to `dist/`.
+   The script runs formatting, unit and crash tests, builds ReleaseSafe, and
+   strips and smoke-tests the archived executable. It writes the archive and
+   release notes to `dist/`, alongside a `yam-<tag>-<platform>.unstripped`
+   executable for debugging (not for publishing).
 3. Repeat on native x86-64 Linux and copy the archive to the Mac, or use the
    Linux-only workflow. Verify that the run used the intended tag and passed:
 
@@ -68,6 +70,9 @@ tag**: older workflow versions may launch a paid macOS runner.
    gh run watch "$RUN_ID" --exit-status
    gh run download "$RUN_ID" -n yam-linux-x86_64 -D dist
    ```
+
+   The workflow keeps the unstripped Linux executable in a separate
+   `yam-linux-x86_64-unstripped` artifact.
 
 4. Check both archives and the notes before publishing manually:
 
