@@ -1,6 +1,7 @@
 const std = @import("std");
 const attachment = @import("attachment.zig");
 const bracketed_paste = @import("bracketed_paste.zig");
+const kitty_keyboard = @import("kitty_keyboard.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 
@@ -10,6 +11,7 @@ const stdin_fd = 0;
 const stdout_fd = 1;
 const max_pending_output_bytes = protocol.max_payload_bytes;
 const input_read_bytes = 4096;
+const KeyboardMode = enum { disabled, waiting, writing, pushed };
 
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
@@ -140,7 +142,8 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     var graphics_used = size.cell_width != 0;
     var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(std.heap.c_allocator);
-    try sendAttach(&outgoing, size);
+    var keyboard: KeyboardMode = if (attachment.kittyKeyboard()) .waiting else .disabled;
+    try sendAttach(&outgoing, size, keyboard == .waiting);
     try flushBlocking(&outgoing, &connection);
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
@@ -160,6 +163,9 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
     const terminal_appearance = @import("terminal_appearance.zig");
     defer {
+        // The keyboard stack is per screen. Undo only our completed push,
+        // before returning to the main screen.
+        if (keyboard == .pushed) writeAll(stdout_fd, kitty_keyboard.pop) catch {};
         if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
         writeAll(stdout_fd, "\x1b[?2026l" ++ @import("ansi.zig").clear_progress ++ bracketed_paste.disable ++ terminal_appearance.focus_unsubscribe ++ terminal_appearance.unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     }
@@ -196,7 +202,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
 
         // Leave a complete frame buffered until stdout makes room. Reading
         // ahead could cut a large clipboard or graphics transaction in half.
-        const output_blocked = try stageTerminalOutput(std.heap.c_allocator, &received, &pending_output, &output_start);
+        const output_blocked = try stageTerminalOutput(std.heap.c_allocator, &received, &pending_output, &output_start, &keyboard);
         if (socket_state == .closed and output_start == pending_output.items.len) break;
         var fds: [4]c.pollfd = undefined;
         fds[0] = .{ .fd = resize_fd, .events = c.POLLIN, .revents = 0 };
@@ -224,7 +230,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             return error.ClientPollFailed;
         }
 
-        if (output_index) |index| try flushTerminalOutput(stdout_fd, fds[index].revents, &pending_output, &output_start);
+        if (output_index) |index| {
+            try flushTerminalOutput(stdout_fd, fds[index].revents, &pending_output, &output_start);
+            if (keyboard == .writing and pending_output.items.len == 0) keyboard = .pushed;
+        }
 
         const socket_events = fds[socket_index].revents;
         if ((socket_events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) socket_state = .draining;
@@ -270,8 +279,19 @@ fn flushTerminalOutput(fd: c_int, events: c_short, pending: *std.ArrayListUnmana
 }
 
 /// Returns true when the next frame must wait for pending terminal output.
-fn stageTerminalOutput(allocator: std.mem.Allocator, received: *std.ArrayListUnmanaged(u8), pending: *std.ArrayListUnmanaged(u8), start: *usize) !bool {
+fn stageTerminalOutput(allocator: std.mem.Allocator, received: *std.ArrayListUnmanaged(u8), pending: *std.ArrayListUnmanaged(u8), start: *usize, keyboard: *KeyboardMode) !bool {
+    // Keep the push alone so its completion is identifiable even if a
+    // subsequent terminal write fails.
+    if (keyboard.* == .writing) return true;
     while (try protocol.decode(received)) |message| {
+        if (message.tag == .kitty_keyboard) {
+            if (keyboard.* != .waiting or message.payload.len != 0) return error.InvalidMessage;
+            if (pending.items.len != start.*) return true;
+            try pending.appendSlice(allocator, kitty_keyboard.push);
+            keyboard.* = .writing;
+            protocol.consume(received, message);
+            return true;
+        }
         if (message.tag == .output) {
             const unread = pending.items[start.*..];
             if (message.payload.len > max_pending_output_bytes - unread.len) return true;
@@ -353,17 +373,43 @@ test "client backpressures consecutive clipboard frames until stdout drains" {
     try protocol.encodeBytes(.output, first, &received, allocator);
     try protocol.encodeBytes(.output, "BBBB\x07", &received, allocator);
 
-    try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start));
+    var keyboard: KeyboardMode = .disabled;
+    try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
     try std.testing.expectEqualSlices(u8, first, pending.items);
     try std.testing.expectEqualStrings("BBBB\x07", (try protocol.decode(&received)).?.payload);
     // A short write leaves the first frame's suffix pending. The next frame
     // can follow it without exceeding the bound or splitting the transaction.
     start = 8;
-    try std.testing.expect(!try stageTerminalOutput(allocator, &received, &pending, &start));
+    try std.testing.expect(!try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
     try std.testing.expectEqual(@as(usize, 0), start);
     try std.testing.expectEqualSlices(u8, first[8..], pending.items[0 .. first.len - 8]);
     try std.testing.expectEqualStrings("BBBB\x07", pending.items[first.len - 8 ..]);
     try std.testing.expectEqual(@as(usize, 0), received.items.len);
+}
+
+test "client stages a Kitty mode push alone and only for an opted-in attachment" {
+    const allocator = std.testing.allocator;
+    var received: std.ArrayListUnmanaged(u8) = .empty;
+    defer received.deinit(allocator);
+    var pending: std.ArrayListUnmanaged(u8) = .empty;
+    defer pending.deinit(allocator);
+    var start: usize = 0;
+    try protocol.encodeBytes(.output, "before", &received, allocator);
+    try protocol.encodeBytes(.kitty_keyboard, "", &received, allocator);
+    try protocol.encodeBytes(.output, "after", &received, allocator);
+    var keyboard: KeyboardMode = .waiting;
+    try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
+    try std.testing.expectEqualStrings("before", pending.items);
+    try std.testing.expectEqual(KeyboardMode.waiting, keyboard);
+    pending.clearRetainingCapacity();
+    keyboard = .disabled;
+    try std.testing.expectError(error.InvalidMessage, stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
+    keyboard = .waiting;
+    try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
+    try std.testing.expectEqualStrings(kitty_keyboard.push, pending.items);
+    try std.testing.expectEqual(KeyboardMode.writing, keyboard);
+    try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
+    try std.testing.expectEqualStrings("after", (try protocol.decode(&received)).?.payload);
 }
 
 test "client frames prefix bytes without interpreting bindings" {
@@ -389,9 +435,9 @@ fn showAttachNotice(text: []const u8, columns: u16, socket_fd: c_int) !void {
     try writeAll(stdout_fd, "\x1b[H\x1b[2J");
 }
 
-fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
+fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size, kitty: bool) !void {
     var attach = protocol.Attach.fromSize(size);
-    try outgoing.enqueue(std.heap.c_allocator, .attach, std.mem.asBytes(&attach));
+    try outgoing.enqueue(std.heap.c_allocator, if (kitty) .attach_kitty else .attach, std.mem.asBytes(&attach));
 }
 
 fn sendResize(outgoing: *transport.FrameQueue, size: attachment.Size) !void {

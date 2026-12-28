@@ -22,6 +22,10 @@ pub const Tag = enum(u8) {
     control_end = 12,
     control_error = 13,
     control_retry = 14,
+    // Opt-in variant of .attach (same payload). Only this variant can
+    // receive the empty .kitty_keyboard command to push the outer mode.
+    attach_kitty = 15,
+    kitty_keyboard = 16,
 };
 
 /// Each message has a fixed six-byte little-endian envelope. Length excludes

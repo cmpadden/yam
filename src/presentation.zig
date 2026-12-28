@@ -7,6 +7,7 @@ const copy_mode = @import("copy_mode.zig");
 const frame = @import("frame.zig");
 const Size = @import("geometry.zig").Size;
 const kitty_output = @import("kitty_output.zig");
+const kitty_keyboard = @import("kitty_keyboard.zig");
 const layout = @import("layout.zig");
 const modal = @import("modal.zig");
 const output_queue = @import("output_queue.zig");
@@ -49,6 +50,7 @@ pub const Presentation = struct {
     title: ?ansi.Title = null,
     /// Last paste mode queued for this attachment, derived from the focused pane.
     bracketed_paste_enabled: bool = false,
+    keyboard: kitty_keyboard.Negotiation = .off,
     progress_queued: ?ProgressKey = null,
     frame_dirty: bool = false,
     /// Mux chrome can change even when every terminal cell stays clean.
@@ -139,6 +141,7 @@ pub const Presentation = struct {
         self.pending_desktop_notification = null;
         self.last_desktop_notification_ms = null;
         self.bracketed_paste_enabled = false;
+        self.keyboard = .off;
         self.progress_queued = null;
         self.title = null;
         self.frame_dirty = false;
@@ -191,6 +194,19 @@ pub const Presentation = struct {
                 try self.queueProtocol(allocator, .output, bytes);
                 probe.sent(now_ms);
                 return;
+            }
+            switch (self.keyboard) {
+                .want_probe => {
+                    try self.queueProtocol(allocator, .output, kitty_keyboard.query);
+                    self.keyboard = .sentProbe(now_ms);
+                    return;
+                },
+                .want_push => {
+                    try self.queueProtocol(allocator, .kitty_keyboard, "");
+                    self.keyboard = .push_queued;
+                    return;
+                },
+                else => {},
             }
             if (self.pending_desktop_notification) |note| {
                 var storage: [256]u8 = undefined;

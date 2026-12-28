@@ -18,6 +18,7 @@ const journal = @import("journal.zig");
 const window_mod = @import("window.zig");
 
 const terminal_appearance = @import("terminal_appearance.zig");
+const kitty_keyboard = @import("kitty_keyboard.zig");
 const c = @import("c");
 
 const handshake_timeout_ms: u64 = 5_000;
@@ -190,6 +191,7 @@ pub const Server = struct {
     reported_focus: ?pane_mod.LiveRef = null,
     appearance_input: terminal_appearance.Decoder = .{},
     appearance_probe: terminal_appearance.Probe = .{},
+    key_codec: ?kitty_keyboard.Codec = null,
     // Keep the last applied defaults while detached, until the next client
     // has had a chance to report its own colors. This is never journaled.
     appearance: terminal_appearance.Appearance = .{},
@@ -257,6 +259,7 @@ pub const Server = struct {
         self.active_received.deinit(self.allocator);
         self.pane_exits.deinit(self.allocator);
         self.terminal_input.deinit(self.allocator);
+        if (self.key_codec) |*codec| codec.deinit();
         self.presentation.deinit(self.allocator);
         self.session.deinit();
         self.* = undefined;
@@ -428,13 +431,14 @@ pub const Server = struct {
             self.pending_control = control;
             return false;
         }
-        if (message.tag != .attach or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid()) {
+        if ((message.tag != .attach and message.tag != .attach_kitty) or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid()) {
             reject(&owned.connection, self.allocator);
             owned.connection.deinit();
             return error.InvalidAttach;
         }
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
         try self.attachSocket(owned.connection, hello.geometry.size());
+        if (message.tag == .attach_kitty) self.presentation.keyboard = .want_probe;
         protocol.consume(&owned.received, message);
         std.mem.swap(std.ArrayListUnmanaged(u8), &owned.received, &self.active_received);
         _ = self.notifyLifecycle(.{ .registry = true });
@@ -1679,10 +1683,19 @@ pub const Server = struct {
 
     fn handleTerminalKeys(self: *Server, context: *const InputContext, keys: []const u8, now_ms: u64, effects: *InputEffects) !void {
         var input = keys;
-        while (self.appearance_input.next(&input, now_ms)) |event| {
+        while (self.appearance_input.next(&input, now_ms, self.presentation.keyboard.input(now_ms))) |event| {
             switch (event) {
                 .keys => |ordinary| try self.handleInput(context, ordinary, effects),
                 .report => |report| self.appearance_probe.receive(report),
+                .keyboard_report => {
+                    if (self.key_codec == null) self.key_codec = kitty_keyboard.Codec.init() catch |err| {
+                        self.diagnostics.pane_input.record(err);
+                        self.presentation.keyboard = .off;
+                        continue;
+                    };
+                    self.presentation.keyboard = .want_push;
+                },
+                .key => |key| try self.handleEnhancedKey(context, key.value, key.bytes, now_ms, effects),
                 .focus => |focus| {
                     self.outer_focus = focus;
                     if (focus != .unfocused) self.presentation.pending_desktop_notification = null;
@@ -1691,6 +1704,43 @@ pub const Server = struct {
             }
             if (self.shouldStop() or !self.attached()) break;
         }
+    }
+
+    fn handleEnhancedKey(self: *Server, context: *const InputContext, key: kitty_keyboard.Key, raw: []const u8, now_ms: u64, effects: *InputEffects) !void {
+        const codec = &self.key_codec.?;
+        var legacy_buffer: [64]u8 = undefined;
+        const legacy = codec.encode(key, null, &legacy_buffer) catch |err| {
+            self.diagnostics.pane_input.record(err);
+            return self.handleInput(context, raw, effects);
+        };
+        if (self.reconcileInputFocus()) effects.redraw = true;
+        const literal_prefix = self.ui.mode == .prefix and legacy.len == 1 and legacy[0] == context.config.prefix;
+        if (literal_prefix) {
+            self.ui.mode = .normal;
+        } else if (self.ui.mode != .normal) {
+            // A structured key is one event, not a series of modal commands.
+            if (legacy.len == 1) return self.handleInput(context, legacy, effects);
+            if (self.ui.mode == .prefix) self.ui.mode = .normal;
+            return;
+        } else if (legacy.len == 1) {
+            const consumed = self.handleRepeatByte(context.config, legacy[0], now_ms, effects) catch |err| {
+                try self.reportInteractiveFailure(err, now_ms, effects);
+                return;
+            };
+            if (consumed) return;
+            if (legacy[0] == context.config.prefix) {
+                self.ui.mode = .prefix;
+                return;
+            }
+        } else self.ui.clearRepeat();
+
+        const handle = focusedHandle(&self.session) orelse return;
+        var pane_buffer: [64]u8 = undefined;
+        const encoded = codec.encode(key, handle.terminal(), &pane_buffer) catch |err| fallback: {
+            self.diagnostics.pane_input.record(err);
+            break :fallback legacy;
+        };
+        try self.writeInteractive(if (encoded.len != 0) encoded else raw, now_ms, effects);
     }
 
     fn applyAppearance(self: *Server, appearance: terminal_appearance.Appearance) void {
@@ -3770,6 +3820,68 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try server.handleTerminalInput(&context, "line 2\n\x1b[201~", 5, &effects);
     try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(effects.redraw);
+}
+
+test "Kitty probe and keys stay outside paste and use existing mux bindings" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const handle = server.session.active().panes.get(0).?.handle.?;
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+
+    // Drain the normal attach output. The keyboard probe is a separate
+    // transaction and doesn't enable the mode until it receives a reply.
+    server.presentation.output.clear();
+    server.appearance_probe = .{};
+    server.presentation.keyboard = .want_probe;
+    try server.presentation.queueOutputChunk(server.allocator, &server.appearance_probe, 1);
+    const probe = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.output, probe.tag);
+    try std.testing.expectEqualStrings(kitty_keyboard.query, probe.payload);
+    server.presentation.output.clear();
+
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), bracketed_paste.enable.ptr, bracketed_paste.enable.len);
+    const text = "a\x1b[?0uz";
+    const paste = try handle.encodePaste(server.allocator, text);
+    defer server.allocator.free(paste);
+    const expected_keys = "\t\t\r\r\x1b[105;5u\t\x1b[13;2u\r\x1b[97;5u";
+    // Successful input normally drains the FIFO immediately. Capture the
+    // actual PTY bytes instead of relying on input still being queued.
+    var command_buf: [160]u8 = undefined;
+    const command = try std.fmt.bufPrint(&command_buf, "stty raw -echo; printf 'yam-%s\\n' ready; dd bs=1 count={d} 2>/dev/null | od -An -v -tx1 | tr -d ' \\n' | fold -w 40; printf '\\n'\n", .{paste.len + expected_keys.len});
+    try std.testing.expectEqual(command.len, try handle.write(command));
+    try expectPaneOutput(handle, "yam-ready");
+    try server.handleTerminalInput(&context, "\x1b[200~" ++ text ++ "\x1b[201~", 2, &effects);
+    try std.testing.expect(server.presentation.keyboard == .awaiting);
+
+    try server.handleTerminalInput(&context, "\x1b[?", 3, &effects);
+    try std.testing.expect(server.presentation.keyboard == .awaiting);
+    try server.handleTerminalInput(&context, "0u", 4, &effects);
+    try server.presentation.queueOutputChunk(server.allocator, &server.appearance_probe, 4);
+    const push = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqual(protocol.Tag.kitty_keyboard, push.tag);
+    try std.testing.expectEqualStrings("", push.payload);
+
+    try server.handleTerminalInput(&context, "\x1b[105;5u\t\x1b[13;2u\r", 5, &effects);
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), kitty_keyboard.push.ptr, kitty_keyboard.push.len);
+    try server.handleTerminalInput(&context, "\x1b[", 6, &effects);
+    try server.handleTerminalInput(&context, "105;5u\t\x1b[13;2u\r", 7, &effects);
+    try std.testing.expectEqual(@as(u8, 1), config.prefix);
+    try server.handleTerminalInput(&context, "\x1b[97;5u\x1b[97;5u", 8, &effects);
+    var hex: [2 * (32 + expected_keys.len)]u8 = undefined;
+    const bytes = try std.fmt.bufPrint(&hex, "{x}{x}", .{ paste, expected_keys });
+    try expectPaneOutput(handle, bytes[((bytes.len - 1) / 40 * 40)..]);
+    var captured: [4096]u8 = undefined;
+    const output = try handle.captureTail(24, &captured);
+    var at: usize = 0;
+    while (at < bytes.len) : (at += 40) {
+        try std.testing.expect(std.mem.indexOf(u8, output.text, bytes[at..@min(at + 40, bytes.len)]) != null);
+    }
+    try server.handleTerminalInput(&context, "\x1b[97;5u?", 9, &effects);
+    try std.testing.expect(server.ui.mode != .normal);
+    try server.detach();
+    try std.testing.expect(server.presentation.keyboard == .off);
 }
 
 test "DEC 1004 follows host and pane focus without leaking reports into keys" {
