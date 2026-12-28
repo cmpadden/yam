@@ -21,6 +21,7 @@ pub const RenderCache = struct {
     iterator: c.GhosttyRenderStateRowIterator,
     cells: c.GhosttyRenderStateRowCells,
     images: c.GhosttyRenderStateImageIterator,
+    defaults: LocalDefaults = .{},
 
     pub fn init() !RenderCache {
         var state: c.GhosttyRenderState = null;
@@ -84,11 +85,57 @@ pub const RenderCache = struct {
     }
 };
 
+const LocalDefaults = struct {
+    fg: frame.Color = .default,
+    bg: frame.Color = .default,
+
+    fn query(terminal: c.GhosttyTerminal) LocalDefaults {
+        return .{
+            .fg = overrideColor(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND, c.GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND_DEFAULT),
+            .bg = overrideColor(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND, c.GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND_DEFAULT),
+        };
+    }
+};
+
+fn rgbColor(rgb: c.GhosttyColorRgb) frame.Color {
+    return .{ .rgb = .{ .r = rgb.r, .g = rgb.g, .b = rgb.b } };
+}
+
+fn overrideColor(terminal: c.GhosttyTerminal, current: c.GhosttyTerminalData, default: c.GhosttyTerminalData) frame.Color {
+    var color: c.GhosttyColorRgb = undefined;
+    if (c.ghostty_terminal_get(terminal, current, &color) != c.GHOSTTY_SUCCESS) return .default;
+    var baseline: c.GhosttyColorRgb = undefined;
+    if (c.ghostty_terminal_get(terminal, default, &baseline) == c.GHOSTTY_SUCCESS and std.meta.eql(color, baseline)) return .default;
+    return rgbColor(color);
+}
+
+const LocalPalette = struct {
+    current: [256]c.GhosttyColorRgb,
+    baseline: [256]c.GhosttyColorRgb,
+
+    fn query(terminal: c.GhosttyTerminal) !LocalPalette {
+        var result: LocalPalette = undefined;
+        if (c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &result.current) != c.GHOSTTY_SUCCESS or
+            c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT, &result.baseline) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
+        return result;
+    }
+
+    fn resolve(self: *const LocalPalette, color: frame.Color, default: frame.Color) frame.Color {
+        const index: u8 = switch (color) {
+            .default => return default,
+            .rgb => return color,
+            .ansi => |index| index,
+            .indexed => |index| index,
+        };
+        return if (std.meta.eql(self.current[index], self.baseline[index])) color else rgbColor(self.current[index]);
+    }
+};
+
 /// Update a persistent pane-local frame from libghostty's dirty viewport rows
 /// in a single pass. Clean panes return immediately after the dirty check.
 pub fn captureDirtyInto(
     terminal: *anyopaque,
-    cache: *const RenderCache,
+    cache: *RenderCache,
     pane_frame: *frame.Frame,
     damage: ?*frame.Damage,
     destination_y: usize,
@@ -101,9 +148,14 @@ pub fn captureDirtyInto(
 
     if (c.ghostty_render_state_update(cache.state, @ptrCast(terminal)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
 
+    const defaults = LocalDefaults.query(@ptrCast(terminal));
+    // Unlike palette writes, OSC default-color writes do not dirty cells in
+    // libghostty. Even blank cells need repainting when the background changes.
+    if (!std.meta.eql(defaults, cache.defaults)) try cache.markFullDirty();
     var dirty_state: c.GhosttyRenderStateDirty = c.GHOSTTY_RENDER_STATE_DIRTY_FALSE;
     if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty_state) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
     if (dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FALSE) return false;
+    const palette = try LocalPalette.query(@ptrCast(terminal));
 
     var iterator = cache.iterator;
     if (c.ghostty_render_state_get(cache.state, c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, @ptrCast(&iterator)) != c.GHOSTTY_SUCCESS) return error.SnapshotFailed;
@@ -142,7 +194,7 @@ pub fn captureDirtyInto(
             const kind: frame.CellKind = if (wide == c.GHOSTTY_CELL_WIDE_SPACER_TAIL) .wide_tail else .text;
 
             // Default blank cells are already cleared by `clearRow(y)`.
-            if (!has_text and !has_styling and content_tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and kind == .text and !selected) {
+            if (!has_text and !has_styling and content_tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and kind == .text and !selected and defaults.bg == .default) {
                 continue;
             }
 
@@ -165,6 +217,9 @@ pub fn captureDirtyInto(
                 cell_style.background = .{ .rgb = .{ .r = rgb.r, .g = rgb.g, .b = rgb.b } };
             }
 
+            cell_style.foreground = palette.resolve(cell_style.foreground, defaults.fg);
+            cell_style.background = palette.resolve(cell_style.background, defaults.bg);
+            cell_style.underline_color = palette.resolve(cell_style.underline_color, .default);
             if (!has_text) {
                 if (kind == .wide_tail) {
                     try pane_frame.set(x, y, "", .wide_tail, cell_style);
@@ -195,6 +250,7 @@ pub fn captureDirtyInto(
     }
 
     _ = c.ghostty_render_state_clean(cache.state);
+    cache.defaults = defaults;
     return changed;
 }
 
@@ -297,6 +353,40 @@ test "snapshot preserves styled underline variants and underline color" {
     try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }, pane_frame.cell(1, 0).style.underline_color);
     // Clean second pass returns false with no work.
     try std.testing.expect(!try captureDirtyInto(@ptrCast(terminal), &cache, &pane_frame, null, 0));
+}
+
+test "pane-local OSC colors repaint existing and blank cells without flattening the rest of the palette" {
+    var terminal: c.GhosttyTerminal = null;
+    try std.testing.expectEqual(c.GHOSTTY_SUCCESS, c.ghostty_terminal_new(null, &terminal, 8, 2));
+    defer c.ghostty_terminal_free(terminal);
+    var cache = try RenderCache.init();
+    defer cache.deinit();
+    var output = try frame.Frame.init(std.testing.allocator, 8, 2);
+    defer output.deinit();
+    var damage = try frame.Damage.init(std.testing.allocator, 2);
+    defer damage.deinit();
+
+    const content = "A\x1b[31mB\x1b[32mC\x1b[0m";
+    c.ghostty_terminal_vt_write(terminal, content.ptr, content.len);
+    _ = try captureDirtyInto(@ptrCast(terminal), &cache, &output, &damage, 0);
+    damage.clear();
+    const colors = "\x1b]10;#112233\x07\x1b]11;#445566\x07";
+    c.ghostty_terminal_vt_write(terminal, colors.ptr, colors.len);
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &output, &damage, 0));
+    try std.testing.expect(damage.rows[1] != 0);
+    try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x11, .g = 0x22, .b = 0x33 } }, output.cell(0, 0).style.foreground);
+    try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x44, .g = 0x55, .b = 0x66 } }, output.cell(7, 1).style.background);
+    const palette = "\x1b]4;1;#778899\x07";
+    c.ghostty_terminal_vt_write(terminal, palette.ptr, palette.len);
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &output, null, 0));
+    try std.testing.expectEqual(frame.Color{ .rgb = .{ .r = 0x77, .g = 0x88, .b = 0x99 } }, output.cell(1, 0).style.foreground);
+    try std.testing.expectEqual(frame.Color{ .ansi = 2 }, output.cell(2, 0).style.foreground);
+    const reset = "\x1b]110\x07\x1b]111\x07\x1b]104;1\x07";
+    c.ghostty_terminal_vt_write(terminal, reset.ptr, reset.len);
+    try std.testing.expect(try captureDirtyInto(@ptrCast(terminal), &cache, &output, null, 0));
+    try std.testing.expect(output.cell(7, 1).style.background == .default);
+    try std.testing.expect(output.cell(0, 0).style.foreground == .default);
+    try std.testing.expectEqual(frame.Color{ .ansi = 1 }, output.cell(1, 0).style.foreground);
 }
 
 test "render cache exposes viewport cursor shape, blinking, and scroll visibility" {
