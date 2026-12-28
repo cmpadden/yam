@@ -200,6 +200,12 @@ pub fn build(b: *std.Build) !void {
     client_backpressure_test.addArtifactArg(yam);
     b.step("test-client-backpressure", "Verify client shutdown and input ordering under backpressure").dependOn(&client_backpressure_test.step);
 
+    const terminal_keys_test = b.addSystemCommand(&.{"python3"});
+    terminal_keys_test.addFileArg(b.path("scripts/terminal-keys-pty.py"));
+    terminal_keys_test.addArtifactArg(yam);
+    terminal_keys_test.addFileInput(b.path("scripts/terminal-keys.py"));
+    b.step("test-terminal-keys", "Verify Kitty keyboard input and fallback through a live PTY").dependOn(&terminal_keys_test.step);
+
     const pane_run_test = b.addSystemCommand(&.{"python3"});
     pane_run_test.addFileArg(b.path("scripts/pane-run.py"));
     pane_run_test.addArtifactArg(yam);

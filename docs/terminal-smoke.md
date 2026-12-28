@@ -162,20 +162,17 @@ Ghostty cell size in pixels on each attach. Record which case worked rather
 than calling the override an auto-detection pass. Delete the remote session
 and `exit` as above; the cleanup runs on the remote side.
 
-## Verification status
-
-Run from the repo after building (the second command uses the installed
-`kitten`):
+## Headless checks
 
 ```sh
-nix develop -c python3 scripts/terminal-keys-pty.py zig-out/bin/yam
+nix develop -c zig build test-terminal-keys
+nix develop -c zig build
 nix develop -c python3 scripts/kitty-graphics.py zig-out/bin/yam "$(command -v kitten)"
 ```
 
-Verified locally: synthetic PTY Kitty negotiation, opted-in and legacy pane
-bytes, unanswered and no-opt-in fallback, detach pop/TTY restoration; real
-`kitten icat` PNG upload through yam to a PTY, including idle pixel resize and
-reattach.
-These are not GUI tests. Physical Ghostty keystrokes, shell completion, native
-notifications, visible image resize/switch/reattach and the SSH route are
-pending. Ghostty was installed but not running, and no SSH host was approved.
+The keyboard check supplies synthetic key bytes. The graphics check uses a
+real `kitten icat` producer, but verifies the resulting bytes on a PTY, not on
+screen. Neither establishes native Ghostty behavior or SSH compatibility.
+When reporting a real-terminal run, include the Ghostty and yam versions,
+which route you tested (direct, local yam or SSH), and any graphics override
+required.

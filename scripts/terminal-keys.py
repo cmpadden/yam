@@ -21,9 +21,9 @@ def read_burst(fd, deadline):
         part = os.read(fd, 64 - len(data))
         if not part:
             break
-        if part == b"\x03":  # raw-mode Ctrl-C
-            raise KeyboardInterrupt
         data += part
+        if data in (b"\x03", b"\x1b[99;5u"):  # legacy or Kitty Ctrl-C
+            raise KeyboardInterrupt
     return data
 
 
@@ -65,7 +65,8 @@ def main():
             if pushed:
                 os.write(out, POP)
         finally:
-            termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+            termios.tcsetattr(fd, termios.TCSANOW, old)
+            termios.tcflush(fd, termios.TCIFLUSH)
 
 
 if __name__ == "__main__":
