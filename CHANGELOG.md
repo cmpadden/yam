@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- Show the focused pane's progress bar in Ghostty when a command reports progress (OSC 9;4). Background panes do not take over the bar, and stale reports expire.
+- Send focus events to pane apps that request them (DEC 1004). Palette and default foreground/background changes stay within the pane that requested them; cursor color is not projected.
+- Forward native notifications on supported terminals while the attachment is unfocused. Opt in to long-command completion alerts with `command-notify-min-duration-ms`; set `command-notify-failures-only = true` to alert only on a known failure. Completion alerts require shell integration that emits OSC 133 C/D.
+- Try experimental Kitty keyboard disambiguation with `YAM_KITTY_KEYS=1` and an updated daemon. Supported apps can distinguish keys such as `Ctrl-I` and `Tab`, while ordinary shells keep legacy input. This is a subset of the Kitty keyboard protocol.
+
+### Changed
+
+- Pause reads from the pane in copy mode until you leave it. A command writing enough output can block until reads resume; other panes continue updating.
+
+### Fixed
+
+- Reject splits that cannot fit without closing the session or saving an invalid layout. Recover on the attaching terminal's actual size and reclaim sockets left by a crash before session metadata was written.
+- Restore terminal settings on detach even when output stays blocked. Coalesce resize bursts without interrupting paste, and retry focus reports after pane input drains. Late Kitty keyboard probe replies no longer reach pane apps as keystrokes.
+- Keep compatible Kitty images visible during synchronized redraws, and honor explicit palette overrides even when they match the default RGB value.
+
 ## [0.4.1] - 2026-12-28
 
 ### Changed
