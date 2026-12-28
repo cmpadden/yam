@@ -15,7 +15,7 @@ const terminal_drain_ms = 250;
 const terminal_cleanup_ms = 100;
 const blocked_socket_check_ms = 50;
 const socket_end_events = c.POLLHUP | c.POLLERR | c.POLLNVAL;
-const KeyboardMode = enum { disabled, waiting, writing, pushed };
+const KeyboardMode = enum { disabled, awaiting_query, writing_query, waiting, writing_push, pushed };
 
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
@@ -137,21 +137,28 @@ pub fn requestDelete(socket_path: [*:0]const u8) !void {
 }
 
 pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
-    var connection = try transport.Connection.connect(socket_path);
-    defer connection.deinit();
-    if (!connection.isSameUser()) return error.ForeignSession;
-
     const graphics_mode = attachment.graphicsMode();
     var size = try attachment.terminalSize(stdin_fd, graphics_mode);
     var graphics_used = size.cell_width != 0;
     var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(std.heap.c_allocator);
-    var keyboard: KeyboardMode = if (attachment.kittyKeyboard()) .waiting else .disabled;
-    try sendAttach(&outgoing, size, keyboard == .waiting);
-    try flushBlocking(&outgoing, &connection);
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
-    try awaitAccepted(&connection, &received, monotonicMilliseconds() + 5_000);
+    var attach_tag: protocol.Tag = if (attachment.kittyKeyboard()) .attach_kitty_confirmed else .attach;
+    var connection = attachAttempt(socket_path, &outgoing, &received, size, attach_tag) catch |err| fallback: {
+        // An older daemon rejects the unknown tag before attaching. Retry only
+        // an explicit rejection, not an uncertain or partially accepted attach.
+        if (err != error.AttachRejected or attach_tag != .attach_kitty_confirmed) return err;
+        attach_tag = .attach_kitty;
+        received.clearRetainingCapacity();
+        break :fallback try attachAttempt(socket_path, &outgoing, &received, size, attach_tag);
+    };
+    defer connection.deinit();
+    var keyboard: KeyboardMode = switch (attach_tag) {
+        .attach_kitty_confirmed => .awaiting_query,
+        .attach_kitty => .waiting,
+        else => .disabled,
+    };
 
     // This foreground client does not spawn children. Make EPIPE an ordinary
     // stdout error so terminal restoration runs even for a broken pipe.
@@ -233,7 +240,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
         // A paste can fill the socket queue faster than the daemon drains it.
         // Wait for space rather than disconnecting mid-paste. A pending resize
         // follows input already read, but precedes further reads from the TTY.
-        const input_frame_space = input_read_bytes + protocol.Header.bytes_len;
+        // Reserve one confirmation: the peer can't request the push until it
+        // consumed the query confirmation, so two can never contend for space.
+        const input_frame_space = input_read_bytes + protocol.Header.bytes_len +
+            @as(usize, if (attach_tag == .attach_kitty_confirmed) protocol.Header.bytes_len else 0);
         const input_fd: c_int = if (socket_state == .open and pending_resize == null and transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
         fds[count] = .{ .fd = input_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
@@ -256,7 +266,12 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
 
         if (output_index) |index| {
             try flushTerminalOutput(stdout_fd, fds[index].revents, &pending_output, &output_start);
-            if (keyboard == .writing and pending_output.items.len == 0) keyboard = .pushed;
+            if (pending_output.items.len == 0 and (keyboard == .writing_query or keyboard == .writing_push)) {
+                keyboard = if (keyboard == .writing_query) .waiting else .pushed;
+                // A reply or newly enhanced key can become readable as soon
+                // as the write completes. Its input frame must follow the ACK.
+                if (socket_state == .open and attach_tag == .attach_kitty_confirmed) try send(&outgoing, .kitty_written, "");
+            }
         }
 
         const socket_events = fds[socket_index].revents;
@@ -304,15 +319,16 @@ fn flushTerminalOutput(fd: c_int, events: c_short, pending: *std.ArrayListUnmana
 
 /// Returns true when the next frame must wait for pending terminal output.
 fn stageTerminalOutput(allocator: std.mem.Allocator, received: *std.ArrayListUnmanaged(u8), pending: *std.ArrayListUnmanaged(u8), start: *usize, keyboard: *KeyboardMode) !bool {
-    // Keep the push alone so its completion is identifiable even if a
-    // subsequent terminal write fails.
-    if (keyboard.* == .writing) return true;
+    // Isolate each write-confirmed command at its exact stream position,
+    // after previous output and before staging the next output frame.
+    if (keyboard.* == .writing_query or keyboard.* == .writing_push) return true;
     while (try protocol.decode(received)) |message| {
-        if (message.tag == .kitty_keyboard) {
-            if (keyboard.* != .waiting or message.payload.len != 0) return error.InvalidMessage;
+        if (message.tag == .kitty_query or message.tag == .kitty_keyboard) {
+            const query = message.tag == .kitty_query;
+            if (keyboard.* != (if (query) KeyboardMode.awaiting_query else .waiting) or message.payload.len != 0) return error.InvalidMessage;
             if (pending.items.len != start.*) return true;
-            try pending.appendSlice(allocator, kitty_keyboard.push);
-            keyboard.* = .writing;
+            try pending.appendSlice(allocator, if (query) kitty_keyboard.query else kitty_keyboard.push);
+            keyboard.* = if (query) .writing_query else .writing_push;
             protocol.consume(received, message);
             return true;
         }
@@ -431,7 +447,7 @@ test "client stages a Kitty mode push alone and only for an opted-in attachment"
     keyboard = .waiting;
     try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
     try std.testing.expectEqualStrings(kitty_keyboard.push, pending.items);
-    try std.testing.expectEqual(KeyboardMode.writing, keyboard);
+    try std.testing.expectEqual(KeyboardMode.writing_push, keyboard);
     try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
     try std.testing.expectEqualStrings("after", (try protocol.decode(&received)).?.payload);
 }
@@ -461,9 +477,15 @@ fn showAttachNotice(text: []const u8, columns: u16, socket_fd: c_int, deadline: 
     return writeTerminal("\x1b[H\x1b[2J", deadline, socket_fd);
 }
 
-fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size, kitty: bool) !void {
-    var attach = protocol.Attach.fromSize(size);
-    try outgoing.enqueue(std.heap.c_allocator, if (kitty) .attach_kitty else .attach, std.mem.asBytes(&attach));
+fn attachAttempt(socket_path: [*:0]const u8, outgoing: *transport.FrameQueue, received: *std.ArrayListUnmanaged(u8), size: attachment.Size, tag: protocol.Tag) !transport.Connection {
+    var connection = try transport.Connection.connect(socket_path);
+    errdefer connection.deinit();
+    if (!connection.isSameUser()) return error.ForeignSession;
+    const attach = protocol.Attach.fromSize(size);
+    try send(outgoing, tag, std.mem.asBytes(&attach));
+    try flushBlocking(outgoing, &connection);
+    try awaitAccepted(&connection, received, monotonicMilliseconds() + 5_000);
+    return connection;
 }
 
 fn sendResize(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
@@ -487,7 +509,8 @@ fn flushUntil(outgoing: *transport.FrameQueue, connection: *transport.Connection
 
 fn awaitAccepted(connection: *transport.Connection, received: *std.ArrayListUnmanaged(u8), deadline: u64) !void {
     const message = connection.waitFrame(received, std.heap.c_allocator, deadline) catch |err| return if (err == error.PollTimeout) error.HandshakeTimeout else err;
-    if (message.tag != .accepted or message.payload.len != 0) return error.AttachRejected;
+    if (message.tag == .rejected and message.payload.len == 0) return error.AttachRejected;
+    if (message.tag != .accepted or message.payload.len != 0) return error.InvalidMessage;
     protocol.consume(received, message);
 }
 

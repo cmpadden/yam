@@ -26,6 +26,11 @@ pub const Tag = enum(u8) {
     // receive the empty .kitty_keyboard command to push the outer mode.
     attach_kitty = 15,
     kitty_keyboard = 16,
+    // Same Attach payload; opted-in clients acknowledge a fully written
+    // .kitty_query or .kitty_keyboard with an empty .kitty_written frame.
+    attach_kitty_confirmed = 17,
+    kitty_query = 18,
+    kitty_written = 19,
 };
 
 /// Each message has a fixed six-byte little-endian envelope. Length excludes

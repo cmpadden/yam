@@ -169,19 +169,20 @@ pub const Probe = struct {
 };
 
 test "Kitty negotiation gates parsing and replays unknown or incomplete input" {
-    const negotiation = kitty_keyboard.Negotiation.sentProbe(100);
+    const queued: kitty_keyboard.Negotiation = .query_queued;
+    try std.testing.expectEqual(kitty_keyboard.Negotiation.Input.legacy, queued.input());
+    // The daemon may have queued the query long before its write confirmation.
+    const negotiation = queued.written(5000).?;
     var decoder: Decoder = .{};
     var input: []const u8 = "\x1b[?0u";
-    try std.testing.expect(decoder.next(&input, 100, negotiation.input(100)).? == .keyboard_report);
-    // A late response no longer counts as proof of support.
+    try std.testing.expect(decoder.next(&input, 5001, negotiation.input()).? == .keyboard_report);
+    try std.testing.expect(negotiation.reported(5001) == .want_push);
+    // A late response is still consumed, but no longer proves support.
     input = "\x1b[?0u";
+    try std.testing.expect(decoder.next(&input, 8000, negotiation.input()).? == .keyboard_report);
+    try std.testing.expect(negotiation.reported(8000) == .off);
     var ordinary: std.ArrayList(u8) = .empty;
     defer ordinary.deinit(std.testing.allocator);
-    while (decoder.next(&input, 4000, negotiation.input(4000))) |event| {
-        try ordinary.appendSlice(std.testing.allocator, event.keys);
-    }
-    try std.testing.expectEqualStrings("\x1b[?0u", ordinary.items);
-    ordinary.clearRetainingCapacity();
     input = "\x1b[105:73;5u\x1b[105;";
     while (decoder.next(&input, 4001, .key)) |event| {
         try ordinary.appendSlice(std.testing.allocator, event.keys);

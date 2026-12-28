@@ -6,27 +6,47 @@ const KeyEncoder = @import("vt_encode.zig").KeyEncoder;
 pub const query = "\x1b[?u";
 pub const push = std.fmt.comptimePrint("\x1b[>{d}u", .{c.GHOSTTY_KITTY_KEY_DISAMBIGUATE});
 pub const pop = "\x1b[<1u";
-const probe_timeout_ms = 3_000; // Includes time spent displaying a client attach notice.
+const probe_timeout_ms = 3_000;
 
 pub const Negotiation = union(enum) {
     off,
-    want_probe,
+    want_probe: Delivery,
+    query_queued,
+    awaiting_legacy,
     awaiting: u64,
-    want_push,
+    want_push: Delivery,
     push_queued,
+    on,
 
+    pub const Delivery = enum { legacy, confirmed };
     pub const Input = enum { legacy, report, key };
 
-    pub fn input(self: Negotiation, now_ms: u64) Input {
+    pub fn input(self: Negotiation) Input {
         return switch (self) {
-            .awaiting => |until| if (now_ms < until) .report else .legacy,
-            .push_queued => .key,
+            .awaiting, .awaiting_legacy => .report,
+            .on => .key,
             else => .legacy,
         };
     }
 
-    pub fn sentProbe(now_ms: u64) Negotiation {
-        return .{ .awaiting = now_ms +| probe_timeout_ms };
+    pub fn written(self: Negotiation, now_ms: u64) ?Negotiation {
+        return switch (self) {
+            .query_queued => .{ .awaiting = now_ms +| probe_timeout_ms },
+            .push_queued => .on,
+            else => null,
+        };
+    }
+
+    /// One query owns one reply. Even after expiry, classify the reply as a
+    /// report so it is consumed, but never activate the mode on a late reply.
+    pub fn reported(self: Negotiation, now_ms: u64) Negotiation {
+        return switch (self) {
+            .awaiting => |until| if (now_ms < until) .{ .want_push = .confirmed } else .off,
+            // Old clients cannot confirm writes. Keep one reply credit for
+            // the attachment rather than timing out a possibly unwritten query.
+            .awaiting_legacy => .{ .want_push = .legacy },
+            else => unreachable,
+        };
     }
 };
 

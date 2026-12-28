@@ -43,7 +43,7 @@ def resize(tty, columns):
 
 
 @contextmanager
-def attachment():
+def attachment(legacy_kitty=False):
     with tempfile.TemporaryDirectory(prefix="yam-bp-", dir="/tmp") as home:
         root = Path(home, "yam")
         root.mkdir(mode=0o700)
@@ -56,7 +56,8 @@ def attachment():
         rd, wr = os.pipe()
         resize(slave, 80)
         saved = termios.tcgetattr(slave)
-        env = dict(os.environ, HOME=home, XDG_RUNTIME_DIR=home, YAM_KITTY_KEYS="0",
+        env = dict(os.environ, HOME=home, XDG_RUNTIME_DIR=home,
+                   YAM_KITTY_KEYS="1" if legacy_kitty else "0",
                    YAM_KITTY_GRAPHICS="0", TERM="xterm-256color")
         env.pop("YAM_SESSION", None)
         with socket.socket(socket.AF_UNIX) as listener:
@@ -71,17 +72,23 @@ def attachment():
                     probe.settimeout(5)
                     assert receive(probe) == (5, b"")
                     probe.sendall(frame(7))
+                if legacy_kitty:
+                    rejected, _ = listener.accept()
+                    with rejected:
+                        rejected.settimeout(5)
+                        assert receive(rejected)[0] == 17
+                        rejected.sendall(frame(8))
                 peer, _ = listener.accept()
                 with peer:
                     peer.settimeout(5)
-                    assert receive(peer)[0] == 1
+                    assert receive(peer)[0] == (15 if legacy_kitty else 1)
                     peer.sendall(frame(7))
                     setup = bytearray()
                     while b"\x1b[?1004h" not in setup:
                         assert select.select([rd], [], [], 5)[0], setup
                         setup.extend(os.read(rd, 4096))
                     assert termios.tcgetattr(slave) != saved
-                    yield client, peer, master, slave, wr
+                    yield client, peer, master, slave, rd, wr
                     restored = termios.tcgetattr(slave)
                     # Darwin marks PENDIN on a raw-to-canonical transition
                     # until the line discipline next receives input.
@@ -97,24 +104,30 @@ def attachment():
                     os.close(fd)
 
 
+def fill_pipe(wr):
+    was_blocking = os.get_blocking(wr)
+    os.set_blocking(wr, False)
+    for chunk in (b"A" * 4096, b"A"):
+        try:
+            while True:
+                os.write(wr, chunk)
+        except BlockingIOError:
+            pass
+    os.set_blocking(wr, was_blocking)
+
+
 def detached_output():
-    with attachment() as (client, peer, _, _, wr):
+    with attachment() as (client, peer, _, _, _, wr):
         # Fill the pipe after startup and never drain it. The second frame will
         # not fit into staging, even if poll happened to notice the first.
-        os.set_blocking(wr, False)
-        for chunk in (b"A" * 4096, b"A"):
-            try:
-                while True:
-                    os.write(wr, chunk)
-            except BlockingIOError:
-                pass
+        fill_pipe(wr)
         peer.sendall(frame(9, b"B" * maximum) + frame(9, b"C" * maximum))
         peer.close()
         assert client.wait(timeout=2) == 0, client.stderr.read()
 
 
 def resize_storm():
-    with attachment() as (client, peer, master, slave, _):
+    with attachment() as (client, peer, master, slave, _, _):
         # Saturate the forward socket, client FrameQueue, and PTY input while
         # the peer deliberately reads nothing. Track every accepted PTY byte.
         paste = bytearray(b"\x1b[200~")
@@ -163,7 +176,108 @@ def resize_storm():
         assert client.wait(timeout=2) == 0, client.stderr.read()
 
 
-cases = {"detach": detached_output, "resize": resize_storm}
+def kitty_probe(stall_output):
+    with tempfile.TemporaryDirectory(prefix="yam-keys-", dir="/tmp") as home:
+        config = Path(home, "config", "yam")
+        config.mkdir(parents=True)
+        ready, observed = Path(home, "ready"), Path(home, "observed")
+        worker = Path(home, "keys.py")
+        worker.write_text("""import os, sys, tty
+from pathlib import Path
+tty.setraw(0)
+Path(sys.argv[1]).touch()
+with open(sys.argv[2], 'ab', buffering=0) as out:
+    while True:
+        out.write(os.read(0, 4096))
+""")
+        (config / "config").write_text(
+            f"default-command = exec '{sys.executable}' '{worker}' '{ready}' '{observed}'\n"
+        )
+        env = dict(os.environ, HOME=home, XDG_RUNTIME_DIR=home, XDG_CONFIG_HOME=str(config.parent),
+                   SHELL="/bin/sh", TERM="xterm-256color", YAM_KITTY_KEYS="1", YAM_KITTY_GRAPHICS="0")
+        env.pop("YAM_SESSION", None)
+        master, slave = os.openpty()
+        resize(slave, 80)
+        rd, wr = os.pipe()
+        if stall_output:
+            fill_pipe(wr)
+        client = subprocess.Popen([yam, "session", "create", "keys"], env=env, stdin=slave, stdout=wr,
+                                  stderr=subprocess.PIPE, start_new_session=True)
+        output = bytearray()
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 5
+            while not predicate():
+                assert deadline > time.monotonic() and client.poll() is None, output[-350:]
+                if select.select([rd], [], [], .05)[0]:
+                    output.extend(os.read(rd, 8192))
+
+        try:
+            if stall_output:
+                # The live daemon has already started the pane and queued the
+                # probe; it cannot possibly have been written to the full pipe.
+                deadline = time.monotonic() + 1
+                while not ready.exists():
+                    assert time.monotonic() < deadline, "pane hasn't started"
+                    time.sleep(.01)
+                time.sleep(3.2)
+            wait_for(lambda: ready.exists() and b"\x1b[?u" in output)
+            if not stall_output:
+                # Here output completed promptly, but the terminal responds
+                # only after negotiation's actual reply deadline.
+                time.sleep(3.2)
+            os.write(master, b"\x1b[?0uOK")
+            wait_for(lambda: observed.exists() and b"OK" in observed.read_bytes())
+            assert observed.read_bytes() == b"OK", observed.read_bytes()
+            if stall_output:
+                wait_for(lambda: b"\x1b[>1u" in output)
+            os.write(master, b"\x01d")
+            assert client.wait(timeout=2) == 0, client.stderr.read()
+            if not stall_output:
+                while select.select([rd], [], [], 0)[0]:
+                    output.extend(os.read(rd, 8192))
+                assert b"\x1b[>1u" not in output, "late reply activated Kitty mode"
+        finally:
+            if client.poll() is None:
+                client.kill()
+            client.wait(timeout=5)
+            client.stderr.close()
+            for fd in (master, slave, rd, wr):
+                os.close(fd)
+            subprocess.run([yam, "session", "delete", "keys"], env=env, capture_output=True, timeout=5)
+
+
+def legacy_kitty():
+    with attachment(legacy_kitty=True) as (client, peer, master, _, rd, _):
+        output = bytearray()
+
+        def wait_output(suffix):
+            while suffix not in output:
+                assert select.select([rd], [], [], 2)[0], output
+                output.extend(os.read(rd, 4096))
+
+        peer.sendall(frame(9, b"\x1b[?u"))
+        wait_output(b"\x1b[?u")
+        os.write(master, b"\x1b[?0u")
+        reply = bytearray()
+        while len(reply) < len(b"\x1b[?0u"):
+            tag, payload = receive(peer)
+            assert tag == 2, "unexpected confirmation to a legacy daemon"
+            reply.extend(payload)
+        assert reply == b"\x1b[?0u"
+
+        # Exercise the normal drain too: the legacy push and final output
+        # must appear in order, before the keyboard pop in client cleanup.
+        peer.sendall(frame(9, b"before") + frame(16) + frame(9, b"after"))
+        peer.close()
+        wait_output(b"\x1b[<1u")
+        assert b"before\x1b[>1uafter\x1b[<1u" in output, output
+        assert client.wait(timeout=2) == 0, client.stderr.read()
+
+
+cases = {"detach": detached_output, "resize": resize_storm,
+         "kitty-stalled-write": lambda: kitty_probe(True), "kitty-late-reply": lambda: kitty_probe(False),
+         "kitty-legacy": legacy_kitty}
 for case in sys.argv[2:] or cases:
     cases[case]()
     print(f"Client backpressure {case} passed")
