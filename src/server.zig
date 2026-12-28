@@ -1268,7 +1268,7 @@ pub const Server = struct {
         const show_activity = self.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
-        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, now_ms);
+        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, self.ui.copyOwner(), now_ms);
         self.diagnostics.pane_input.merge(result.input_failures);
         if (result.paste_target_closed) self.paste_target = null;
         return result.redraw;
@@ -1812,21 +1812,18 @@ pub const Server = struct {
         const handle = pane.handle orelse return;
         const rect = window.focusedRect() orelse return;
         const state = &self.ui.mode.copy;
-        const previous_offset = state.scroll_offset;
-        const offset = switch (try copy_mode.handleByte(state, handle, rect.width, rect.height, &config.bindings, byte, self.allocator)) {
-            .stay => state.scroll_offset,
-            .exit => offset: {
-                self.exitCopyMode(handle);
-                break :offset 0;
-            },
-            .yank => |copied| offset: {
+        const previous_offset = handle.scrollOffset();
+        switch (try copy_mode.handleByte(state, handle, rect.width, rect.height, &config.bindings, byte, self.allocator)) {
+            .stay => {},
+            .exit => self.exitCopyMode(handle),
+            .yank => |copied| {
                 defer self.allocator.free(copied);
                 _ = try self.session.paste_history.push(self.allocator, copied);
                 try self.queueClipboard(copied);
                 self.exitCopyMode(handle);
-                break :offset 0;
             },
-        };
+        }
+        const offset = handle.scrollOffset();
         if (offset != previous_offset) try self.recordClientEvent(.pane_scrolled, .{ .window = self.session.active_window, .pane = pane_id }, .{ .scroll_offset = offset });
         effects.redraw = true;
     }
@@ -3401,6 +3398,51 @@ test "interactive input is allowed, but rename is rejected at journal capacity" 
     try std.testing.expectEqualStrings("main", server.session.active().nameSlice());
     try std.testing.expect(std.mem.startsWith(u8, server.ui.notification_buffer[0..server.ui.notification_len], "Session history full"));
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
+}
+
+test "copy mode stops following PTY output at the live bottom" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const config: config_mod.Config = .{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    const handle = server.session.active().panes.get(0).?.handle.?;
+    const text = "top of view\x1b[999;1H";
+    c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
+
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.scroll_mode).keys[0] }, &effects);
+    try std.testing.expect(server.ui.mode == .copy);
+
+    try server.poll.registerPanes(server.allocator, &server.session.windows);
+    for ([_][]const u8{ "first", "second" }) |word| {
+        const before = handle.scrollbar().?;
+        try std.testing.expectEqual(before.total - before.visible_rows, before.offset);
+        var command_buf: [64]u8 = undefined;
+        const command = try std.fmt.bufPrint(&command_buf, "printf '\\nyam-%s\\n' {s}\n", .{word});
+        try std.testing.expectEqual(command.len, try handle.write(command));
+        var marker_buf: [32]u8 = undefined;
+        const marker = try std.fmt.bufPrint(&marker_buf, "yam-{s}", .{word});
+        var capture_buf: [4096]u8 = undefined;
+        for (0..100) |_| {
+            _ = server.poll.wait(10);
+            _ = server.drainPanes(1);
+            const capture = try handle.captureTail(24, &capture_buf);
+            if (std.mem.indexOf(u8, capture.text, marker) != null) break;
+        } else return error.TestExpectedPaneOutput;
+
+        const after = handle.scrollbar().?;
+        try std.testing.expect(after.total > before.total);
+        try std.testing.expectEqual(before.offset, after.offset);
+        if (std.mem.eql(u8, word, "first")) {
+            try std.testing.expectEqual(@as(?u21, 't'), handle.codepoint(0, 0));
+            // A manual jump to the bottom must not re-enable auto-follow.
+            try server.handleInput(&context, &.{config.binding(.scroll_history_bottom).keys[0]}, &effects);
+        }
+    }
+    try server.handleInput(&context, &.{config.binding(.scroll_cancel).keys[0]}, &effects);
+    try std.testing.expect(server.ui.mode == .normal);
+    const after_exit = handle.scrollbar().?;
+    try std.testing.expectEqual(after_exit.total - after_exit.visible_rows, after_exit.offset);
 }
 
 test "linewise visual selection moves its endpoint to the line end" {

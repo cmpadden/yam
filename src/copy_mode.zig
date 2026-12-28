@@ -9,7 +9,6 @@ const Selection = enum { character, line, block };
 pub const State = struct {
     owner: pane.LiveRef,
     cursor: pane.Point,
-    scroll_offset: u64,
     anchor: ?pane.TrackedRef = null,
     selection: Selection = .character,
     g_pending: bool = false,
@@ -27,7 +26,6 @@ pub const State = struct {
         return .{
             .owner = handle.live_ref,
             .cursor = cursor,
-            .scroll_offset = if (handle.scrollbar()) |scrollbar| scrollbar.offset else 0,
         };
     }
 
@@ -103,7 +101,7 @@ pub fn handleByte(state: *State, handle: pane.Handle, width: u16, height: u16, b
         if (matches(bindings, .scroll_word_end, byte)) {
             copyWordBackward(handle, state, width, height, true);
         } else {
-            state.scroll_offset = handle.scrollTop();
+            _ = handle.scrollTop();
             state.cursor.y = 0;
         }
     } else if (byte == '/') {
@@ -116,14 +114,13 @@ pub fn handleByte(state: *State, handle: pane.Handle, width: u16, height: u16, b
         if (state.search) |*search| {
             const moved = if (byte == 'n') try search.selectNext() else try search.selectPrev();
             if (moved) {
-                if (handle.scrollbar()) |sb| state.scroll_offset = sb.offset;
                 if (search.selectedMatch()) |match| try handle.installSelection(match);
             }
         }
     } else if (byte == '[') {
-        state.scroll_offset = handle.scrollPrompt(-1);
+        _ = handle.scrollPrompt(-1);
     } else if (byte == ']') {
-        state.scroll_offset = handle.scrollPrompt(1);
+        _ = handle.scrollPrompt(1);
     } else if (matches(bindings, .scroll_select, byte)) {
         if (state.anchor != null) {
             state.clearAnchor();
@@ -169,10 +166,10 @@ pub fn handleByte(state: *State, handle: pane.Handle, width: u16, height: u16, b
         handle.clearSelection();
     } else if (matches(bindings, .scroll_half_up, byte) or matches(bindings, .scroll_page_up, byte)) {
         const amount: u16 = if (matches(bindings, .scroll_page_up, byte)) height else @intCast(@max(1, height / 2));
-        copyScrollViewport(handle, state, -@as(i64, amount));
+        _ = handle.scroll(-@as(isize, amount));
     } else if (matches(bindings, .scroll_half_down, byte) or matches(bindings, .scroll_page_down, byte)) {
         const amount: u16 = if (matches(bindings, .scroll_page_down, byte)) height else @intCast(@max(1, height / 2));
-        copyScrollViewport(handle, state, amount);
+        _ = handle.scroll(amount);
     } else if (matches(bindings, .scroll_up, byte)) {
         copyMoveVertical(handle, state, height, -1);
     } else if (matches(bindings, .scroll_down, byte)) {
@@ -201,7 +198,6 @@ pub fn handleByte(state: *State, handle: pane.Handle, width: u16, height: u16, b
         state.g_pending = true;
     } else if (matches(bindings, .scroll_history_bottom, byte)) {
         handle.scrollBottom();
-        state.scroll_offset = 0;
         state.cursor.y = @intCast(height -| 1);
     } else if (matches(bindings, .scroll_cancel, byte)) {
         return .exit;
@@ -233,17 +229,10 @@ fn updateCopySearch(state: *State, handle: pane.Handle) !void {
     }
     try search.run();
     if (try search.selectNext()) {
-        if (handle.scrollbar()) |sb| state.scroll_offset = sb.offset;
         if (search.selectedMatch()) |match| try handle.installSelection(match);
     } else {
         handle.clearSelection();
     }
-}
-
-/// Page bindings scroll the viewport even when the logical cursor is not
-/// at an edge. Cursor motions (`j`/`k`) use `copyMoveVertical` instead.
-fn copyScrollViewport(handle: pane.Handle, state: *State, rows: i64) void {
-    if (rows != 0) state.scroll_offset = handle.scroll(@intCast(rows));
 }
 
 fn copyMoveVertical(handle: pane.Handle, state: *State, height: u16, rows: i64) void {
@@ -251,14 +240,14 @@ fn copyMoveVertical(handle: pane.Handle, state: *State, height: u16, rows: i64) 
     if (rows < 0) {
         const amount: u16 = @intCast(@min(-rows, @as(i64, std.math.maxInt(u16))));
         if (amount > state.cursor.y) {
-            state.scroll_offset = handle.scroll(-@as(isize, amount - state.cursor.y));
+            _ = handle.scroll(-@as(isize, amount - state.cursor.y));
             state.cursor.y = 0;
         } else state.cursor.y -= amount;
     } else {
         const amount: u16 = @intCast(@min(rows, @as(i64, std.math.maxInt(u16))));
         const bottom = height - 1;
         if (amount > bottom - state.cursor.y) {
-            state.scroll_offset = handle.scroll(@intCast(amount - (bottom - state.cursor.y)));
+            _ = handle.scroll(@intCast(amount - (bottom - state.cursor.y)));
             state.cursor.y = bottom;
         } else state.cursor.y += amount;
     }
@@ -271,15 +260,15 @@ fn copyStep(handle: pane.Handle, state: *State, width: u16, height: u16, forward
             // A hard line break is whitespace to a Vim word motion, just
             // like a soft wrap. Cross it rather than trapping `w` and `e`
             // at the right edge of ordinary command output.
-            const offset = state.scroll_offset;
+            const offset = handle.scrollOffset();
             copyMoveVertical(handle, state, height, 1);
-            if (state.scroll_offset == offset and state.cursor.y == height - 1) return false;
+            if (state.cursor.y == height - 1 and handle.scrollOffset() == offset) return false;
             state.cursor.x = 0;
         }
     } else if (state.cursor.x > 0) state.cursor.x -= 1 else {
-        const offset = state.scroll_offset;
+        const offset = handle.scrollOffset();
         copyMoveVertical(handle, state, height, -1);
-        if (state.scroll_offset == offset and state.cursor.y == 0) return false;
+        if (state.cursor.y == 0 and handle.scrollOffset() == offset) return false;
         state.cursor.x = width - 1;
     }
     return true;
@@ -451,7 +440,7 @@ test "copy half-page scroll changes the viewport regardless of cursor position" 
     state.cursor.y = 12;
     try testMove(&state, handle, .scroll_half_up);
     try std.testing.expectEqual(@as(u16, 12), state.cursor.y);
-    try std.testing.expect(state.scroll_offset < before);
+    try std.testing.expect(handle.scrollOffset() < before);
 }
 
 test "word motions cross hard terminal line breaks" {
