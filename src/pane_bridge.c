@@ -49,6 +49,11 @@ struct YamPane {
   YamProgramStatus program_status;
   YamProgressReport progress_report;
   uint64_t input_now_ms;
+  bool writing_pty_output;
+  bool command_running;
+  uint64_t command_started_at_ms;
+  bool command_completion_pending;
+  YamCommandCompletion command_completion;
   bool clipboard_pending;
   uint8_t *clipboard_bytes;
   size_t clipboard_len;
@@ -298,12 +303,50 @@ static void terminal_semantic_prompt(
     const GhosttyTerminalSemanticPrompt *event) {
   (void)terminal;
   YamPane *pane = userdata;
-  // A primary shell prompt ends transient activity even if the program
-  // didn't clear its report. Continuation/right prompts don't end a command.
-  if (!pane || !event || event->kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_START ||
-      event->prompt_kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY)
+  if (!pane || !event)
     return;
-  clear_transient_status(pane);
+  const bool primary_prompt =
+      event->kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START &&
+      event->prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY;
+  // A new primary prompt ends transient activity and invalidates an unpaired
+  // start. A normal D followed by a prompt must keep the captured completion.
+  if (primary_prompt) clear_transient_status(pane);
+  if (!pane->writing_pty_output) return;
+  if (primary_prompt) pane->command_running = false;
+  switch (event->kind) {
+    case GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START:
+      pane->command_started_at_ms = pane->input_now_ms;
+      pane->command_running = true;
+      break;
+    case GHOSTTY_SEMANTIC_PROMPT_COMMAND_END:
+      if (!pane->command_running) break;
+      pane->command_running = false;
+      // Keep the first pair until consumed. Later pairs within the same
+      // read have zero duration (all marks in the read share one time).
+      if (pane->command_completion_pending ||
+          pane->input_now_ms < pane->command_started_at_ms)
+        break;
+      pane->command_completion = (YamCommandCompletion){
+          .duration_ms = pane->input_now_ms - pane->command_started_at_ms,
+          .has_exit_code = event->has_exit_code,
+          .exit_code = event->has_exit_code ? event->exit_code : 0,
+      };
+      pane->command_completion_pending = true;
+      break;
+    default:
+      break;
+  }
+}
+
+static void clear_command_tracking(YamPane *pane) {
+  pane->command_running = false;
+  pane->command_completion_pending = false;
+}
+
+static void terminal_reset(GhosttyTerminal terminal, void *userdata) {
+  (void)terminal;
+  YamPane *pane = userdata;
+  if (pane) clear_command_tracking(pane);
 }
 
 static bool mime_is_text(GhosttyString mime) {
@@ -554,6 +597,8 @@ YamPane *yam_pane_create(const char *shell, const char *command,
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
                             (const void *)terminal_semantic_prompt);
+  (void)ghostty_terminal_set(pane->terminal, GHOSTTY_TERMINAL_OPT_RESET,
+                            (const void *)terminal_reset);
   (void)ghostty_terminal_set(pane->terminal,
                             GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
                             (const void *)terminal_clipboard_write);
@@ -586,6 +631,7 @@ void yam_pane_close_pty(YamPane *pane) {
   pane->pty_master = -1;
   // Remaining output may have arrived after waitpid observed the exit.
   clear_transient_status(pane);
+  clear_command_tracking(pane);
 }
 
 void yam_pane_destroy(YamPane *pane) {
@@ -657,6 +703,14 @@ bool yam_pane_take_notification(YamPane *pane, YamNotification *out) {
     return false;
   *out = pane->notification;
   pane->notification_pending = false;
+  return true;
+}
+
+bool yam_pane_take_command_completion(YamPane *pane, YamCommandCompletion *out) {
+  if (!pane || !out || !pane->command_completion_pending)
+    return false;
+  *out = pane->command_completion;
+  pane->command_completion_pending = false;
   return true;
 }
 
@@ -760,6 +814,14 @@ ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
   return yam_fd_write_nonblocking(pane->pty_master, bytes, length);
 }
 
+void yam_pane_write_output(YamPane *pane, const uint8_t *bytes, size_t length,
+                           uint64_t now_ms) {
+  pane->input_now_ms = now_ms;
+  pane->writing_pty_output = true;
+  ghostty_terminal_vt_write(pane->terminal, bytes, length);
+  pane->writing_pty_output = false;
+}
+
 ssize_t yam_pane_drain(YamPane *pane, uint64_t now_ms) {
   if (!pane || pane->pty_master < 0)
     return -1;
@@ -768,8 +830,7 @@ ssize_t yam_pane_drain(YamPane *pane, uint64_t now_ms) {
   uint8_t buffer[4096];
   const ssize_t count = read(pane->pty_master, buffer, sizeof(buffer));
   if (count > 0) {
-    pane->input_now_ms = now_ms;
-    ghostty_terminal_vt_write(pane->terminal, buffer, (size_t)count);
+    yam_pane_write_output(pane, buffer, (size_t)count, now_ms);
     return count;
   }
   if (count < 0 && errno == EINTR)
