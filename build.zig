@@ -212,6 +212,11 @@ pub fn build(b: *std.Build) !void {
     b.step("test-agent-skills", "Verify embedded skill exports and isolated CLI installs").dependOn(&skill_test.step);
 
     const run_frame_tests = b.addRunArtifact(frame_tests);
+    // Discovery scans the whole runtime registry, including fixed metadata
+    // fixtures. Keep it beside the checkout-local test durability state, not
+    // in the user's registry. A relative path also keeps sockets short.
+    run_frame_tests.setCwd(b.path("."));
+    run_frame_tests.setEnvironmentVariable("XDG_RUNTIME_DIR", ".zig-cache");
     const test_step = b.step("test", "Run unit tests and CLI help checks");
     test_step.dependOn(&run_frame_tests.step);
 
