@@ -116,6 +116,47 @@ your terminal's normal paste warnings still apply.
   terminal's notification support and settings. Detached sessions don't send
   desktop notifications.
 
+#### Command completion notifications
+
+Opt in with a positive minimum duration in your yam config:
+
+```ini
+command-notify-min-duration-ms = 5000
+command-notify-failures-only = true
+```
+
+The minimum defaults to `0` (off). `command-notify-failures-only` defaults to
+`false`; set it to `true` to require a known, nonzero exit status. Start a new
+session after changing these settings.
+
+Your shell integration must emit OSC 133 `C` (command output starts) and `D`
+(command ends). yam measures time between those marks as it reads each pane's
+output. Notifications include the window and pane IDs, elapsed time, and exit
+status if supplied, but not the command line or other shell-provided text.
+Unpaired marks don't notify, and yam doesn't forward the marks to the outer
+terminal. These are advisory notifications: any program in a pane can emit
+shell marks.
+
+yam uses the same rate-limited native notification path as OSC 9/777. It only
+queues alerts while a client is attached and its terminal has reported that it
+is unfocused. A background pane or window alone isn't enough, and unknown
+focus is treated like focused. Completions observed while detached are
+discarded, not saved for reattachment or session recovery.
+
+### Inline images
+
+yam has experimental Kitty graphics support. In a yam pane attached from
+Kitty or Ghostty, try `kitten icat --transfer-mode=stream image.png`. Use
+stream mode explicitly: yam supports inline static PNG and raw RGB/RGBA, not
+file or shared-memory transfers or animation.
+
+Graphics auto-enable when Kitty or Ghostty reports pixel dimensions. For
+other compatible terminals, use `YAM_KITTY_GRAPHICS=1` when starting or
+attaching the client. Use `YAM_KITTY_GRAPHICS=8x16` (substitute your actual
+cell size in pixels) if the terminal doesn't report its size in pixels. Set
+`YAM_KITTY_GRAPHICS=0` to turn graphics off. Live pane images can be redrawn
+on reattach, but aren't saved for recovery after the daemon stops.
+
 ### Window picker
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the

@@ -322,6 +322,12 @@ pub const ModalDimension = union(enum) {
     }
 };
 
+pub const CommandNotification = struct {
+    /// A positive duration opts in; no separate enable flag is needed.
+    min_duration_ms: u32 = 0,
+    failures_only: bool = false,
+};
+
 pub const Config = struct {
     pub const MaxLaunchText = 255;
     pub const MaxSpawnBindings = 16;
@@ -352,6 +358,7 @@ pub const Config = struct {
     terminal_title_format: text_fmt.Format = text_fmt.default_title,
     pane_resize_step: u16 = default_pane_resize_step,
     pane_label_position: pane_label.Position = pane_label.default_position,
+    command_notification: CommandNotification = .{},
 
     bindings: [Action.count]Binding = defaultBindings(),
 
@@ -503,6 +510,11 @@ pub const DefaultFile =
     "\nsidebar-width = {d}\nmodal-width = {d}\nmodal-height = {d}\npane-resize-step = {d}\npane-label-position = {s}\nterminal-title-format = {s}\n\n",
     .{ Config.default_sidebar_width, Config.default_modal_width, Config.default_modal_height, Config.default_pane_resize_step, @tagName(pane_label.default_position), text_fmt.title_source },
 ) ++
+    \\# Command completion desktop notifications (OSC 133); 0 disables.
+++ std.fmt.comptimePrint(
+    "\ncommand-notify-min-duration-ms = {d}\ncommand-notify-failures-only = {}\n\n",
+    .{ (CommandNotification{}).min_duration_ms, (CommandNotification{}).failures_only },
+) ++
     \\# Prefix bindings may create a split pane with a command. These entries are
     \\# repeatable; `cwd=` is optional and must be an absolute path.
     \\# bind-spawn-pane = d : vertical : ssh devbox
@@ -610,6 +622,11 @@ pub fn parseLine(config: *Config, raw_line: []const u8) void {
         if (step >= 1 and step <= 256) config.pane_resize_step = step;
     } else if (std.mem.eql(u8, key, "terminal-title-format")) {
         config.terminal_title_format = text_fmt.Format.parse(value, .title) orelse return;
+    } else if (std.mem.eql(u8, key, "command-notify-min-duration-ms")) {
+        config.command_notification.min_duration_ms = std.fmt.parseInt(u32, value, 10) catch return;
+    } else if (std.mem.eql(u8, key, "command-notify-failures-only")) {
+        if (std.mem.eql(u8, value, "true")) config.command_notification.failures_only = true;
+        if (std.mem.eql(u8, value, "false")) config.command_notification.failures_only = false;
     } else if (std.mem.eql(u8, key, "bind-spawn-pane")) {
         addSpawnBinding(config, value);
     } else if (std.mem.eql(u8, key, "theme-pane-border")) {
@@ -905,6 +922,20 @@ test "sidebar format config preserves the last valid setting" {
     var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
     while (lines.next()) |line| parseLine(&config, line);
     try std.testing.expectEqualStrings("3 logs", try config.sidebar_format.expand(values, &buf));
+}
+
+test "command notifications opt in with a positive minimum duration" {
+    var config: Config = .{};
+    try std.testing.expectEqual(CommandNotification{}, config.command_notification);
+    parseLine(&config, "command-notify-min-duration-ms = 5000");
+    parseLine(&config, "command-notify-failures-only = true");
+    parseLine(&config, "command-notify-min-duration-ms = -1");
+    parseLine(&config, "command-notify-failures-only = maybe");
+    try std.testing.expectEqual(CommandNotification{ .min_duration_ms = 5000, .failures_only = true }, config.command_notification);
+
+    var lines = std.mem.splitScalar(u8, DefaultFile, '\n');
+    while (lines.next()) |line| parseLine(&config, line);
+    try std.testing.expectEqual(CommandNotification{}, config.command_notification);
 }
 
 test "default config file agrees with the action registry" {
