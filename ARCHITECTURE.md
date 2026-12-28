@@ -33,6 +33,25 @@ known defaults stay available to running panes while detached and are replaced
 when the next client is probed. No appearance data is journaled, and the outer
 ANSI palette is not inherited.
 
+## Kitty keyboard input
+
+Set `YAM_KITTY_KEYS=1` on the attaching client to try Kitty keyboard
+input (requires a daemon that supports this attachment option). Yam queries the
+outer terminal on its alternate screen and pushes only flag 1 (disambiguate)
+after a valid response. If the probe goes unanswered, yam leaves the outer
+keyboard mode unchanged. The client pops its push before leaving the alternate screen
+on detach. Neither `TERM` nor terminfo changes.
+
+Outside bracketed paste, yam decodes simple ASCII CSI-u key presses and uses
+legacy bytes for its existing bindings. Libghostty re-encodes supported keys
+for the focused pane: an app that sets the disambiguation flag can distinguish
+Ctrl-I from Tab and Shift-Enter from Enter; without that flag those pairs fall
+back to Tab and Enter respectively. Unrecognized and incomplete sequences
+follow the existing byte-input path. This is not full Kitty protocol emulation:
+ordinary byte input isn't upgraded, and release events, alternate keys,
+associated text, and non-ASCII CSI-u are not translated. A pane's Kitty query
+still reports its local emulator flags, not outer-terminal support.
+
 ## Kitty image presentation
 
 Experimental Kitty graphics auto-enable on Kitty and Ghostty when the TTY

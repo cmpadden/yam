@@ -1,4 +1,5 @@
 const std = @import("std");
+const kitty_keyboard = @import("kitty_keyboard.zig");
 
 pub const subscribe = "\x1b[?2031h\x1b[?996n";
 pub const unsubscribe = "\x1b[?2031l";
@@ -26,7 +27,13 @@ pub const Decoder = struct {
     len: usize = 0,
     deadline: ?u64 = null,
 
-    pub const Event = union(enum) { keys: []const u8, report: Report, focus: Focus };
+    pub const Event = union(enum) {
+        keys: []const u8,
+        report: Report,
+        focus: Focus,
+        keyboard_report,
+        key: struct { value: kitty_keyboard.Key, bytes: []const u8 },
+    };
     const focus_in = "\x1b[I";
     const focus_out = "\x1b[O";
     const foreground = "\x1b]10;rgb:";
@@ -41,7 +48,7 @@ pub const Decoder = struct {
         return result;
     }
 
-    pub fn next(self: *Decoder, input: *[]const u8, now_ms: u64) ?Event {
+    pub fn next(self: *Decoder, input: *[]const u8, now_ms: u64, keyboard: kitty_keyboard.Negotiation.Input) ?Event {
         while (input.len != 0) {
             if (self.len == 0 and input.*[0] != 0x1b) {
                 const len = std.mem.indexOfScalar(u8, input.*, 0x1b) orelse input.len;
@@ -83,9 +90,19 @@ pub const Decoder = struct {
                     return .{ .keys = self.flush() };
                 }
                 if (!std.ascii.isHex(byte) and byte != '/' and byte != 0x1b) return .{ .keys = self.flush() };
-            } else if (!std.mem.startsWith(u8, foreground, bytes) and !std.mem.startsWith(u8, background, bytes) and
-                !std.mem.startsWith(u8, dark, bytes) and !std.mem.startsWith(u8, light, bytes) and
-                !std.mem.startsWith(u8, focus_in, bytes) and !std.mem.startsWith(u8, focus_out, bytes)) return .{ .keys = self.flush() };
+            } else switch (kitty_keyboard.classify(bytes, keyboard)) {
+                .report => {
+                    _ = self.flush();
+                    return .keyboard_report;
+                },
+                .key => |key| {
+                    return .{ .key = .{ .value = key, .bytes = self.flush() } };
+                },
+                .partial => {},
+                .other => if (!std.mem.startsWith(u8, foreground, bytes) and !std.mem.startsWith(u8, background, bytes) and
+                    !std.mem.startsWith(u8, dark, bytes) and !std.mem.startsWith(u8, light, bytes) and
+                    !std.mem.startsWith(u8, focus_in, bytes) and !std.mem.startsWith(u8, focus_out, bytes)) return .{ .keys = self.flush() },
+            }
             self.deadline = now_ms +| 30;
         }
         return null;
@@ -151,6 +168,29 @@ pub const Probe = struct {
     }
 };
 
+test "Kitty negotiation gates parsing and replays unknown or incomplete input" {
+    const negotiation = kitty_keyboard.Negotiation.sentProbe(100);
+    var decoder: Decoder = .{};
+    var input: []const u8 = "\x1b[?0u";
+    try std.testing.expect(decoder.next(&input, 100, negotiation.input(100)).? == .keyboard_report);
+    // A late response no longer counts as proof of support.
+    input = "\x1b[?0u";
+    var ordinary: std.ArrayList(u8) = .empty;
+    defer ordinary.deinit(std.testing.allocator);
+    while (decoder.next(&input, 4000, negotiation.input(4000))) |event| {
+        try ordinary.appendSlice(std.testing.allocator, event.keys);
+    }
+    try std.testing.expectEqualStrings("\x1b[?0u", ordinary.items);
+    ordinary.clearRetainingCapacity();
+    input = "\x1b[105:73;5u\x1b[105;";
+    while (decoder.next(&input, 4001, .key)) |event| {
+        try ordinary.appendSlice(std.testing.allocator, event.keys);
+    }
+    try std.testing.expectEqualStrings("\x1b[105:73;5u", ordinary.items);
+    try std.testing.expectEqual(@as(?u64, 4031), decoder.deadline);
+    try std.testing.expectEqualStrings("\x1b[105;", decoder.flush());
+}
+
 test "decode split OSC and CSI reports, leaving keys intact" {
     var decoder: Decoder = .{};
     const input = "x\x1b[A\x1b[I\x1b]11;rgb:ffff/80/0\x1b\\\x1b[?997;2n\x1b[Oy";
@@ -162,7 +202,8 @@ test "decode split OSC and CSI reports, leaving keys intact" {
     probe.sent(0);
     for (input, 0..) |_, at| {
         var bytes: []const u8 = input[at..][0..1];
-        while (decoder.next(&bytes, at)) |event| switch (event) {
+        while (decoder.next(&bytes, at, .legacy)) |event| switch (event) {
+            .key, .keyboard_report => return error.UnexpectedKeyboardEvent,
             .keys => |part| try keys.appendSlice(std.testing.allocator, part),
             .report => |report| probe.receive(report),
             .focus => |value| {

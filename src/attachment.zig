@@ -10,6 +10,10 @@ pub fn graphicsMode() GraphicsMode {
     return GraphicsMode.detect(environment("YAM_KITTY_GRAPHICS"), environment("TERM") orelse "", environment("TERM_PROGRAM") orelse "");
 }
 
+pub fn kittyKeyboard() bool {
+    return std.mem.eql(u8, environment("YAM_KITTY_KEYS") orelse "", "1");
+}
+
 fn environment(name: [*:0]const u8) ?[]const u8 {
     return if (c.getenv(name)) |value| std.mem.span(value) else null;
 }
