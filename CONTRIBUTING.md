@@ -46,6 +46,21 @@ On failure, rerun the reported seed with the same step count in the Nix shell
 zig build verify -- --seed 42 --steps 120
 ```
 
+### Live input benchmark
+
+```sh
+nix develop -c zig build -Doptimize=ReleaseSafe
+nix develop -c python3 scripts/benchmark-input.py zig-out/bin/yam
+```
+
+The benchmark uses isolated sessions with two visible panes. It reports
+key-to-echo p50/p95 from a key written to the client PTY to the completed
+rendered response, with the sibling pane idle and while it emits output. A
+separate pass measures on-disk journal growth over 10,000 input batches per
+scenario. These are local comparisons, not CI thresholds. Allow a few minutes,
+or pass `-n 100 --samples 20` for a quick run. Pass multiple executable paths to
+compare builds on the same machine.
+
 ## Manual releases
 
 Pushing a new tag does not start a release. Build macOS on an Apple Silicon
