@@ -33,6 +33,12 @@ typedef struct {
   size_t body_len;
 } YamNotification;
 
+typedef struct {
+  uint64_t duration_ms;
+  bool has_exit_code;
+  int32_t exit_code;
+} YamCommandCompletion;
+
 /// One nonblocking write. Returns bytes written, 0 for EAGAIN/EWOULDBLOCK,
 /// and -1 for a permanent error.
 ssize_t yam_fd_write_nonblocking(int fd, const uint8_t *bytes, size_t length);
@@ -66,9 +72,10 @@ void yam_pane_set_outer_scheme(YamPane *pane, bool known, bool dark);
 bool yam_pane_render_held(const YamPane *pane);
 
 /// Edge-triggered and latest terminal effects captured from libghostty
-/// callbacks (BEL, OSC 9/777, OSC 9;4, OSC 7501, OSC 52/5522).
+/// callbacks (BEL, OSC 9/777, OSC 133, OSC 9;4, OSC 7501, OSC 52/5522).
 bool yam_pane_take_bell(YamPane *pane);
 bool yam_pane_take_notification(YamPane *pane, YamNotification *out);
+bool yam_pane_take_command_completion(YamPane *pane, YamCommandCompletion *out);
 bool yam_pane_take_clipboard(YamPane *pane, uint8_t *out, size_t cap,
                              size_t *out_len);
 void yam_pane_program_status(const YamPane *pane, YamProgramStatus *out);
@@ -78,6 +85,11 @@ bool yam_pane_resize(YamPane *pane, uint16_t columns, uint16_t rows,
                      uint16_t cell_width, uint16_t cell_height);
 
 ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length);
+
+/// Feed live PTY bytes with their monotonic observation time. Unlike raw VT
+/// writes (e.g. replay), this enables command timing from shell marks.
+void yam_pane_write_output(YamPane *pane, const uint8_t *bytes, size_t length,
+                           uint64_t now_ms);
 
 /// Drain currently available PTY output into libghostty. Returns the byte
 /// count, 0 for EOF, or -1 on error. EAGAIN/EWOULDBLOCK are reported as -2.

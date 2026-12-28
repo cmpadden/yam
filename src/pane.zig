@@ -91,6 +91,11 @@ pub const ProgressReport = struct {
     reported_at_ms: u64,
 };
 
+pub const CommandCompletion = struct {
+    duration_ms: u64,
+    exit_code: ?i32,
+};
+
 pub const Notification = struct {
     title: [64]u8 = @splat(0),
     title_len: usize = 0,
@@ -416,6 +421,15 @@ pub const Handle = struct {
         out.body_len = @min(raw.body_len, out.body.len);
         @memcpy(out.body[0..out.body_len], @as([*]const u8, @ptrCast(&raw.body))[0..out.body_len]);
         return out;
+    }
+
+    pub fn takeCommandCompletion(self: Handle) ?CommandCompletion {
+        var raw: c.YamCommandCompletion = undefined;
+        if (!c.yam_pane_take_command_completion(self.raw, &raw)) return null;
+        return .{
+            .duration_ms = raw.duration_ms,
+            .exit_code = if (raw.has_exit_code) raw.exit_code else null,
+        };
     }
 
     pub fn takeClipboard(self: Handle, buf: []u8) ?[]const u8 {
@@ -1249,6 +1263,54 @@ test "pane status keeps the root report and clears transient activity at the pri
     }
     effects.write(terminal, "\x1b]7501;state=working\x07\x1bc");
     try std.testing.expect(!handle.programStatus().active);
+}
+
+test "pane pairs live OSC 133 command marks without retaining shell text" {
+    const Step = struct {
+        fn write(handle: Handle, bytes: []const u8, now_ms: u64) void {
+            c.yam_pane_write_output(handle.raw, bytes.ptr, bytes.len, now_ms);
+        }
+    };
+    var left = try Handle.spawn("/bin/sh", 80, 24);
+    defer left.deinit();
+    var right = try Handle.spawn("/bin/sh", 80, 24);
+    defer right.deinit();
+    const start = "\x1b]133;C\x07";
+    const end = "\x1b]133;D;7\x1b\\";
+    const prompt = "\x1b]133;A\x07";
+
+    Step.write(left, "\x1b]133;", 0);
+    Step.write(left, "C;cmdline_url=secret%1B%07\x07", 10);
+    Step.write(right, end, 25);
+    try std.testing.expect(right.takeCommandCompletion() == null);
+    Step.write(right, start, 30);
+    Step.write(left, "\x1b]133;A;k=r\x07", 40);
+    Step.write(left, end ++ prompt ++ start ++ "\x1b]133;D;0\x07", 60);
+    try std.testing.expectEqual(CommandCompletion{ .duration_ms = 50, .exit_code = 7 }, left.takeCommandCompletion().?);
+    Step.write(left, end, 61);
+    try std.testing.expect(left.takeCommandCompletion() == null);
+    try std.testing.expect(left.takeNotification() == null);
+    Step.write(right, "\x1b]133;D\x07", 80);
+    try std.testing.expectEqual(CommandCompletion{ .duration_ms = 50, .exit_code = null }, right.takeCommandCompletion().?);
+
+    Step.write(left, start ++ prompt, 90);
+    Step.write(left, end, 100);
+    try std.testing.expect(left.takeCommandCompletion() == null);
+    Step.write(left, start ++ "\x1bc", 110);
+    Step.write(left, end, 120);
+    try std.testing.expect(left.takeCommandCompletion() == null);
+    Step.write(left, start, 130);
+    Step.write(left, end ++ "\x1bc", 140);
+    try std.testing.expect(left.takeCommandCompletion() == null);
+
+    c.ghostty_terminal_vt_write(@ptrCast(left.terminal()), start.ptr, start.len);
+    Step.write(left, end, 160);
+    try std.testing.expect(left.takeCommandCompletion() == null);
+    Step.write(left, start, 170);
+    c.ghostty_terminal_vt_write(@ptrCast(left.terminal()), end.ptr, end.len);
+    try std.testing.expect(left.takeCommandCompletion() == null);
+    Step.write(left, end, 180);
+    try std.testing.expectEqual(CommandCompletion{ .duration_ms = 10, .exit_code = 7 }, left.takeCommandCompletion().?);
 }
 
 test "pane captures title, pwd, bell, notification, program status, progress, and OSC 52 clipboard" {

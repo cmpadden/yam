@@ -1149,7 +1149,7 @@ pub const Server = struct {
                 }
             }
 
-            if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
+            if (try self.drainPaneEffects(now_ms, config.command_notification)) effects.redraw = true;
             try self.reapExitedPanes(now_ms, &effects);
             self.reconcileTerminalFocus();
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
@@ -1285,16 +1285,38 @@ pub const Server = struct {
         return result.redraw;
     }
 
-    /// Consume edge-triggered pane effects captured by libghostty callbacks
-    /// (BEL, desktop notifications, and OSC 52/5522 clipboard writes).
-    fn drainPaneEffects(self: *Server, now_ms: u64) !bool {
+    fn stageCommandCompletion(self: *Server, completion: pane_mod.CommandCompletion, window_id: session_mod.WindowId, pane_id: layout.PaneId, config: config_mod.CommandNotification, now_ms: u64) void {
+        if (config.min_duration_ms == 0 or completion.duration_ms < config.min_duration_ms) return;
+        if (config.failures_only and (completion.exit_code orelse 0) == 0) return;
+        // Focus is only known for the outer terminal. Being the nonfocused
+        // pane (or in another yam window) is not enough to send a desktop alert.
+        if (!self.attached() or self.outer_focus != .unfocused) return;
+
+        // Shell command lines, error messages, and titles are not trusted or
+        // needed. Format only yam's numeric IDs and the parsed timing/status.
+        const title = "yam: Command finished";
+        var note: pane_mod.Notification = .{ .title_len = title.len };
+        @memcpy(note.title[0..title.len], title);
+        const body = if (completion.exit_code) |code|
+            std.fmt.bufPrint(&note.body, "Window ID {d}, pane {d}: {d} ms (exit {d})", .{ window_id, pane_id, completion.duration_ms, code }) catch unreachable
+        else
+            std.fmt.bufPrint(&note.body, "Window ID {d}, pane {d}: {d} ms (exit status unknown)", .{ window_id, pane_id, completion.duration_ms }) catch unreachable;
+        note.body_len = body.len;
+        self.presentation.stageDesktopNotification(note, now_ms);
+    }
+
+    /// Consume edge-triggered pane effects captured by libghostty callbacks.
+    fn drainPaneEffects(self: *Server, now_ms: u64, command_notification: config_mod.CommandNotification) !bool {
         var redraw = false;
         var clip_buf: [64 * 1024]u8 = undefined;
-        for (&self.session.windows) |*maybe_window| {
+        for (&self.session.windows, 0..) |*maybe_window, window_id| {
             if (maybe_window.*) |*window| {
-                var panes = window.panes.valueIterator();
+                var panes = window.panes.iterator();
                 while (panes.next()) |pane| {
-                    const handle = pane.handle orelse continue;
+                    const handle = pane.value_ptr.handle orelse continue;
+                    if (handle.takeCommandCompletion()) |completion| {
+                        self.stageCommandCompletion(completion, @intCast(window_id), pane.key_ptr.*, command_notification, now_ms);
+                    }
                     if (handle.takeReplyError()) |err| self.diagnostics.pane_input.record(err);
                     if (handle.takeBell()) {
                         self.ui.pending_bell = true;
@@ -3796,32 +3818,98 @@ test "native notifications require outer blur and keep a bounded, rate-limited p
     var effects: Server.InputEffects = .{};
     const note = "\x1b]777;notify;Build;Done\x07";
     Step.report(handle, note);
-    try std.testing.expect(try server.drainPaneEffects(1));
+    try std.testing.expect(try server.drainPaneEffects(1, .{}));
     try std.testing.expect(server.presentation.pending_desktop_notification == null);
 
     try server.handleTerminalInput(&context, "\x1b[O", 2, &effects);
     Step.report(handle, note);
-    try std.testing.expect(try server.drainPaneEffects(2));
+    try std.testing.expect(try server.drainPaneEffects(2, .{}));
     try std.testing.expect(server.presentation.pending_desktop_notification != null);
     try server.handleTerminalInput(&context, "\x1b[I", 3, &effects);
     try std.testing.expect(server.presentation.pending_desktop_notification == null);
 
     try server.handleTerminalInput(&context, "\x1b[O", 4, &effects);
     Step.report(handle, "\x1b]9;Stale\x07");
-    _ = try server.drainPaneEffects(4);
+    _ = try server.drainPaneEffects(4, .{});
     Step.report(handle, note);
-    _ = try server.drainPaneEffects(5);
+    _ = try server.drainPaneEffects(5, .{});
     server.presentation.output.clear();
     var probe: terminal_appearance.Probe = .{};
     try server.presentation.queueOutputChunk(server.allocator, &probe, 6);
     const output = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqualStrings("\x1b]777;notify;Build;Done\x1b\\", output.payload);
     Step.report(handle, note);
-    _ = try server.drainPaneEffects(7);
+    _ = try server.drainPaneEffects(7, .{});
     try std.testing.expect(server.presentation.pending_desktop_notification == null);
     Step.report(handle, note);
-    _ = try server.drainPaneEffects(3006);
+    _ = try server.drainPaneEffects(3006, .{});
     try std.testing.expect(server.presentation.pending_desktop_notification != null);
+}
+
+test "command completion uses native notifications only while attached with confirmed outer blur" {
+    const Step = struct {
+        fn complete(handle: pane_mod.Handle, start_ms: u64, duration_ms: u64, end: []const u8) void {
+            const start = "\x1b]133;C;cmdline_url=secret%1B%5D%37%37%37%07\x07";
+            c.yam_pane_write_output(handle.raw, start.ptr, start.len, start_ms);
+            c.yam_pane_write_output(handle.raw, end.ptr, end.len, start_ms + duration_ms);
+        }
+    };
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const active_id = server.session.active_window;
+    const window_id = try createWindow(&server.session, "/bin/sh", null, server.size, "background", null);
+    try server.session.selectWindow(active_id);
+    const handle = server.session.windows[window_id].?.panes.get(0).?.handle.?;
+    const failure = "\x1b]133;D;7;err=private\x07\x1b]133;A\x07";
+    const unknown = "\x1b]133;D\x07";
+    const success = "\x1b]133;D;0\x07";
+    const config: config_mod.CommandNotification = .{ .min_duration_ms = 100, .failures_only = true };
+
+    for ([_]struct {
+        focus: ?terminal_appearance.Focus,
+        settings: config_mod.CommandNotification,
+        duration: u64,
+        end: []const u8,
+    }{
+        .{ .focus = null, .settings = config, .duration = 100, .end = failure },
+        .{ .focus = .focused, .settings = config, .duration = 100, .end = failure },
+        .{ .focus = .unfocused, .settings = .{}, .duration = 100, .end = failure },
+        .{ .focus = .unfocused, .settings = config, .duration = 99, .end = failure },
+        .{ .focus = .unfocused, .settings = config, .duration = 100, .end = unknown },
+        .{ .focus = .unfocused, .settings = config, .duration = 100, .end = success },
+    }, 0..) |case, index| {
+        const start_ms = @as(u64, index) * 200;
+        server.outer_focus = case.focus;
+        Step.complete(handle, start_ms, case.duration, case.end);
+        try std.testing.expect(!try server.drainPaneEffects(start_ms + case.duration, case.settings));
+        try std.testing.expect(server.presentation.pending_desktop_notification == null);
+    }
+
+    try server.detach();
+    Step.complete(handle, 1200, 100, failure);
+    _ = try server.drainPaneEffects(1300, config);
+    var peer = try test_socket.attach(&server, server.size);
+    defer peer.deinit();
+    server.outer_focus = .unfocused;
+    _ = try server.drainPaneEffects(1400, config);
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+
+    Step.complete(handle, 1500, 100, failure);
+    _ = try server.drainPaneEffects(1600, config);
+    server.presentation.output.clear();
+    var probe: terminal_appearance.Probe = .{};
+    try server.presentation.queueOutputChunk(server.allocator, &probe, 1600);
+    const output = (try protocol.decode(&server.presentation.output.bytes)).?;
+    var expected: [96]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "\x1b]777;notify;yam: Command finished;Window ID {d}, pane 0: 100 ms (exit 7)\x1b\\", .{window_id}), output.payload);
+
+    Step.complete(handle, 1600, 100, failure);
+    _ = try server.drainPaneEffects(1700, config);
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+    Step.complete(handle, 4500, 100, unknown);
+    _ = try server.drainPaneEffects(4600, .{ .min_duration_ms = 100 });
+    const note = server.presentation.pending_desktop_notification.?;
+    try std.testing.expect(std.mem.endsWith(u8, note.bodySlice(), "100 ms (exit status unknown)"));
 }
 
 test "an in-flight terminal paste is canceled on focus change even if focus returns" {
