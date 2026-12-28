@@ -1,9 +1,10 @@
-"""Exercise the real attach client with an isolated socket peer and PTY input."""
+"""Exercise the real attach client against isolated socket peers and live daemons."""
 from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import socket
 import struct
@@ -271,9 +272,154 @@ def legacy_kitty():
         assert client.wait(timeout=2) == 0, client.stderr.read()
 
 
+def paste_resize_focus():
+    with tempfile.TemporaryDirectory(prefix="yam-paste-", dir="/tmp") as home:
+        root = Path(home)
+        runtime, config = root / "run", root / "config" / "yam"
+        runtime.mkdir(mode=0o700)
+        config.mkdir(parents=True)
+        env = dict(os.environ, HOME=home, XDG_RUNTIME_DIR=str(runtime),
+                   XDG_CONFIG_HOME=str(config.parent), SHELL="/bin/sh",
+                   TERM="xterm-256color", YAM_KITTY_KEYS="0", YAM_KITTY_GRAPHICS="0")
+        for key in ("YAM_SESSION", "YAM_PANE", "BASH_ENV", "ENV"):
+            env.pop(key, None)
+        worker = root / "pane.py"
+        worker.write_text(r"""import os, select, sys, tty
+from pathlib import Path
+
+tty.setraw(0)
+os.write(1, b'\x1b[?2004h\x1b[?1004h')
+width_path = Path(sys.argv[1] + '.width')
+last = None
+with open(sys.argv[1] + '.input', 'wb', buffering=0) as log:
+    while True:
+        width = os.get_terminal_size(0).columns
+        if width != last:
+            width_path.write_text(str(width))
+            last = width
+        if select.select([0], [], [], 0.02)[0]:
+            data = os.read(0, 4096)
+            if not data:
+                break
+            log.write(data)
+""")
+        command = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(worker))}"
+        (config / "config").write_text(f"default-command = {command} first\n")
+        session = "paste-test"
+
+        def control(action, *args, data=None):
+            result = subprocess.run([yam, "pane", action, "--session", session, *args],
+                                    env=env, cwd=home, input=data, capture_output=True, timeout=5)
+            assert result.returncode == 0, (action, args, result.stdout, result.stderr)
+
+        master, slave = os.openpty()
+        resize(slave, 80)
+        rd, wr = os.pipe()
+        client = subprocess.Popen([yam, "session", "create", session], env=env, cwd=home,
+                                  stdin=slave, stdout=wr, stderr=subprocess.PIPE, start_new_session=True)
+        output = b""
+        first, second = (root / f"{name}.input" for name in ("first", "second"))
+        widths = [root / f"{name}.width" for name in ("first", "second")]
+        gain, loss = b"\x1b[I", b"\x1b[O"
+        start, end = b"\x1b[200~", b"\x1b[201~"
+
+        def wait_for(predicate, label):
+            nonlocal output
+            deadline = time.monotonic() + 5
+            while not predicate():
+                assert time.monotonic() < deadline and client.poll() is None, (
+                    label, client.returncode, output[-350:],
+                    [(path.name, path.read_bytes()[-120:]) for path in (first, second) if path.exists()],
+                )
+                if select.select([rd], [], [], .02)[0]:
+                    output = (output + os.read(rd, 8192))[-16384:]
+
+        def input_bytes(data):
+            assert os.write(master, data) == len(data)
+
+        completed = False
+        try:
+            wait_for(lambda: b"\x1b[?1004h" in output and b"\x1b[?2004h" in output, "attach modes")
+            control("split", "-v", "--", f"{command} second")
+            wait_for(widths[1].exists, "second pane running")
+            control("focus", "1")
+            input_bytes(gain)
+            wait_for(lambda: second.read_bytes() == gain, "second pane gains outer focus")
+            control("focus", "0")
+            wait_for(lambda: first.read_bytes() == gain and second.read_bytes() == gain + loss,
+                     "first pane gains focus")
+
+            matrix = (("retained", ()), ("round trip", ("1", "0")), ("switched", ("1",)))
+            for i, (name, moves) in enumerate(matrix):
+                expected = {path: path.read_bytes() for path in (first, second)}
+                columns = 100 + 20 * i
+                prelude = f"BEFORE{i}".encode()
+                head = b"first line\n"
+                tail = b"\x01d" + loss + b"last line"
+                input_bytes(prelude + start + head)
+                # Witness progress on both sides of the client. The prelude
+                # reached the pane, and the rest of this PTY write has been
+                # read by the client before it queues the resize. The pane
+                # geometry then witnesses the daemon processing that frame.
+                expected[first] += prelude
+                wait_for(lambda: first.read_bytes().startswith(expected[first])
+                         and fcntl.ioctl(slave, termios.FIONREAD, bytes(4)) == bytes(4),
+                         (name, "opening input consumed"))
+                resize(slave, columns)
+                client.send_signal(signal.SIGWINCH)
+                wait_for(lambda: all(path.read_text() == str(columns) for path in widths), (name, "panes resized"))
+                # A direct PTY input fence must arrive alone: no part of an
+                # open paste may already be ahead of it in the pane queue.
+                open_fence = f"OPEN{i}".encode()
+                control("send-keys", "--pane", "0", data=open_fence)
+                expected[first] += open_fence
+                wait_for(lambda: all(path.read_bytes() == data for path, data in expected.items()),
+                         (name, "no premature paste"))
+
+                active, inactive = first, second
+                for target in moves:
+                    control("focus", target)
+                    expected[active] += loss
+                    expected[inactive] += gain
+                    wait_for(lambda: all(path.read_bytes() == data for path, data in expected.items()),
+                             (name, "focus moved while paste was open"))
+                    active, inactive = inactive, active
+
+                after = f"AFTER{i}".encode()
+                input_bytes(tail + end + after)
+                wait_for(lambda: active.read_bytes().endswith(after), (name, "keys resume after paste"))
+                # Fence the inactive pane's PTY queue too: anything misrouted
+                # there before AFTER must precede these targeted bytes.
+                fence = f"FENCE{i}".encode()
+                control("send-keys", "--pane", "1" if inactive == second else "0", data=fence)
+                wait_for(lambda: inactive.read_bytes().endswith(fence), (name, "inactive pane fence"))
+                if not moves:
+                    # The paste encoder replaces ESC with a space, rather
+                    # than emitting the embedded sequence as a focus report.
+                    expected[first] += start + head + b"\x01d [Olast line" + end
+                expected[active] += after
+                expected[inactive] += fence
+                actual = {path: path.read_bytes() for path in expected}
+                assert actual == expected, (name, actual, expected)
+            completed = True
+        finally:
+            try:
+                result = subprocess.run([yam, "session", "delete", session], env=env, cwd=home,
+                                        capture_output=True, timeout=5)
+                if completed:
+                    assert result.returncode == 0, result.stderr
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                client.wait(timeout=5)
+                client.stderr.close()
+                for fd in (master, slave, rd, wr):
+                    os.close(fd)
+
+
 cases = {"detach": detached_output, "resize": resize_storm,
          "kitty-stalled-write": lambda: kitty_probe(True), "kitty-late-reply": lambda: kitty_probe(False),
-         "kitty-legacy": legacy_kitty}
+         "kitty-legacy": legacy_kitty, "paste-resize-focus": paste_resize_focus}
 for case in sys.argv[2:] or cases:
     cases[case]()
     print(f"Client backpressure {case} passed")
