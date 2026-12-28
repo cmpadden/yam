@@ -219,12 +219,12 @@ pub const Presentation = struct {
         var prefix: [10]u8 = undefined;
         var picker_render: PickerRender = .{};
         var scroll_status: ?compositor.ScrollStatus = null;
-        if (options.copy) |copy| {
+        if (options.copy != null) {
             const window = session.active();
             if (window.panes.get(window.focused_pane orelse return)) |pane| {
                 if (pane.handle) |handle| {
                     if (handle.scrollbar()) |scrollbar| scroll_status = .{
-                        .offset = copy.state.scroll_offset,
+                        .offset = scrollbar.offset,
                         .maximum = scrollbar.total -| scrollbar.visible_rows,
                     };
                 }
