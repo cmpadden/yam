@@ -4,12 +4,14 @@ import fcntl
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+import time
 
 
 yam = str(Path(sys.argv[1]).resolve())
@@ -111,5 +113,57 @@ def detached_output():
         assert client.wait(timeout=2) == 0, client.stderr.read()
 
 
-detached_output()
-print("Client backpressure detach passed")
+def resize_storm():
+    with attachment() as (client, peer, master, slave, _):
+        # Saturate the forward socket, client FrameQueue, and PTY input while
+        # the peer deliberately reads nothing. Track every accepted PTY byte.
+        paste = bytearray(b"\x1b[200~")
+        os.write(master, paste)
+        os.set_blocking(master, False)
+        deadline = time.monotonic() + 5
+        while select.select([], [master], [], .15)[1]:
+            assert time.monotonic() < deadline, "couldn't saturate PTY input"
+            chunk = bytes([65 + len(paste) % 26]) * 4096
+            try:
+                paste.extend(chunk[:os.write(master, chunk)])
+            except BlockingIOError:
+                continue
+        # Explicit signals also exercise same-geometry invalidation when the
+        # terminal ends the drag at the original size.
+        for i in range(680):
+            resize(slave, 81 if i % 2 == 0 else 80)
+            client.send_signal(signal.SIGWINCH)
+            time.sleep(.002)
+            assert client.poll() is None, client.stderr.read()
+        positions = []
+        observed = bytearray()
+        ended = False
+        while len(observed) < len(paste) or not ended or not positions:
+            if not ended:
+                try:
+                    end = b"\x1b[201~"
+                    wrote = os.write(master, end)
+                    assert wrote == len(end)
+                    paste.extend(end)
+                    ended = True
+                except BlockingIOError:
+                    pass
+            tag, payload = receive(peer)
+            if tag == 2:
+                observed.extend(payload)
+            else:
+                assert tag == 3, tag
+                positions.append((len(observed), struct.unpack("<HHHH", payload)))
+        assert observed == paste
+        # At least a frame queue of input was ordered before the resize;
+        # the newest geometry is sent once, even though it equals the attach.
+        assert len(positions) == 1 and positions[0][0] >= maximum - 4096, positions
+        assert positions[0][1] == (80, 24, 0, 0), positions
+        peer.close()
+        assert client.wait(timeout=2) == 0, client.stderr.read()
+
+
+cases = {"detach": detached_output, "resize": resize_storm}
+for case in sys.argv[2:] or cases:
+    cases[case]()
+    print(f"Client backpressure {case} passed")

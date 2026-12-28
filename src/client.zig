@@ -191,18 +191,27 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     defer pending_output.deinit(std.heap.c_allocator);
     var output_start: usize = 0;
     var socket_state: union(enum) { open, draining: u64, closed: u64 } = .open;
+    var resize_notified = false;
+    var pending_resize: ?attachment.Size = null;
     while (true) {
-        var notifications: [256]u8 = undefined;
-        const resize_notified = c.read(resize_fd, &notifications, notifications.len) > 0;
-        if (attachment.terminalSize(stdin_fd, graphics_mode)) |current_size| {
-            // Even if a rapid shrink/grow ends at the original dimensions,
-            // the outer terminal may no longer match the daemon's diff base.
-            if (resize_notified or !std.meta.eql(current_size, size)) {
-                if (socket_state == .open) try sendResize(&outgoing, current_size);
+        if (socket_state == .open) {
+            var notifications: [256]u8 = undefined;
+            if (c.read(resize_fd, &notifications, notifications.len) > 0) resize_notified = true;
+            if (attachment.terminalSize(stdin_fd, graphics_mode)) |current_size| {
+                // A shrink/grow can invalidate the diff base even if the
+                // sampled size returns to the original dimensions.
+                if (resize_notified or !std.meta.eql(current_size, size)) pending_resize = current_size;
+                resize_notified = false;
                 graphics_used = graphics_used or current_size.cell_width != 0;
                 size = current_size;
+            } else |_| {} // Keep the invalidation until geometry is valid again.
+            // A resize is a single replaceable value until older frames have
+            // left the queue. Never replace a partially transmitted frame.
+            if (pending_resize != null and outgoing.pending() == 0) {
+                try sendResize(&outgoing, pending_resize.?);
+                pending_resize = null;
             }
-        } else |_| {} // Transient invalid geometry during a drag; retry on notification.
+        }
 
         // Leave a complete frame buffered until stdout makes room. Reading
         // ahead could cut a large clipboard or graphics transaction in half.
@@ -222,9 +231,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
         var count: usize = 1;
         const input_index = count;
         // A paste can fill the socket queue faster than the daemon drains it.
-        // Wait for space rather than disconnecting mid-paste; reserve a resize frame.
-        const input_frame_space = input_read_bytes + 2 * protocol.Header.bytes_len + @sizeOf(protocol.Resize);
-        const input_fd: c_int = if (socket_state == .open and transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
+        // Wait for space rather than disconnecting mid-paste. A pending resize
+        // follows input already read, but precedes further reads from the TTY.
+        const input_frame_space = input_read_bytes + protocol.Header.bytes_len;
+        const input_fd: c_int = if (socket_state == .open and pending_resize == null and transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
         fds[count] = .{ .fd = input_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
         const socket_index = count;
