@@ -186,6 +186,8 @@ pub const Server = struct {
     lifecycle_retry_callback: ?*const fn (*anyopaque) void = null,
     presentation: Presentation,
     terminal_input: bracketed_paste.Decoder = .{},
+    outer_focus: ?terminal_appearance.Focus = null,
+    reported_focus: ?pane_mod.LiveRef = null,
     appearance_input: terminal_appearance.Decoder = .{},
     appearance_probe: terminal_appearance.Probe = .{},
     // Keep the last applied defaults while detached, until the next client
@@ -289,6 +291,8 @@ pub const Server = struct {
         const client = if (self.socket_client) |*value| value else return;
         try self.setSidebar(null);
         self.cancelCopyMode();
+        self.outer_focus = null;
+        self.reconcileTerminalFocus();
         client.deinit();
         self.socket_client = null;
         self.active_received.clearRetainingCapacity();
@@ -1107,6 +1111,7 @@ pub const Server = struct {
             const original_window_count = session.order_len;
             // Observe ready pane mode changes before routing a framed paste.
             if (self.drainPanes(now_ms)) effects.redraw = true;
+            self.reconcileTerminalFocus();
 
             if (poll_set.attachment) |index| {
                 // One frame per turn bounds socket work under load. A complete
@@ -1146,6 +1151,7 @@ pub const Server = struct {
 
             if (try self.drainPaneEffects(now_ms)) effects.redraw = true;
             try self.reapExitedPanes(now_ms, &effects);
+            self.reconcileTerminalFocus();
             if (session.openCount() == 0 and !self.delete_requested and self.pending_control == null) break;
             if (effects.layout_changed) {
                 self.ui.clearLabels();
@@ -1217,7 +1223,7 @@ pub const Server = struct {
             const events: c_short = @intCast(c.POLLIN | if (self.presentation.output.pending() != 0) c.POLLOUT else 0);
             break :poll try self.poll.register(allocator, client.fd(), events);
         } else null;
-        try self.poll.registerPanes(allocator, &self.session.windows);
+        try self.poll.registerPanes(allocator, &self.session.windows, self.ui.copyOwner());
         return .{ .listener = listener_index, .pending = pending_index, .control = control_index, .attachment = attachment_poll };
     }
 
@@ -1273,7 +1279,7 @@ pub const Server = struct {
         const show_activity = self.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
-        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, self.ui.copyOwner(), now_ms);
+        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, now_ms);
         self.diagnostics.pane_input.merge(result.input_failures);
         if (result.paste_target_closed) self.paste_target = null;
         return result.redraw;
@@ -1295,6 +1301,7 @@ pub const Server = struct {
                         redraw = true;
                     }
                     if (handle.takeNotification()) |note| {
+                        if (self.attached() and self.outer_focus == .unfocused) self.presentation.stageDesktopNotification(note, now_ms);
                         const formatted = if (note.title_len != 0 and note.body_len != 0)
                             std.fmt.bufPrint(&self.ui.notification_buffer, "{s}: {s}", .{ note.titleSlice(), note.bodySlice() }) catch note.bodySlice()
                         else if (note.body_len != 0)
@@ -1452,7 +1459,7 @@ pub const Server = struct {
 
     fn executeIntent(self: *Server, intent: Intent) !IntentResult {
         const session = &self.session;
-        return switch (intent) {
+        const result: IntentResult = switch (intent) {
             .split => |split| result: {
                 const pane = self.splitPaneWithLaunch(split.target.window, split.target.pane, split.direction, .{ .shell = split.shell }, split.cwd) catch |err| switch (err) {
                     error.SpawnFailed, error.RandomFailed, error.RenderCacheInitFailed => {
@@ -1510,6 +1517,13 @@ pub const Server = struct {
                 break :result self.windowResult(session.active_window, .{});
             },
         };
+        // Reconcile before a later key in this input batch reaches the new
+        // pane. Ordinary input never needs to re-query terminal modes.
+        switch (intent) {
+            .split, .window_create, .window_select, .window_close, .pane_focus, .pane_close => self.reconcileTerminalFocus(),
+            else => {},
+        }
+        return result;
     }
 
     fn windowResult(self: *const Server, id: session_mod.WindowId, effects: MutationEffects) IntentResult {
@@ -1536,6 +1550,36 @@ pub const Server = struct {
     fn exitCopyMode(self: *Server, handle: ?pane_mod.Handle) void {
         self.ui.mode.copy.exit(handle);
         self.ui.mode = .normal;
+    }
+
+    fn reconcileTerminalFocus(self: *Server) void {
+        const next = if (self.outer_focus == .focused) self.focusedTarget() else null;
+        const pane = if (next) |target| self.session.windows[target.window].?.panes.get(target.pane) else null;
+        const handle = if (pane) |p| p.handle else null;
+        const owner = if (handle) |h| (if (h.fd() >= 0 and h.reportsFocus()) h.live_ref else null) else null;
+        if (std.meta.eql(self.reported_focus, owner)) return;
+        if (self.reported_focus) |previous| {
+            if (self.resolveLivePane(previous, .running)) |target| {
+                const old = self.session.windows[target.window].?.panes.get(target.pane).?.handle.?;
+                self.sendTerminalFocus(old, false);
+            }
+        }
+        self.reported_focus = owner;
+        if (owner != null) self.sendTerminalFocus(handle.?, true);
+    }
+
+    fn sendTerminalFocus(self: *Server, handle: pane_mod.Handle, gained: bool) void {
+        if (handle.fd() < 0 or !handle.reportsFocus()) return;
+        var buffer: [8]u8 = undefined;
+        const bytes = @import("vt_encode.zig").encodeFocus(gained, &buffer) catch |err| {
+            self.diagnostics.pane_input.record(err);
+            return;
+        };
+        handle.input.prepare(bytes.len) catch |err| {
+            self.diagnostics.pane_input.record(err);
+            return;
+        };
+        handle.input.appendPrepared(bytes);
     }
 
     /// Copy and paste belong to the committed focus, not to command targets.
@@ -1617,6 +1661,11 @@ pub const Server = struct {
             switch (event) {
                 .keys => |ordinary| try self.handleInput(context, ordinary, effects),
                 .report => |report| self.appearance_probe.receive(report),
+                .focus => |focus| {
+                    self.outer_focus = focus;
+                    if (focus != .unfocused) self.presentation.pending_desktop_notification = null;
+                    self.reconcileTerminalFocus();
+                },
             }
             if (self.shouldStop() or !self.attached()) break;
         }
@@ -3476,49 +3525,47 @@ test "interactive input is allowed, but rename is rejected at journal capacity" 
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
 }
 
-test "copy mode stops following PTY output at the live bottom" {
+test "copy mode pauses PTY output, including in-place redraws, until exit" {
     var server = try testInputServer("/bin/sh");
     defer server.deinit();
+    var listener = try transport.Listener.create("/tmp/yam-server-copy-poll-test.sock");
+    defer listener.deinit();
     const config: config_mod.Config = .{};
     const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     const handle = server.session.active().panes.get(0).?.handle.?;
-    const text = "top of view\x1b[999;1H";
+    const text = "\x1b[H\x1b[2Jtop of view";
     c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
 
     var effects: Server.InputEffects = .{};
-    try server.handleInput(&context, &.{ config.prefix, config.binding(.scroll_mode).keys[0] }, &effects);
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.scroll_mode).keys[0], config.binding(.scroll_history_bottom).keys[0] }, &effects);
     try std.testing.expect(server.ui.mode == .copy);
+    _ = try server.buildPollSet(&listener);
+    try std.testing.expectEqual(@as(usize, 0), server.poll.panes.items.len);
 
-    try server.poll.registerPanes(server.allocator, &server.session.windows);
-    for ([_][]const u8{ "first", "second" }) |word| {
-        const before = handle.scrollbar().?;
-        try std.testing.expectEqual(before.total - before.visible_rows, before.offset);
-        var command_buf: [64]u8 = undefined;
-        const command = try std.fmt.bufPrint(&command_buf, "printf '\\nyam-%s\\n' {s}\n", .{word});
-        try std.testing.expectEqual(command.len, try handle.write(command));
-        var marker_buf: [32]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&marker_buf, "yam-{s}", .{word});
-        var capture_buf: [4096]u8 = undefined;
-        for (0..100) |_| {
-            _ = server.poll.wait(10);
-            _ = server.drainPanes(1);
-            const capture = try handle.captureTail(24, &capture_buf);
-            if (std.mem.indexOf(u8, capture.text, marker) != null) break;
-        } else return error.TestExpectedPaneOutput;
+    // This write replaces visible cells without having to scroll any rows.
+    const command = "printf '\\033[H\\033[2J%s%s\\n' yam- redraw\n";
+    try std.testing.expectEqual(command.len, try handle.write(command));
+    var pty = c.pollfd{ .fd = handle.fd(), .events = c.POLLIN, .revents = 0 };
+    try std.testing.expectEqual(@as(c_int, 1), c.poll(&pty, 1, 1_000));
+    try std.testing.expect((pty.revents & c.POLLIN) != 0);
+    _ = server.poll.wait(0);
+    try std.testing.expect(!server.drainPanes(1));
+    try std.testing.expectEqual(@as(?u21, 't'), handle.codepoint(0, 0));
 
-        const after = handle.scrollbar().?;
-        try std.testing.expect(after.total > before.total);
-        try std.testing.expectEqual(before.offset, after.offset);
-        if (std.mem.eql(u8, word, "first")) {
-            try std.testing.expectEqual(@as(?u21, 't'), handle.codepoint(0, 0));
-            // A manual jump to the bottom must not re-enable auto-follow.
-            try server.handleInput(&context, &.{config.binding(.scroll_history_bottom).keys[0]}, &effects);
-        }
-    }
     try server.handleInput(&context, &.{config.binding(.scroll_cancel).keys[0]}, &effects);
     try std.testing.expect(server.ui.mode == .normal);
-    const after_exit = handle.scrollbar().?;
-    try std.testing.expectEqual(after_exit.total - after_exit.visible_rows, after_exit.offset);
+    _ = try server.buildPollSet(&listener);
+    try std.testing.expectEqual(@as(usize, 1), server.poll.panes.items.len);
+    var capture_buf: [4096]u8 = undefined;
+    for (0..100) |_| {
+        // The test attachment has closed, so wait for the PTY specifically.
+        _ = c.poll(&pty, 1, 10);
+        _ = server.poll.wait(0);
+        _ = server.drainPanes(2);
+        const capture = try handle.captureTail(24, &capture_buf);
+        if (std.mem.indexOf(u8, capture.text, "yam-redraw") != null) break;
+    } else return error.TestExpectedPaneOutput;
+    try std.testing.expectEqual(@as(?u21, 'y'), handle.codepoint(0, 0));
 }
 
 test "linewise visual selection moves its endpoint to the line end" {
@@ -3701,6 +3748,80 @@ test "terminal paste mirrors the pane mode and bypasses yam keybindings" {
     try server.handleTerminalInput(&context, "line 2\n\x1b[201~", 5, &effects);
     try std.testing.expectEqual(before, server.session.journal.next_sequence);
     try std.testing.expect(effects.redraw);
+}
+
+test "DEC 1004 follows host and pane focus without leaking reports into keys" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(first);
+    const a = server.session.windows[first].?.panes.get(0).?.handle.?;
+    const b = server.session.windows[second].?.panes.get(0).?.handle.?;
+    const enable = "\x1b[?1004h";
+    c.ghostty_terminal_vt_write(@ptrCast(a.terminal()), enable.ptr, enable.len);
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+    try server.handleTerminalInput(&context, "\x1b[", 1, &effects);
+    try std.testing.expectEqualStrings("", a.input.pending());
+    try server.handleTerminalInput(&context, "I\x1b[I", 2, &effects);
+    try std.testing.expectEqualStrings("\x1b[I", a.input.pending());
+    try testControl(&server, .pane_focus, second, 0, "");
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", a.input.pending());
+    try std.testing.expectEqualStrings("", b.input.pending());
+    c.ghostty_terminal_vt_write(@ptrCast(b.terminal()), enable.ptr, enable.len);
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[I", b.input.pending());
+    try server.handleTerminalInput(&context, "\x1b[O", 3, &effects);
+    try testControl(&server, .pane_focus, first, 0, "");
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", b.input.pending());
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", a.input.pending());
+    try server.handleTerminalInput(&context, "\x1b[I", 4, &effects);
+    try server.detach();
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O\x1b[I\x1b[O", a.input.pending());
+}
+
+test "native notifications require outer blur and keep a bounded, rate-limited pending slot" {
+    const Step = struct {
+        fn report(handle: pane_mod.Handle, bytes: []const u8) void {
+            c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), bytes.ptr, bytes.len);
+        }
+    };
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const handle = server.session.active().panes.get(0).?.handle.?;
+    const config = config_mod.Config{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+    const note = "\x1b]777;notify;Build;Done\x07";
+    Step.report(handle, note);
+    try std.testing.expect(try server.drainPaneEffects(1));
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+
+    try server.handleTerminalInput(&context, "\x1b[O", 2, &effects);
+    Step.report(handle, note);
+    try std.testing.expect(try server.drainPaneEffects(2));
+    try std.testing.expect(server.presentation.pending_desktop_notification != null);
+    try server.handleTerminalInput(&context, "\x1b[I", 3, &effects);
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+
+    try server.handleTerminalInput(&context, "\x1b[O", 4, &effects);
+    Step.report(handle, "\x1b]9;Stale\x07");
+    _ = try server.drainPaneEffects(4);
+    Step.report(handle, note);
+    _ = try server.drainPaneEffects(5);
+    server.presentation.output.clear();
+    var probe: terminal_appearance.Probe = .{};
+    try server.presentation.queueOutputChunk(server.allocator, &probe, 6);
+    const output = (try protocol.decode(&server.presentation.output.bytes)).?;
+    try std.testing.expectEqualStrings("\x1b]777;notify;Build;Done\x1b\\", output.payload);
+    Step.report(handle, note);
+    _ = try server.drainPaneEffects(7);
+    try std.testing.expect(server.presentation.pending_desktop_notification == null);
+    Step.report(handle, note);
+    _ = try server.drainPaneEffects(3006);
+    try std.testing.expect(server.presentation.pending_desktop_notification != null);
 }
 
 test "an in-flight terminal paste is canceled on focus change even if focus returns" {

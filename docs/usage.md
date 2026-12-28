@@ -77,6 +77,10 @@ activity from screen text. Closing the pane removes its report.
 
 ### Copy mode
 
+Copy mode pauses output from the selected pane so its screen and scrollback
+stay stable. Programs that fill the PTY buffer may block on writes until you
+leave copy mode. Other panes continue to update.
+
 | Key | Action |
 | --- | --- |
 | `h` / `j` / `k` / `l` | Move the copy cursor. |
@@ -102,6 +106,16 @@ Pasting from the terminal clipboard (for example, `Cmd-V` in Ghostty) uses
 bracketed paste when the focused pane application enables it. When it doesn't,
 your terminal's normal paste warnings still apply.
 
+### Terminal integration
+
+- A pane application that enables DEC 1004 gets focus events when you switch
+  panes or when the outer terminal reports a focus change.
+- OSC 9/777 notifications still appear in yam. While the attached terminal
+  reports that it is unfocused, yam also sends the latest notification to the
+  terminal, at most once every three seconds. Native delivery depends on the
+  terminal's notification support and settings. Detached sessions don't send
+  desktop notifications.
+
 ### Window picker
 
 Type text or Backspace to filter windows, `Ctrl-n` / `Ctrl-p` to move the
@@ -115,6 +129,12 @@ selection, Return to select, or Escape / `q` to close.
 The history includes copy-mode yanks and application clipboard writes accepted
 by yam, not text pasted from your system clipboard. Entries are limited to
 1 MiB each and stay in memory for the life of the session daemon.
+
+### Pane colors
+
+OSC 4/10/11 palette and foreground/background changes stay in the pane that
+requested them. The outer terminal still supplies colors the pane hasn't
+overridden. Cursor color (OSC 12) isn't projected.
 
 ### Layout picker
 

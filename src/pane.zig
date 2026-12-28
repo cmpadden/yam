@@ -138,12 +138,6 @@ pub const TrackedRef = struct {
         return .{ .x = @intCast(coord.x), .y = @intCast(coord.y) };
     }
 
-    fn screenRow(self: TrackedRef) ?u32 {
-        var coord = std.mem.zeroes(c.GhosttyPointCoordinate);
-        if (c.ghostty_tracked_grid_ref_point(self.raw, c.GHOSTTY_POINT_TAG_SCREEN, &coord) != c.GHOSTTY_SUCCESS) return null;
-        return coord.y;
-    }
-
     pub fn setViewport(self: TrackedRef, handle: Handle, point: Point) !void {
         var gp = std.mem.zeroes(c.GhosttyPoint);
         gp.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
@@ -397,6 +391,10 @@ pub const Handle = struct {
 
     pub fn renderCache(self: *const Handle) *const snapshot_mod.RenderCache {
         return &self.render_cache;
+    }
+
+    pub fn captureFrame(self: *Handle, output: *frame.Frame, damage: ?*frame.Damage, destination_y: usize) !bool {
+        return snapshot_mod.captureDirtyInto(self.terminal(), &self.render_cache, output, damage, destination_y);
     }
 
     /// True while the running program has DEC synchronized output (mode 2026)
@@ -745,6 +743,12 @@ pub const Handle = struct {
         return mode.value;
     }
 
+    pub fn reportsFocus(self: Handle) bool {
+        var mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_FOCUS_EVENT, .value = false };
+        _ = c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
+        return mode.value;
+    }
+
     /// Encode paste text according to this pane's active bracketed paste mode
     /// (DEC mode 2004), sanitizing unsafe control bytes and translating
     /// newlines when unbracketed. The caller queues the returned bytes through
@@ -801,32 +805,6 @@ pub const Handle = struct {
         if (result == 0) return .eof;
         if (result == -2) return .would_block;
         return .failed;
-    }
-
-    /// Historical viewports already stay put in Ghostty. At the live bottom,
-    /// remember the top row across the write and detach as soon as it scrolls
-    /// into history. A row reference also accounts for scrollback pruning.
-    pub fn drainPreservingViewport(self: Handle, now_ms: u64) DrainResult {
-        var following: bool = false;
-        if (c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &following) != c.GHOSTTY_SUCCESS or !following) return self.drain(now_ms);
-        var top = TrackedRef.trackViewport(self, .{ .x = 0, .y = 0 }) catch |err| {
-            std.log.warn("could not preserve copy viewport: {s}", .{@errorName(err)});
-            return self.drain(now_ms);
-        };
-        defer top.deinit();
-
-        const result = self.drain(now_ms);
-        if (result == .bytes) {
-            if (top.screenRow()) |row| {
-                if (row < self.scrollOffset()) {
-                    var behavior = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
-                    behavior.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW;
-                    behavior.value.row = row;
-                    _ = c.ghostty_terminal_scroll_viewport(@ptrCast(self.terminal()), behavior);
-                }
-            }
-        }
-        return result;
     }
 
     pub fn exited(self: Handle) bool {
@@ -1044,7 +1022,7 @@ test "pane child receives its yam session ID and live reference" {
 
     var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
     defer pane_frame.deinit();
-    _ = try snapshot_mod.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, null, 0);
+    _ = try handle.captureFrame(&pane_frame, null, 0);
 
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
@@ -1093,7 +1071,7 @@ test "pane runs a configured shell command" {
     try std.testing.expectEqual(@as(u64, 1234), progress.reported_at_ms);
     try std.testing.expectEqual(ProgressReport.State.pause, progress.state);
     try std.testing.expectEqual(@as(?u8, 42), progress.progress);
-    _ = try snapshot_mod.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, null, 0);
+    _ = try handle.captureFrame(&pane_frame, null, 0);
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));

@@ -1,8 +1,7 @@
 const std = @import("std");
 
-/// A color remains semantic until the ANSI backend writes it. Palette colors
-/// must not be resolved through libghostty and flattened to RGB: the attached
-/// outer terminal owns its palette/theme.
+/// Keep the attached terminal's semantic colors unless a pane locally
+/// overrides them. Snapshot resolves those overrides to literal RGB.
 pub const Color = union(enum) {
     default,
     ansi: u4,

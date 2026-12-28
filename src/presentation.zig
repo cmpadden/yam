@@ -21,6 +21,7 @@ const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 
 const render_interval_ms: u64 = 8;
+const desktop_notification_interval_ms = 3_000;
 const max_pane_labels = pane_label.keys.len;
 // Match Ghostty's idle lifetime so switching panes cannot revive an old bar.
 const progress_lifetime_ms = 15_000;
@@ -41,6 +42,8 @@ pub const Presentation = struct {
     clipboard_bytes: ansi.Buffer = .empty,
     clipboard_start: usize = 0,
     output: output_queue.Queue = .{},
+    pending_desktop_notification: ?pane_mod.Notification = null,
+    last_desktop_notification_ms: ?u64 = null,
     damage: frame.Damage,
     overlay_damage: frame.Damage,
     title: ?ansi.Title = null,
@@ -133,6 +136,8 @@ pub const Presentation = struct {
         self.images = kitty_output.empty;
         self.clipboard_bytes.clearRetainingCapacity();
         self.clipboard_start = 0;
+        self.pending_desktop_notification = null;
+        self.last_desktop_notification_ms = null;
         self.bracketed_paste_enabled = false;
         self.progress_queued = null;
         self.title = null;
@@ -187,6 +192,16 @@ pub const Presentation = struct {
                 probe.sent(now_ms);
                 return;
             }
+            if (self.pending_desktop_notification) |note| {
+                var storage: [256]u8 = undefined;
+                if (ansi.desktopNotification(note.titleSlice(), note.bodySlice(), &storage)) |payload| {
+                    try self.queueProtocol(allocator, .output, payload);
+                    self.last_desktop_notification_ms = now_ms;
+                    self.pending_desktop_notification = null;
+                    return;
+                }
+                self.pending_desktop_notification = null;
+            }
         }
         const clipboard = self.render_start == 0 and self.clipboard_start < self.clipboard_bytes.items.len;
         const bytes = if (clipboard) &self.clipboard_bytes else &self.render_bytes;
@@ -225,6 +240,15 @@ pub const Presentation = struct {
         if (self.progress_queued == null) return;
         try self.queueProtocol(allocator, .output, ansi.clear_progress);
         self.progress_queued = null;
+    }
+
+    /// Keep one pending notification while a frame drains. Drop bursts after
+    /// delivery instead of waking the user later with an old notification.
+    pub fn stageDesktopNotification(self: *Presentation, note: pane_mod.Notification, now_ms: u64) void {
+        if (self.last_desktop_notification_ms) |last| {
+            if (now_ms -| last < desktop_notification_interval_ms) return;
+        }
+        self.pending_desktop_notification = note;
     }
 
     /// Prepare a terminal-local clipboard write from the canonical session
