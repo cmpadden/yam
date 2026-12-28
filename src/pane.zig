@@ -85,9 +85,10 @@ pub const ProgramStatus = struct {
 
 pub const ProgressReport = struct {
     pub const State = enum(u8) { set = 1, err = 2, indeterminate = 3, pause = 4 };
-    active: bool = false,
-    state: State = .indeterminate,
-    progress: i8 = -1,
+    state: State,
+    progress: ?u8,
+    revision: u64,
+    reported_at_ms: u64,
 };
 
 pub const Notification = struct {
@@ -440,14 +441,14 @@ pub const Handle = struct {
         return out;
     }
 
-    pub fn progressReport(self: Handle) ProgressReport {
+    pub fn progressReport(self: Handle) ?ProgressReport {
         var raw = std.mem.zeroes(c.YamProgressReport);
         c.yam_pane_progress_report(self.raw, &raw);
-        if (!raw.active) return .{};
         return .{
-            .active = true,
-            .state = std.enums.fromInt(ProgressReport.State, raw.state) orelse .indeterminate,
-            .progress = raw.progress,
+            .state = std.enums.fromInt(ProgressReport.State, raw.state) orelse return null,
+            .progress = if (raw.progress >= 0) @intCast(raw.progress) else null,
+            .revision = raw.revision,
+            .reported_at_ms = raw.reported_at_ms,
         };
     }
 
@@ -798,8 +799,8 @@ pub const Handle = struct {
 
     /// Drain a single available chunk into libghostty. `would_block` means the
     /// caller has caught up and should return to its poll loop.
-    pub fn drain(self: Handle) DrainResult {
-        const result = c.yam_pane_drain(self.raw);
+    pub fn drain(self: Handle, now_ms: u64) DrainResult {
+        const result = c.yam_pane_drain(self.raw, now_ms);
         if (result > 0) return .{ .bytes = @intCast(result) };
         if (result == 0) return .eof;
         if (result == -2) return .would_block;
@@ -1015,7 +1016,7 @@ test "pane child receives its yam session ID and live reference" {
     try std.testing.expectEqual(command.len, try handle.write(command));
 
     for (0..100) |_| {
-        _ = handle.drain();
+        _ = handle.drain(0);
         _ = c.usleep(1_000);
     }
 
@@ -1057,15 +1058,19 @@ test "direct pane commands wait for release and report the actual exit" {
 
 test "pane runs a configured shell command" {
     const shell = "/bin/sh";
-    const command: [:0]const u8 = "printf '<yam-command>'";
+    const command: [:0]const u8 = "printf '<yam-command>\\033]9;4;4;42\\007'";
     var handle = try Handle.spawnInSession(shell, command.ptr, null, 80, 24, null);
     defer handle.deinit();
     var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
     defer pane_frame.deinit();
     for (0..100) |_| {
-        _ = handle.drain();
+        _ = handle.drain(1234);
         _ = c.usleep(1_000);
     }
+    const progress = handle.progressReport().?;
+    try std.testing.expectEqual(@as(u64, 1234), progress.reported_at_ms);
+    try std.testing.expectEqual(ProgressReport.State.pause, progress.state);
+    try std.testing.expectEqual(@as(?u8, 42), progress.progress);
     _ = try handle.captureFrame(&pane_frame, null, 0);
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
@@ -1274,10 +1279,9 @@ test "pane captures title, pwd, bell, notification, program status, progress, an
     try std.testing.expectEqualStrings("Finished cleanly", note.bodySlice());
     try std.testing.expect(handle.takeNotification() == null);
 
-    const progress = handle.progressReport();
-    try std.testing.expect(progress.active);
+    const progress = handle.progressReport().?;
     try std.testing.expectEqual(ProgressReport.State.set, progress.state);
-    try std.testing.expectEqual(@as(i8, 75), progress.progress);
+    try std.testing.expectEqual(@as(?u8, 75), progress.progress);
 
     const status = handle.programStatus();
     try std.testing.expect(status.active);

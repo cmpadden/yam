@@ -48,6 +48,7 @@ struct YamPane {
   YamNotification notification;
   YamProgramStatus program_status;
   YamProgressReport progress_report;
+  uint64_t input_now_ms;
   bool clipboard_pending;
   uint8_t *clipboard_bytes;
   size_t clipboard_len;
@@ -253,13 +254,12 @@ static void terminal_progress_report(
   YamPane *pane = userdata;
   if (!pane || !report)
     return;
-  if (report->state == GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE) {
-    pane->progress_report = (YamProgressReport){0};
-    return;
-  }
-  pane->progress_report.active = true;
-  pane->progress_report.state = (uint8_t)report->state;
-  pane->progress_report.progress = report->progress;
+  pane->progress_report = (YamProgressReport){
+      .state = (uint8_t)report->state,
+      .progress = report->progress,
+      .revision = pane->progress_report.revision + 1,
+      .reported_at_ms = pane->input_now_ms,
+  };
 }
 
 static void terminal_program_status(
@@ -760,7 +760,7 @@ ssize_t yam_pane_write(YamPane *pane, const uint8_t *bytes, size_t length) {
   return yam_fd_write_nonblocking(pane->pty_master, bytes, length);
 }
 
-ssize_t yam_pane_drain(YamPane *pane) {
+ssize_t yam_pane_drain(YamPane *pane, uint64_t now_ms) {
   if (!pane || pane->pty_master < 0)
     return -1;
   // Keep a single VT write bounded so a large producer cannot delay keyboard
@@ -768,11 +768,12 @@ ssize_t yam_pane_drain(YamPane *pane) {
   uint8_t buffer[4096];
   const ssize_t count = read(pane->pty_master, buffer, sizeof(buffer));
   if (count > 0) {
+    pane->input_now_ms = now_ms;
     ghostty_terminal_vt_write(pane->terminal, buffer, (size_t)count);
     return count;
   }
   if (count < 0 && errno == EINTR)
-    return yam_pane_drain(pane);
+    return yam_pane_drain(pane, now_ms);
   if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
     return -2;
   // On Linux a closed slave is normally reported as EIO, not a zero read.

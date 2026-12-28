@@ -105,7 +105,7 @@ pub const Poll = struct {
             // other panes a scheduling point even while a command floods us.
             const active = target.location.window == active_window;
             const previous = if (!result.redraw and !active and show_activity) handle.programStatus().activity() else null;
-            const drained = handle.drain();
+            const drained = handle.drain(now_ms);
             switch (drained) {
                 .bytes => |count| {
                     drain_budget -= @min(count, drain_budget);

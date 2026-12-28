@@ -2,6 +2,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 
 pub const Buffer = std.ArrayListUnmanaged(u8);
+pub const clear_progress = "\x1b]9;4;0\x1b\\";
 
 /// Serialize changed frame spans while retaining terminal style state across
 /// cursor-separated runs. Transactions begin and end with default style and

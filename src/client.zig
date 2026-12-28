@@ -161,7 +161,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     const terminal_appearance = @import("terminal_appearance.zig");
     defer {
         if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
-        writeAll(stdout_fd, "\x1b[?2026l" ++ bracketed_paste.disable ++ terminal_appearance.focus_unsubscribe ++ terminal_appearance.unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+        writeAll(stdout_fd, "\x1b[?2026l" ++ @import("ansi.zig").clear_progress ++ bracketed_paste.disable ++ terminal_appearance.focus_unsubscribe ++ terminal_appearance.unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
     }
     try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
     if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
