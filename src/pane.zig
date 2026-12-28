@@ -137,12 +137,6 @@ pub const TrackedRef = struct {
         return .{ .x = @intCast(coord.x), .y = @intCast(coord.y) };
     }
 
-    fn screenRow(self: TrackedRef) ?u32 {
-        var coord = std.mem.zeroes(c.GhosttyPointCoordinate);
-        if (c.ghostty_tracked_grid_ref_point(self.raw, c.GHOSTTY_POINT_TAG_SCREEN, &coord) != c.GHOSTTY_SUCCESS) return null;
-        return coord.y;
-    }
-
     pub fn setViewport(self: TrackedRef, handle: Handle, point: Point) !void {
         var gp = std.mem.zeroes(c.GhosttyPoint);
         gp.tag = c.GHOSTTY_POINT_TAG_VIEWPORT;
@@ -800,32 +794,6 @@ pub const Handle = struct {
         if (result == 0) return .eof;
         if (result == -2) return .would_block;
         return .failed;
-    }
-
-    /// Historical viewports already stay put in Ghostty. At the live bottom,
-    /// remember the top row across the write and detach as soon as it scrolls
-    /// into history. A row reference also accounts for scrollback pruning.
-    pub fn drainPreservingViewport(self: Handle) DrainResult {
-        var following: bool = false;
-        if (c.ghostty_terminal_get(@ptrCast(self.terminal()), c.GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &following) != c.GHOSTTY_SUCCESS or !following) return self.drain();
-        var top = TrackedRef.trackViewport(self, .{ .x = 0, .y = 0 }) catch |err| {
-            std.log.warn("could not preserve copy viewport: {s}", .{@errorName(err)});
-            return self.drain();
-        };
-        defer top.deinit();
-
-        const result = self.drain();
-        if (result == .bytes) {
-            if (top.screenRow()) |row| {
-                if (row < self.scrollOffset()) {
-                    var behavior = std.mem.zeroes(c.GhosttyTerminalScrollViewport);
-                    behavior.tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW;
-                    behavior.value.row = row;
-                    _ = c.ghostty_terminal_scroll_viewport(@ptrCast(self.terminal()), behavior);
-                }
-            }
-        }
-        return result;
     }
 
     pub fn exited(self: Handle) bool {

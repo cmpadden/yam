@@ -1212,7 +1212,7 @@ pub const Server = struct {
             const events: c_short = @intCast(c.POLLIN | if (self.presentation.output.pending() != 0) c.POLLOUT else 0);
             break :poll try self.poll.register(allocator, client.fd(), events);
         } else null;
-        try self.poll.registerPanes(allocator, &self.session.windows);
+        try self.poll.registerPanes(allocator, &self.session.windows, self.ui.copyOwner());
         return .{ .listener = listener_index, .pending = pending_index, .control = control_index, .attachment = attachment_poll };
     }
 
@@ -1268,7 +1268,7 @@ pub const Server = struct {
         const show_activity = self.attached() and (window_picker_open or
             (self.session.openCount() != 0 and self.ui.sidebar_width != null and
                 !self.session.active().zoomed and self.paneBounds().x != 0));
-        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, self.ui.copyOwner(), now_ms);
+        const result = self.poll.drain(&self.session.windows, self.session.active_window, show_activity, self.paste_target, now_ms);
         self.diagnostics.pane_input.merge(result.input_failures);
         if (result.paste_target_closed) self.paste_target = null;
         return result.redraw;
@@ -3400,49 +3400,47 @@ test "interactive input is allowed, but rename is rejected at journal capacity" 
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
 }
 
-test "copy mode stops following PTY output at the live bottom" {
+test "copy mode pauses PTY output, including in-place redraws, until exit" {
     var server = try testInputServer("/bin/sh");
     defer server.deinit();
+    var listener = try transport.Listener.create("/tmp/yam-server-copy-poll-test.sock");
+    defer listener.deinit();
     const config: config_mod.Config = .{};
     const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
     const handle = server.session.active().panes.get(0).?.handle.?;
-    const text = "top of view\x1b[999;1H";
+    const text = "\x1b[H\x1b[2Jtop of view";
     c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), text.ptr, text.len);
 
     var effects: Server.InputEffects = .{};
-    try server.handleInput(&context, &.{ config.prefix, config.binding(.scroll_mode).keys[0] }, &effects);
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.scroll_mode).keys[0], config.binding(.scroll_history_bottom).keys[0] }, &effects);
     try std.testing.expect(server.ui.mode == .copy);
+    _ = try server.buildPollSet(&listener);
+    try std.testing.expectEqual(@as(usize, 0), server.poll.panes.items.len);
 
-    try server.poll.registerPanes(server.allocator, &server.session.windows);
-    for ([_][]const u8{ "first", "second" }) |word| {
-        const before = handle.scrollbar().?;
-        try std.testing.expectEqual(before.total - before.visible_rows, before.offset);
-        var command_buf: [64]u8 = undefined;
-        const command = try std.fmt.bufPrint(&command_buf, "printf '\\nyam-%s\\n' {s}\n", .{word});
-        try std.testing.expectEqual(command.len, try handle.write(command));
-        var marker_buf: [32]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&marker_buf, "yam-{s}", .{word});
-        var capture_buf: [4096]u8 = undefined;
-        for (0..100) |_| {
-            _ = server.poll.wait(10);
-            _ = server.drainPanes(1);
-            const capture = try handle.captureTail(24, &capture_buf);
-            if (std.mem.indexOf(u8, capture.text, marker) != null) break;
-        } else return error.TestExpectedPaneOutput;
+    // This write replaces visible cells without having to scroll any rows.
+    const command = "printf '\\033[H\\033[2J%s%s\\n' yam- redraw\n";
+    try std.testing.expectEqual(command.len, try handle.write(command));
+    var pty = c.pollfd{ .fd = handle.fd(), .events = c.POLLIN, .revents = 0 };
+    try std.testing.expectEqual(@as(c_int, 1), c.poll(&pty, 1, 1_000));
+    try std.testing.expect((pty.revents & c.POLLIN) != 0);
+    _ = server.poll.wait(0);
+    try std.testing.expect(!server.drainPanes(1));
+    try std.testing.expectEqual(@as(?u21, 't'), handle.codepoint(0, 0));
 
-        const after = handle.scrollbar().?;
-        try std.testing.expect(after.total > before.total);
-        try std.testing.expectEqual(before.offset, after.offset);
-        if (std.mem.eql(u8, word, "first")) {
-            try std.testing.expectEqual(@as(?u21, 't'), handle.codepoint(0, 0));
-            // A manual jump to the bottom must not re-enable auto-follow.
-            try server.handleInput(&context, &.{config.binding(.scroll_history_bottom).keys[0]}, &effects);
-        }
-    }
     try server.handleInput(&context, &.{config.binding(.scroll_cancel).keys[0]}, &effects);
     try std.testing.expect(server.ui.mode == .normal);
-    const after_exit = handle.scrollbar().?;
-    try std.testing.expectEqual(after_exit.total - after_exit.visible_rows, after_exit.offset);
+    _ = try server.buildPollSet(&listener);
+    try std.testing.expectEqual(@as(usize, 1), server.poll.panes.items.len);
+    var capture_buf: [4096]u8 = undefined;
+    for (0..100) |_| {
+        // The test attachment has closed, so wait for the PTY specifically.
+        _ = c.poll(&pty, 1, 10);
+        _ = server.poll.wait(0);
+        _ = server.drainPanes(2);
+        const capture = try handle.captureTail(24, &capture_buf);
+        if (std.mem.indexOf(u8, capture.text, "yam-redraw") != null) break;
+    } else return error.TestExpectedPaneOutput;
+    try std.testing.expectEqual(@as(?u21, 'y'), handle.codepoint(0, 0));
 }
 
 test "linewise visual selection moves its endpoint to the line end" {
