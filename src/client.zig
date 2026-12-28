@@ -178,8 +178,10 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     defer {
         // TCSAFLUSH may wait for blocked terminal output. Restore attributes
         // immediately, independently of whether escape cleanup got through.
-        _ = c.tcflush(stdin_fd, c.TCIFLUSH);
         while (c.tcsetattr(stdin_fd, c.TCSANOW, &saved) < 0 and c.yam_errno_is_eintr()) {}
+        // Flush after restoring: Darwin sets PENDIN when switching back to
+        // canonical mode, and TCIFLUSH then clears it without draining output.
+        _ = c.tcflush(stdin_fd, c.TCIFLUSH);
     }
     defer cleanupTerminal(keyboard, graphics_used);
     const setup_deadline = monotonicMilliseconds() + 5_000;

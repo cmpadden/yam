@@ -90,10 +90,6 @@ def attachment(legacy_kitty=False):
                     assert termios.tcgetattr(slave) != saved
                     yield client, peer, master, slave, rd, wr
                     restored = termios.tcgetattr(slave)
-                    # Darwin marks PENDIN on a raw-to-canonical transition
-                    # until the line discipline next receives input.
-                    pendin = getattr(termios, "PENDIN", 0)
-                    restored[3] = (restored[3] & ~pendin) | (saved[3] & pendin)
                     assert restored == saved, (restored, saved)
             finally:
                 if client.poll() is None:
