@@ -46,6 +46,23 @@ On failure, rerun the reported seed with the same step count in the Nix shell
 zig build verify -- --seed 42 --steps 120
 ```
 
+### Kitty graphics smoke test
+
+`nix develop -c zig build test-graphics` uses a synthetic multipart upload to
+exercise the live PTY and daemon path without requiring Kitty. To test a real
+`kitten icat` producer, pass an installed `kitten` binary to the same harness:
+
+```sh
+nix develop -c zig build
+nix develop -c python3 scripts/kitty-graphics.py zig-out/bin/yam /opt/homebrew/bin/kitten
+```
+
+The harness starts a local session with a private temporary home and runtime
+root. It runs `kitten icat --transfer-mode=stream` inside the pane with a 1×1
+PNG and checks for the exact green RGBA pixel under a yam-owned image ID in the
+outer PTY. It also checks pane-local query replies, pixel-only resize, detach
+cleanup, and reattach. It checks terminal bytes, not GUI rendering or SSH.
+
 ### Live input benchmark
 
 ```sh

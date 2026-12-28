@@ -1,4 +1,4 @@
-"""PTY/daemon round-trip of a Kitty upload larger than an output frame."""
+"""PTY/daemon Kitty smoke: multipart RGBA by default, or a real icat PNG upload."""
 import base64
 import fcntl
 import os
@@ -13,9 +13,12 @@ import termios
 import time
 from pathlib import Path
 
+if len(sys.argv) not in (2, 3):
+    sys.exit(f"usage: {sys.argv[0]} PATH_TO_YAM [PATH_TO_KITTEN]")
 yam = str(Path(sys.argv[1]).resolve())
-color = b"\x12\x34\x56\xff"
-width, height = 192, 120
+kitten = str(Path(sys.argv[2]).resolve()) if len(sys.argv) == 3 else None
+color = b"\x00\xff\x00\xff" if kitten else b"\x12\x34\x56\xff"
+width, height = (1, 1) if kitten else (192, 120)
 pixels = color * (width * height)
 sequence = re.compile(rb"\x1b_G([^;\x1b]*);([^\x1b]*)\x1b\\")
 
@@ -26,6 +29,7 @@ def image_from(stream):
         fields = dict(field.split(b"=") for field in command[1].split(b","))
         if fields.get(b"a") == b"T":
             assert fields[b"i"] != b"7", "pane image ID leaked to outer terminal"
+            assert fields[b"f"] == b"32", "yam did not encode the image as RGBA"
             assert fields[b"s"] == str(width).encode() and fields[b"v"] == str(height).encode()
             parts = [command[2]]
         elif parts and fields.get(b"m") is not None:
@@ -33,7 +37,7 @@ def image_from(stream):
         else:
             continue
         if fields[b"m"] == b"0":
-            assert len(parts) > 1
+            assert (len(parts) > 1) == (kitten is None)
             return base64.b64decode(b"".join(parts), validate=True)
     return None
 
@@ -56,10 +60,18 @@ with tempfile.TemporaryDirectory(prefix="yam-kg-", dir="/tmp") as tmp:
     env.pop("YAM_SESSION", None)
     env.pop("YAM_KITTY_GRAPHICS", None)
     env.pop("TERM_PROGRAM", None)
+    icat_command = None
+    if kitten:
+        fixture = Path(tmp, "green.png")
+        fixture.write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/wHwAEAQH/cetH5QAAAABJRU5ErkJggg=="
+        ))
+        icat_command = [kitten, "icat", "--transfer-mode=stream", "--engine=builtin",
+                        "--stdin=no", "--passthrough=none", "--place=2x1@1x1", "--image-id=7", str(fixture)]
     status = Path(tmp, "status")
     program = Path(tmp, "send.py")
     program.write_text(f"""
-import base64, os, select, sys, termios, tty
+import base64, os, select, subprocess, sys, termios, tty
 from pathlib import Path
 with open('/dev/tty', 'r+b', buffering=0) as streams:
     fd = streams.fileno()
@@ -72,13 +84,17 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
             assert select.select([fd], [], [], 3)[0], 'no Kitty query reply'
             response += os.read(fd, 128)
         assert response == b'\\x1b_Gi=7;OK\\x1b\\\\', response
-        data = base64.b64encode({color!r} * ({width} * {height}))
-        sys.stdout.buffer.write(b'\\x1b[2;2H')
-        for start in range(0, len(data), 4096):
-            end = min(start + 4096, len(data))
-            keys = b'a=T,f=32,C=1,q=2,i=7,s={width},v={height},' if start == 0 else b''
-            sys.stdout.buffer.write(b'\\x1b_G' + keys + b'm=%d;' % (end < len(data)) + data[start:end] + b'\\x1b\\\\')
-        sys.stdout.buffer.flush()
+        icat_command = {icat_command!r}
+        if icat_command is not None:
+            subprocess.run(icat_command, timeout=5, check=True)
+        else:
+            data = base64.b64encode({color!r} * ({width} * {height}))
+            sys.stdout.buffer.write(b'\\x1b[2;2H')
+            for start in range(0, len(data), 4096):
+                end = min(start + 4096, len(data))
+                keys = b'a=T,f=32,C=1,q=2,i=7,s={width},v={height},' if start == 0 else b''
+                sys.stdout.buffer.write(b'\\x1b_G' + keys + b'm=%d;' % (end < len(data)) + data[start:end] + b'\\x1b\\\\')
+            sys.stdout.buffer.flush()
         Path({str(status)!r}).touch()
     finally:
         termios.tcsetattr(fd, termios.TCSANOW, old)
@@ -95,12 +111,12 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
             wait_for(master, proc, output, lambda: b"\x1b[?1049h" in output)
             if launch:
                 os.write(master, f"'{sys.executable}' '{program}'\n".encode())
-                # Do not read the outer TTY yet: let it apply backpressure to
-                # the client while the daemon reads and composes the pane.
-                limit = time.monotonic() + 5
-                while not status.exists() and proc.poll() is None and time.monotonic() < limit:
-                    time.sleep(0.01)
-            wait_for(master, proc, output, lambda: image_from(output) is not None)
+                if not kitten:
+                    # Let the outer TTY apply backpressure during the large upload.
+                    limit = time.monotonic() + 5
+                    while not status.exists() and proc.poll() is None and time.monotonic() < limit:
+                        time.sleep(0.01)
+            wait_for(master, proc, output, lambda: (not launch or status.exists()) and image_from(output) is not None)
             assert image_from(output) == pixels
             assert b"\x1b_Gi=7;OK" not in output, "pane query reply reached outer terminal"
             if launch:
@@ -111,15 +127,18 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
                 os.kill(proc.pid, signal.SIGWINCH)
                 wait_for(master, proc, output, lambda: image_from(output[before:]) is not None)
                 assert image_from(output[before:]) == pixels
+            detach_start = len(output)
             os.write(master, b"\x01d")
-            while b"\x1b[?1049l" not in output:
-                if not select.select([master], [], [], 5)[0]:
+            deadline = time.monotonic() + 5
+            while b"\x1b[?1049l" not in output[detach_start:]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
                     raise AssertionError("terminal did not restore on detach")
                 output.extend(os.read(master, 8192))
             assert proc.wait(timeout=5) == 0
             assert termios.tcgetattr(slave)[3] == original[3]
-            cleanup = output[output.index(b"\x1b_Ga=d,d=I"):]
-            assert cleanup.index(b"\x1b_Ga=d,d=I") < cleanup.index(b"\x1b[?1049l")
+            detach = output[detach_start:]
+            assert detach.index(b"\x1b_Ga=d,d=I") < detach.index(b"\x1b[?1049l")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -132,7 +151,9 @@ with open('/dev/tty', 'r+b', buffering=0) as streams:
         env.update(TERM="xterm-256color", TERM_PROGRAM="ghostty")
         interact(["attach", "graphics-test"], launch=False)
     finally:
-        subprocess.run([yam, "session", "delete", "graphics-test"], env=env,
-                       capture_output=True, timeout=10, check=False)
+        deleted = subprocess.run([yam, "session", "delete", "graphics-test"], env=env,
+                                 capture_output=True, timeout=10)
+    assert deleted.returncode == 0, deleted.stderr
 
-print("Kitty/Ghostty auto-detection, Kitty query, multipart presentation, backpressure, idle pixel resize, cleanup, and reattach passed")
+upload = "kitten icat stream PNG" if kitten else "multipart presentation and backpressure"
+print(f"Kitty/Ghostty auto-detection, Kitty query, {upload}, idle pixel resize, cleanup, and reattach passed")
