@@ -130,6 +130,12 @@ The history includes copy-mode yanks and application clipboard writes accepted
 by yam, not text pasted from your system clipboard. Entries are limited to
 1 MiB each and stay in memory for the life of the session daemon.
 
+### Pane colors
+
+OSC 4/10/11 palette and foreground/background changes stay in the pane that
+requested them. The outer terminal still supplies colors the pane hasn't
+overridden. Cursor color (OSC 12) isn't projected.
+
 ### Layout picker
 
 `Ctrl-a Space` opens a picker for even columns, even rows, main left, main top,

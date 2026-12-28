@@ -3,7 +3,6 @@ const frame = @import("frame.zig");
 const layout = @import("layout.zig");
 const pane_label = @import("pane_label.zig");
 const Activity = @import("pane.zig").Activity;
-const snapshot = @import("snapshot.zig");
 const text_fmt = @import("text_format.zig");
 const window_mod = @import("window.zig");
 const labelAt = @import("modal_text.zig").draw;
@@ -22,12 +21,12 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         const pane = entry.value_ptr;
         if (!pane.open) continue;
         const rect = window.visibleRect(entry.key_ptr.*, pane.rect) orelse continue;
-        const handle = &(pane.handle orelse continue);
+        const handle = if (pane.handle) |*handle| handle else continue;
         // Keep the last coherent cache until the hold clears or expires,
         // even if it is still sized for the previous pane rectangle.
         if (pane.renderDeferred(now_ms)) continue;
         const pane_frame = try pane.ensureRenderFrame(rect.width, rect.height);
-        _ = try snapshot.captureDirtyInto(handle.terminal(), handle.renderCache(), pane_frame, damage, rect.y);
+        _ = try handle.captureFrame(pane_frame, damage, rect.y);
     }
 
     // Restore damaged rows from pane-local caches. This also removes any old

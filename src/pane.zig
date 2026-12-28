@@ -392,6 +392,10 @@ pub const Handle = struct {
         return &self.render_cache;
     }
 
+    pub fn captureFrame(self: *Handle, output: *frame.Frame, damage: ?*frame.Damage, destination_y: usize) !bool {
+        return snapshot_mod.captureDirtyInto(self.terminal(), &self.render_cache, output, damage, destination_y);
+    }
+
     /// True while the running program has DEC synchronized output (mode 2026)
     /// enabled via `GHOSTTY_TERMINAL_OPT_RENDER_HOLD`.
     pub fn renderHeld(self: Handle) bool {
@@ -1017,7 +1021,7 @@ test "pane child receives its yam session ID and live reference" {
 
     var pane_frame = try frame.Frame.init(std.testing.allocator, 80, 24);
     defer pane_frame.deinit();
-    _ = try snapshot_mod.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, null, 0);
+    _ = try handle.captureFrame(&pane_frame, null, 0);
 
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
@@ -1062,7 +1066,7 @@ test "pane runs a configured shell command" {
         _ = handle.drain();
         _ = c.usleep(1_000);
     }
-    _ = try snapshot_mod.captureDirtyInto(handle.terminal(), handle.renderCache(), &pane_frame, null, 0);
+    _ = try handle.captureFrame(&pane_frame, null, 0);
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     for (pane_frame.cells, 0..) |cell, index| try text.appendSlice(std.testing.allocator, pane_frame.grapheme(cell, index / pane_frame.width));
