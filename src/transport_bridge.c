@@ -466,6 +466,12 @@ bool yam_registry_publish(const char *path, const char *content) {
                       S_IRUSR | S_IWUSR);
   if (fd < 0)
     return false;
+  // Set the final mode on the new inode before any reader can see it.
+  if (fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+    (void)close(fd);
+    (void)unlink(temporary);
+    return false;
+  }
   const size_t length = strlen(content);
   size_t offset = 0;
   while (offset < length) {
@@ -480,13 +486,13 @@ bool yam_registry_publish(const char *path, const char *content) {
     (void)unlink(temporary);
     return false;
   }
-  const bool durable = fsync(fd) == 0;
-  const bool closed = close(fd) == 0;
-  if (!durable || !closed || rename(temporary, path) != 0) {
+  // Discovery is ephemeral: after reboot the listener is gone with the
+  // daemon. Readers need atomic replacement, not a disk flush.
+  if (close(fd) != 0 || rename(temporary, path) != 0) {
     (void)unlink(temporary);
     return false;
   }
-  return chmod(path, S_IRUSR | S_IWUSR) == 0;
+  return true;
 }
 
 bool yam_registry_read(const char *path, char *destination,

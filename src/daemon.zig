@@ -31,14 +31,17 @@ pub const Daemon = struct {
     }
 
     pub fn createNamed(allocator: std.mem.Allocator, size: attachment.Size, name: []const u8) !Daemon {
-        return createWithId(allocator, size, try transport.SessionId.generate(), name);
-    }
-
-    pub fn createWithId(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8) !Daemon {
-        var value = try createUnpublished(allocator, size, id, name, false, null);
+        var value = try prepareNew(allocator, size, name);
         errdefer value.deinit();
         try value.publish();
         return value;
+    }
+
+    /// The launching client already knows the socket path. Let the daemon
+    /// publish once it has installed the initial window, rather than writing
+    /// an empty checkpoint and advertising the foreground process's PID.
+    pub fn prepareNew(allocator: std.mem.Allocator, size: attachment.Size, name: []const u8) !Daemon {
+        return createUnpublished(allocator, size, try transport.SessionId.generate(), name, false, null);
     }
 
     fn createUnpublished(allocator: std.mem.Allocator, size: attachment.Size, id: transport.SessionId, name: []const u8, restoring: bool, owned: ?durability.Owner) !Daemon {
@@ -293,6 +296,22 @@ fn expectRuntimeRemoved(daemon: *const Daemon) !void {
         } else |_| return;
     }
     return error.TestExpectedRuntimeRemoval;
+}
+
+test "new CLI session publishes only after its first window is installed" {
+    const size: attachment.Size = .{ .columns = 120, .rows = 36 };
+    var value = try Daemon.prepareNew(std.testing.allocator, size, "startup");
+    defer value.deinit();
+    try std.testing.expectError(error.RegistryReadFailed, registry.read(value.paths.metadataPath().ptr));
+    try std.testing.expect(durability.checkpointMissing(value.durability_paths.checkpointPath().ptr));
+    try std.testing.expect(durability.hasJournal(value.durability_paths.eventsPath().ptr));
+
+    var runner: TestDaemonThread = .{ .daemon = &value };
+    try runner.start("/bin/sh");
+    defer runner.stopAndJoin();
+    try expectMetadata(&value, false, 1);
+    const saved = try checkpoint.summary(value.durability_paths.checkpointPath().ptr);
+    try std.testing.expectEqualStrings("startup", saved.nameSlice());
 }
 
 test "durable owner lock protects live history even without registry metadata" {
