@@ -10,6 +10,7 @@ yam (yet another multiplexer) is a terminal multiplexer with persistent sessions
 
 - **Agent activity** — See agent status in the sidebar and window picker via [OSC 7501](docs/usage.md#program-activity).
 - **Durable sessions** — [Restore your layout](ARCHITECTURE.md#durability-and-recovery) with fresh shells after a daemon crash.
+- **Terminal integration** — See focused-pane progress in Ghostty, use pane-local colors, and opt in to [command-completion notifications](docs/usage.md#command-completion-notifications) or [Kitty keyboard input](ARCHITECTURE.md#kitty-keyboard-input).
 - **Agent skills** — [Run tasks in nearby panes](#agent-skills) without stealing focus.
 
 ## Installation
@@ -54,6 +55,7 @@ Add `--project` to install locally. See the [agent guide](docs/usage.md#coding-a
 | `Ctrl-a =` | Open paste history. |
 | `Ctrl-a Space` | Preview and choose a pane layout. |
 | `Ctrl-a ?` | Show session details and key hints. |
+| `Ctrl-a d` | Detach and leave the session running. |
 
 ## Configuration
 
@@ -69,5 +71,6 @@ terminal-title-format = #{session_name}: #{window_name}
 ## Additional resources
 
 - [User guide](docs/usage.md)
-- [Contributing and building](CONTRIBUTING.md)
+- [Building and contributing](CONTRIBUTING.md)
+- [Ghostty and SSH smoke checks](docs/terminal-smoke.md)
 - [Architecture and recovery](ARCHITECTURE.md)
