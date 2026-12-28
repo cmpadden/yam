@@ -188,7 +188,9 @@ pub const Server = struct {
     presentation: Presentation,
     terminal_input: bracketed_paste.Decoder = .{},
     outer_focus: ?terminal_appearance.Focus = null,
-    reported_focus: ?pane_mod.LiveRef = null,
+    /// Owner of the last gain accepted by a pane FIFO, until loss is queued
+    /// or the pane stops accepting focus reports. Desired focus is derived.
+    queued_focus: ?pane_mod.LiveRef = null,
     appearance_input: terminal_appearance.Decoder = .{},
     appearance_probe: terminal_appearance.Probe = .{},
     key_codec: ?kitty_keyboard.Codec = null,
@@ -1601,33 +1603,41 @@ pub const Server = struct {
     }
 
     fn reconcileTerminalFocus(self: *Server) void {
-        const next = if (self.outer_focus == .focused) self.focusedTarget() else null;
-        const pane = if (next) |target| self.session.windows[target.window].?.panes.get(target.pane) else null;
-        const handle = if (pane) |p| p.handle else null;
-        const owner = if (handle) |h| (if (h.fd() >= 0 and h.reportsFocus()) h.live_ref else null) else null;
-        if (std.meta.eql(self.reported_focus, owner)) return;
-        if (self.reported_focus) |previous| {
+        const desired = if (self.outer_focus == .focused) focusReportingHandle(focusedHandle(&self.session)) else null;
+        const owner = if (desired) |handle| handle.live_ref else null;
+        if (std.meta.eql(self.queued_focus, owner)) return;
+        if (self.queued_focus) |previous| {
             if (self.resolveLivePane(previous, .running)) |target| {
-                const old = self.session.windows[target.window].?.panes.get(target.pane).?.handle.?;
-                self.sendTerminalFocus(old, false);
+                const old = self.session.windows[target.window].?.panes.get(target.pane).?.handle;
+                // A blocked loss must not be overtaken by a gain. Poll drains
+                // the FIFO before retrying against the latest desired focus.
+                if (focusReportingHandle(old)) |handle| if (!self.queueTerminalFocus(handle, false)) return;
             }
+            // A closed pane or one that opted out no longer needs a loss.
+            self.queued_focus = null;
         }
-        self.reported_focus = owner;
-        if (owner != null) self.sendTerminalFocus(handle.?, true);
+        if (desired) |handle| {
+            if (self.queueTerminalFocus(handle, true)) self.queued_focus = handle.live_ref;
+        }
     }
 
-    fn sendTerminalFocus(self: *Server, handle: pane_mod.Handle, gained: bool) void {
-        if (handle.fd() < 0 or !handle.reportsFocus()) return;
+    fn focusReportingHandle(handle: ?pane_mod.Handle) ?pane_mod.Handle {
+        const h = handle orelse return null;
+        return if (h.fd() >= 0 and h.pid() > 0 and h.reportsFocus()) h else null;
+    }
+
+    fn queueTerminalFocus(self: *Server, handle: pane_mod.Handle, gained: bool) bool {
         var buffer: [8]u8 = undefined;
         const bytes = @import("vt_encode.zig").encodeFocus(gained, &buffer) catch |err| {
             self.diagnostics.pane_input.record(err);
-            return;
+            return false;
         };
         handle.input.prepare(bytes.len) catch |err| {
-            self.diagnostics.pane_input.record(err);
-            return;
+            if (err != error.PaneInputBackpressure) self.diagnostics.pane_input.record(err);
+            return false;
         };
         handle.input.appendPrepared(bytes);
+        return true;
     }
 
     /// Copy and paste belong to the committed focus, not to command targets.
@@ -3982,6 +3992,97 @@ test "DEC 1004 follows host and pane focus without leaking reports into keys" {
     try server.handleTerminalInput(&context, "\x1b[I", 4, &effects);
     try server.detach();
     try std.testing.expectEqualStrings("\x1b[I\x1b[O\x1b[I\x1b[O", a.input.pending());
+}
+
+test "DEC 1004 coalesces blocked focus changes and retries loss before gain" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(first);
+    const a = server.session.windows[first].?.panes.get(0).?.handle.?;
+    const b = server.session.windows[second].?.panes.get(0).?.handle.?;
+    const enable = "\x1b[?1004h";
+    for ([_]pane_mod.Handle{ a, b }) |handle| c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), enable.ptr, enable.len);
+    const padding = &@as([pane_mod.InputQueue.max_bytes]u8, @splat('x'));
+    const fill = struct {
+        fn run(handle: pane_mod.Handle, bytes: []const u8) !void {
+            try handle.input.prepare(bytes.len);
+            handle.input.appendPrepared(bytes);
+        }
+    }.run;
+
+    try fill(a, padding);
+    server.outer_focus = .focused;
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqual(padding.len, a.input.pending().len);
+    a.input.discard(); // Simulate POLLOUT draining the FIFO; no new focus event.
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[I", a.input.pending());
+
+    try fill(a, padding[3..]);
+    try testControl(&server, .pane_focus, second, 0, "");
+    try std.testing.expectEqualStrings("", b.input.pending()); // Loss has to queue first.
+    try testControl(&server, .pane_focus, first, 0, "");
+    a.input.discard();
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("", a.input.pending()); // The blocked round trip is a no-op.
+    try std.testing.expectEqualStrings("", b.input.pending());
+
+    try fill(a, padding);
+    try fill(b, padding);
+    try testControl(&server, .pane_focus, second, 0, "");
+    a.input.discard();
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[O", a.input.pending());
+    try std.testing.expectEqual(padding.len, b.input.pending().len);
+    b.input.discard();
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[I", b.input.pending());
+    try std.testing.expectEqualStrings("\x1b[O", a.input.pending()); // No duplicate loss.
+
+    try fill(b, padding[3..]);
+    try server.detach();
+    b.input.discard();
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[O", b.input.pending());
+}
+
+test "DEC 1004 stops retrying loss when the pane opts out or disappears" {
+    var server = try testInputServer("/bin/sh");
+    defer server.deinit();
+    const first = server.session.active_window;
+    const second = try createWindow(&server.session, "/bin/sh", null, server.size, "other", null);
+    try server.session.selectWindow(first);
+    const a = server.session.windows[first].?.panes.get(0).?.handle.?;
+    const b = server.session.windows[second].?.panes.get(0).?.handle.?;
+    const enable = "\x1b[?1004h";
+    const disable = "\x1b[?1004l";
+    for ([_]pane_mod.Handle{ a, b }) |handle| c.ghostty_terminal_vt_write(@ptrCast(handle.terminal()), enable.ptr, enable.len);
+    const padding = &@as([pane_mod.InputQueue.max_bytes - 3]u8, @splat('x'));
+    server.outer_focus = .focused;
+    server.reconcileTerminalFocus();
+    try a.input.prepare(padding.len);
+    a.input.appendPrepared(padding);
+    try testControl(&server, .pane_focus, second, 0, "");
+    try std.testing.expectEqualStrings("", b.input.pending());
+    c.ghostty_terminal_vt_write(@ptrCast(a.terminal()), disable.ptr, disable.len);
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[I", b.input.pending());
+    a.input.discard();
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("", a.input.pending());
+
+    c.ghostty_terminal_vt_write(@ptrCast(a.terminal()), enable.ptr, enable.len);
+    try testControl(&server, .pane_focus, first, 0, "");
+    try std.testing.expectEqualStrings("\x1b[I", a.input.pending());
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O", b.input.pending());
+    try a.input.prepare(padding.len);
+    a.input.appendPrepared(padding);
+    try testControl(&server, .pane_focus, second, 0, "");
+    try server.session.closeWindow(first, null);
+    server.reconcileTerminalFocus();
+    try std.testing.expectEqualStrings("\x1b[I\x1b[O\x1b[I", b.input.pending());
 }
 
 test "native notifications require outer blur and keep a bounded, rate-limited pending slot" {
