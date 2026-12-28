@@ -23,6 +23,10 @@ with tempfile.TemporaryDirectory(prefix="yam-theme-", dir="/tmp") as tmp:
                XDG_CONFIG_HOME=str(Path(tmp, "config")), SHELL="/bin/sh",
                TERM="xterm-256color")
     env.pop("YAM_SESSION", None)
+    config = Path(tmp, "config", "yam")
+    config.mkdir(parents=True)
+    startup_size = Path(tmp, "startup-size")
+    (config / "config").write_text(f"default-command = stty size > '{startup_size}'; exec /bin/sh -i\n")
     ready = Path(tmp, "ready")
     done = Path(tmp, "done")
     worker = Path(tmp, "probe.py")
@@ -66,7 +70,7 @@ finally:
 """)
 
     master, slave = os.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
     process = subprocess.Popen([yam, "session", "create", "theme-test"], env=env,
                                stdin=slave, stdout=slave, stderr=slave,
                                start_new_session=True)
@@ -88,6 +92,8 @@ finally:
         assert b"\x1b[?2031h\x1b[?996n" in output
         os.write(master, b"\x1b[?997;2n")
         colors(dark, light)
+        wait_for(lambda: startup_size.exists() and startup_size.stat().st_size > 0)
+        assert startup_size.read_text().strip() == "36 120"
         os.write(master, f"'{sys.executable}' '{worker}' '{ready}' '{done}'\r".encode())
         wait_for(ready.exists)
         os.write(master, b"\x1b[?997;1n")

@@ -37,10 +37,10 @@ pub fn main() !void {
 fn benchmarkDaemonStartup() !void {
     var total_ns: u64 = 0;
     for (0..lifecycle_iterations) |_| {
-        // Construction creates the listener and publishes metadata, so it is
-        // part of startup. Teardown is deliberately outside the timed region.
+        // Include listener and durable state setup, as the CLI does. The
+        // daemon publishes discovery when its initial window is installed.
         const started = monotonicNanoseconds();
-        var value = try daemon.Daemon.create(std.heap.page_allocator, .{ .columns = 80, .rows = 24 });
+        var value = try daemon.Daemon.prepareNew(std.heap.page_allocator, .{ .columns = 80, .rows = 24 }, "session");
         const thread = try std.Thread.spawn(.{}, runDaemon, .{&value});
         try waitUntilReady(&value);
         total_ns += monotonicNanoseconds() - started;

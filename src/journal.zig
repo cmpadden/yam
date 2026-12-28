@@ -18,6 +18,8 @@ pub const Log = struct {
     next_sequence: u64 = 1,
     durable_events_path: [512]u8 = undefined,
     durable_events_path_len: ?usize = null,
+    /// Derived from successful writes: a strict append also syncs all prior bytes.
+    needs_sync: bool = false,
     /// A failed filesystem append has an uncertain outcome. Do not reuse its
     /// sequence in this process; reopening validates/repairs the on-disk tail.
     append_failed: bool = false,
@@ -57,6 +59,7 @@ pub const Log = struct {
                 self.append_failed = true;
                 return err;
             };
+            self.needs_sync = !strict;
             start += count;
         }
     }
@@ -70,6 +73,8 @@ pub const Log = struct {
         if (recovered.sequence == std.math.maxInt(u64)) return error.JournalSequenceExhausted;
         try self.setDurablePath(path);
         self.next_sequence = recovered.sequence + 1;
+        // A validated tail may still contain the previous writer's unsynced bytes.
+        self.needs_sync = true;
         self.recovered_tail_bytes = recovered.truncated_bytes;
         self.requests = recovered.requests;
     }
@@ -85,10 +90,12 @@ pub const Log = struct {
     /// buffered input/attachment bookkeeping. An uncertain writer is fenced.
     pub fn flush(self: *Log) !void {
         if (self.append_failed) return error.JournalNeedsRecovery;
-        if (self.durable_events_path_len) |length| durability.syncJournal(self.durable_events_path[0..length :0].ptr) catch |err| {
+        if (!self.needs_sync) return;
+        durability.syncJournal(self.durable_events_path[0..self.durable_events_path_len.? :0].ptr) catch |err| {
             self.append_failed = true;
             return err;
         };
+        self.needs_sync = false;
     }
 
     pub fn beginRequest(self: *Log, receipt: receipts.Receipt) !void {
@@ -151,6 +158,7 @@ pub const Log = struct {
                 }
                 return err;
             };
+            self.needs_sync = !strict;
         }
         const first = self.next_sequence;
         while (self.events.items.len - self.head + facts.len > max_retained_events) self.head += self.events.items[self.head].batch_count;
@@ -246,6 +254,30 @@ test "durable journal tail matches the last appended sequence" {
     defer resumed.deinit();
     try resumed.resumeDurability(paths.eventsPath());
     try std.testing.expectEqual(last + 1, resumed.next_sequence);
+}
+
+test "strict appends cover earlier buffered facts but recovery syncs an unknown tail" {
+    const transport = @import("transport.zig");
+    const paths = try durability.Paths.init(try transport.SessionId.generate());
+    defer durability.removeSession(paths.eventsPath().ptr);
+
+    var original = Log.init(std.testing.allocator);
+    defer original.deinit();
+    try original.enableDurability(paths.eventsPath());
+    _ = try original.append(.session_created, .{}, .none);
+    _ = try original.append(.client_attached, .{}, .none);
+    _ = try original.append(.session_named, .{}, .{ .window_name = .fromSlice("startup") });
+
+    var resumed = Log.init(std.testing.allocator);
+    defer resumed.deinit();
+    try resumed.resumeDurability(paths.eventsPath());
+    durability.injectTestFailure(.append_sync);
+    defer durability.injectTestFailure(.none);
+    try original.flush(); // Already synced by the strict append.
+    try std.testing.expectError(error.JournalSyncFailed, resumed.flush());
+    _ = try original.append(.client_detached, .{}, .none);
+    durability.injectTestFailure(.append_sync);
+    try std.testing.expectError(error.JournalSyncFailed, original.flush());
 }
 
 test "allocation failure cannot leave an unpublished filesystem event" {

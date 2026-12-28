@@ -1,5 +1,6 @@
 const std = @import("std");
 const agent_skills = @import("agent_skills.zig");
+const attachment = @import("attachment.zig");
 const build_options = @import("build_options");
 const checkpoint = @import("checkpoint.zig");
 const config_mod = @import("config.zig");
@@ -875,29 +876,16 @@ fn requireAttachTerminal(init: std.process.Init) !void {
 
 fn recoverAndAttach(shell: [*:0]const u8, id: transport.SessionId) !void {
     var value = try daemon.Daemon.restore(std.heap.c_allocator, .{ .columns = 80, .rows = 24 }, id);
-    const pid = c.fork();
-    if (pid < 0) {
-        value.deinit();
-        return error.DaemonForkFailed;
-    }
-    if (pid == 0) {
-        _ = c.setsid();
-        const null_fd = c.open("/dev/null", c.O_RDWR);
-        if (null_fd >= 0) {
-            _ = c.dup2(null_fd, 0);
-            _ = c.dup2(null_fd, 1);
-            _ = c.dup2(null_fd, 2);
-            if (null_fd > 2) _ = c.close(null_fd);
-        }
-        value.run(shell) catch {};
-        value.deinit();
-        c._exit(0);
-    }
-    try client.run(value.paths.socketPath().ptr, null);
+    try forkAndAttach(&value, shell);
 }
 
-fn createAndAttach(shell: [*:0]const u8, requested_id: ?[:0]const u8) !void {
-    var value = if (requested_id) |name| try daemon.Daemon.createNamed(std.heap.c_allocator, .{ .columns = 80, .rows = 24 }, name) else try daemon.Daemon.create(std.heap.c_allocator, .{ .columns = 80, .rows = 24 });
+fn createAndAttach(shell: [*:0]const u8, name: ?[:0]const u8) !void {
+    const size = try attachment.terminalSize(c.STDIN_FILENO, attachment.graphicsMode());
+    var value = try daemon.Daemon.prepareNew(std.heap.c_allocator, size, name orelse "session");
+    try forkAndAttach(&value, shell);
+}
+
+fn forkAndAttach(value: *daemon.Daemon, shell: [*:0]const u8) !void {
     const pid = c.fork();
     if (pid < 0) {
         value.deinit();
