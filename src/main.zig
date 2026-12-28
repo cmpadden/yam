@@ -165,6 +165,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.JournalNeedsRecovery => "journal write outcome is uncertain; restart the daemon before further mutations",
         error.NestedSession => "already inside a yam session; detach first or run this command in another terminal",
         error.NotATerminal => "this command requires a terminal",
+        error.TerminalTooSmall => "terminal is too small for the pane layout",
         error.NoPaneContext => "no live yam pane identity in this environment",
         error.InvalidPaneContext => "inherited yam pane identity is invalid",
         error.InvalidPaneRef => "invalid live pane reference",
@@ -679,7 +680,10 @@ fn paneCommand(args: anytype, environ: std.process.Environ, retry: ?@import("req
     try payload.appendSlice(std.heap.page_allocator, command_bytes.items);
     try payload.append(std.heap.page_allocator, 0);
     try payload.appendSlice(std.heap.page_allocator, cwd orelse "");
-    const result = try sendMutation(paths.socketPath().ptr, request, payload.items, retry);
+    const result = sendMutation(paths.socketPath().ptr, request, payload.items, retry) catch |err| switch (err) {
+        error.ControlInvalidResize => return error.TerminalTooSmall,
+        else => return err,
+    };
     var bytes: [128]u8 = undefined;
     const output = try std.fmt.bufPrint(&bytes, "window_id={d}\npane_id={d}\n", .{ result.window_id, result.pane_id });
     try writeStdout(output);
