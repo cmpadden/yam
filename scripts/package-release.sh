@@ -30,7 +30,12 @@ PY
 zig fmt --check build.zig build.zig.zon src
 zig build test test-crash --summary all
 zig build -Doptimize=ReleaseSafe --prefix "$stage/prefix"
-mv "$stage/prefix/bin/yam" "$stage/$name/yam"
+# Keep the original executable for debugging; only ship the stripped copy.
+cp "$stage/prefix/bin/yam" "$stage/$name/yam"
+case $platform in
+  macos-arm64) xcrun strip -x "$stage/$name/yam" ;;
+  linux-x86_64) strip --strip-unneeded "$stage/$name/yam" ;;
+esac
 cp README.md CONTRIBUTING.md ARCHITECTURE.md CHANGELOG.md LICENSE "$stage/$name/"
 cp assets/yam-logo.png "$stage/$name/assets/"
 cp docs/usage.md "$stage/$name/docs/"
@@ -47,4 +52,6 @@ mkdir -p "$XDG_CONFIG_HOME"
 "$bin" config list >/dev/null
 mkdir -p dist
 mv "$stage/$name.tar.gz" "$stage/RELEASE_NOTES.md" dist/
+mv "$stage/prefix/bin/yam" "dist/$name.unstripped"
 echo "Verified dist/$name.tar.gz from $(git rev-parse HEAD)"
+echo "Unstripped executable: dist/$name.unstripped"
