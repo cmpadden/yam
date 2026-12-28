@@ -124,7 +124,7 @@ test "OSC 8 targets survive pane composition, redraw, and link-only updates" {
     try std.testing.expectEqualStrings("https://example.com/old", desired.hyperlink(desired.cell(1, 0).*, 0));
     try std.testing.expectEqualStrings("https://example.com/old", desired.hyperlink(desired.cell(2, 0).*, 0));
     try std.testing.expectEqualStrings("", desired.hyperlink(desired.cell(6, 0).*, 0));
-    try ansi.fullRedraw(allocator, &desired, &bytes);
+    try ansi.fullRedraw(allocator, &desired, &bytes, .clear_screen);
     try outer.feed(bytes.items);
     try outer.assertMatchesFrame(&desired);
 
@@ -255,7 +255,7 @@ test "closed-loop ANSI diff oracle holds across randomized wide, combining, styl
 
         // Initial full redraw establishes baseline equivalence.
         try mutateFrameRandomly(rng, &desired, &damage);
-        try ansi.fullRedraw(allocator, &desired, &bytes);
+        try ansi.fullRedraw(allocator, &desired, &bytes, .clear_screen);
         try oracle.feed(bytes.items);
         try oracle.assertMatchesFrame(&desired);
         damage.markAll();
@@ -364,7 +364,7 @@ test "closed-loop multi-pane compositor oracle verifies inner VT panes, separato
 
         bytes.clearRetainingCapacity();
         if (full) {
-            try ansi.fullRedraw(allocator, &desired, &bytes);
+            try ansi.fullRedraw(allocator, &desired, &bytes, .clear_screen);
         } else {
             try ansi.presentDamaged(allocator, &presented, &desired, &damage, &bytes);
         }

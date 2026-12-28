@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("c");
 const frame = @import("frame.zig");
 const layout = @import("layout.zig");
+const LiveRef = @import("pane.zig").LiveRef;
 const Size = @import("geometry.zig").Size;
 
 pub const max_placements = 32;
@@ -15,7 +16,7 @@ pub const Source = struct { origin: Point, size: Extent };
 
 pub const Placement = struct {
     generation: u64,
-    pane: layout.PaneId,
+    pane: LiveRef,
     pane_rect: layout.Rect,
     origin: Point,
     size: Extent,
@@ -67,6 +68,11 @@ pub const Scene = struct {
         self.len += 1;
         self.area += area;
     }
+
+    pub fn retainsPlacements(self: *const Scene) bool {
+        for (self.entries[0..self.len]) |entry| if (entry.pixels == null) return true;
+        return false;
+    }
 };
 
 const Local = struct {
@@ -80,7 +86,7 @@ const Local = struct {
     source: Source = .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 0, .height = 0 } },
     z: i32 = 0,
 
-    fn project(self: Local, pane: layout.PaneId, rect: layout.Rect, size: Size) ?Placement {
+    fn project(self: Local, pane: LiveRef, rect: layout.Rect, size: Size) ?Placement {
         if (self.scaled.width == 0 or self.scaled.height == 0 or self.source.size.width == 0 or self.source.size.height == 0) return null;
         const pw: i64 = @as(i64, rect.width) * size.cell_width;
         const ph: i64 = @as(i64, rect.height) * size.cell_height;
@@ -105,7 +111,7 @@ const Local = struct {
     }
 };
 
-pub fn collect(scene: *Scene, terminal: *anyopaque, state: c.GhosttyRenderState, images: c.GhosttyRenderStateImageIterator, pane: layout.PaneId, rect: layout.Rect, geometry: Size, overlay: *const frame.Damage) !void {
+pub fn collect(scene: *Scene, terminal: *anyopaque, state: c.GhosttyRenderState, images: c.GhosttyRenderStateImageIterator, pane: LiveRef, rect: layout.Rect, geometry: Size, overlay: *const frame.Damage) !void {
     var iterator = images;
     if (c.ghostty_render_state_get(state, c.GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, @ptrCast(&iterator)) != c.GHOSTTY_SUCCESS) return error.ImageSnapshotFailed;
     var storage: c.GhosttyKittyGraphics = null;
@@ -170,7 +176,7 @@ test "projection clips source and destination at all pane edges" {
         .scaled = .{ .width = 30, .height = 60 },
         .source = .{ .origin = .{ .x = 1, .y = 2 }, .size = .{ .width = 3, .height = 6 } },
     };
-    const p = loc.project(3, .{ .x = 7, .y = 4, .width = 2, .height = 2 }, .{ .columns = 80, .rows = 24, .cell_width = 8, .cell_height = 16 }).?;
+    const p = loc.project(.{ .bytes = @splat(0) }, .{ .x = 7, .y = 4, .width = 2, .height = 2 }, .{ .columns = 80, .rows = 24, .cell_width = 8, .cell_height = 16 }).?;
     try std.testing.expectEqual(Point{ .x = 56, .y = 64 }, p.origin);
     try std.testing.expectEqual(Point{ .x = 6, .y = 16 }, p.skip);
     try std.testing.expectEqual(Extent{ .width = 16, .height = 32 }, p.size);

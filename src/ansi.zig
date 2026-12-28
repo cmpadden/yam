@@ -134,8 +134,10 @@ test "OSC title strips controls and bounds output without splitting UTF-8" {
     try std.testing.expectEqualStrings("", invalid.slice());
 }
 
-pub fn fullRedraw(allocator: std.mem.Allocator, next: *const frame.Frame, output: *Buffer) !void {
-    try output.appendSlice(allocator, "\x1b[0m\x1b[2J");
+pub fn fullRedraw(allocator: std.mem.Allocator, next: *const frame.Frame, output: *Buffer, mode: enum { clear_screen, preserve_images }) !void {
+    try output.appendSlice(allocator, "\x1b[0m");
+    // ED 2 also clears Kitty placements on terminals such as Ghostty.
+    if (mode == .clear_screen) try output.appendSlice(allocator, "\x1b[2J");
     var pen: Pen = .{};
     for (0..next.height) |y| {
         try cursor(allocator, output, 0, y);

@@ -32,13 +32,13 @@ pub fn cleanup() []const u8 {
 
 /// Return a new cache only after encoding succeeds. Deletions precede reuse of
 /// slots, and image upload never alters the mux's final cursor position.
-pub fn append(allocator: std.mem.Allocator, output: *ansi.Buffer, previous: State, scene: *const graphics.Scene, geometry: Size, full: bool) !State {
+pub fn append(allocator: std.mem.Allocator, output: *ansi.Buffer, previous: State, scene: *const graphics.Scene, geometry: Size, reset: bool) !State {
     var next = empty;
     var additions: [graphics.max_placements]usize = undefined;
     var count: usize = 0;
     for (scene.entries[0..scene.len], 0..) |entry, i| {
         for (previous, 0..) |old, slot| {
-            if (full or next[slot] != null) continue;
+            if (reset or next[slot] != null) continue;
             if (old) |p| if (std.meta.eql(p, entry.placement)) {
                 next[slot] = p;
                 break;
