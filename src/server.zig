@@ -976,6 +976,13 @@ pub const Server = struct {
         return self.paneBoundsAt(self.size, self.ui.sidebar_width);
     }
 
+    pub fn validateRetainedLayout(self: *const Server) !void {
+        const bounds = self.paneBounds();
+        for (&self.session.windows) |*entry| {
+            if (entry.*) |*window| if (!window.tree.fits(bounds)) return error.TerminalTooSmall;
+        }
+    }
+
     fn prepareRelayout(self: *Server, bounds: layout.Rect, size: Size, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         self.relayoutAt(bounds, size, separators) catch |err| {
             try self.rollbackRelayout();
@@ -2026,10 +2033,10 @@ pub const Server = struct {
             const latest = session.paste_history.latest();
             if (latest.len != 0) try self.pasteFocused(latest, now_ms, effects);
         } else if (config.spawnBinding(byte)) |binding| {
-            try self.splitInteractive(binding.direction, .{ .path = context.shell, .command = binding.commandPtr() }, binding.cwdPtr(), effects);
+            try self.splitInteractive(binding.direction, .{ .path = context.shell, .command = binding.commandPtr() }, binding.cwdPtr(), now_ms, effects);
         } else if (config.matches(.split_vertical, byte) or config.matches(.split_horizontal, byte)) {
             const direction: layout.SplitDirection = if (config.matches(.split_vertical, byte)) .vertical else .horizontal;
-            self.splitInteractive(direction, .{ .path = context.shell, .command = context.command }, null, effects) catch |err| {
+            self.splitInteractive(direction, .{ .path = context.shell, .command = context.command }, null, now_ms, effects) catch |err| {
                 if (err == error.JournalLimitReached) return err;
                 self.diagnostics.spawn.record(err);
             };
@@ -2059,12 +2066,13 @@ pub const Server = struct {
         };
     }
 
-    fn splitInteractive(self: *Server, direction: layout.SplitDirection, shell: ShellLaunch, cwd: ?[*:0]const u8, effects: *InputEffects) !void {
+    fn splitInteractive(self: *Server, direction: layout.SplitDirection, shell: ShellLaunch, cwd: ?[*:0]const u8, now_ms: u64, effects: *InputEffects) !void {
         const target = self.focusedTarget() orelse {
             self.diagnostics.spawn.record(error.NoFocusedPane);
             return;
         };
         self.executeInteractiveIntent(.{ .split = .{ .target = target, .direction = direction, .shell = shell, .cwd = cwd } }, effects) catch |err| switch (err) {
+            error.InvalidResize => self.showNotice("Terminal is too small for this split", now_ms, effects),
             error.SplitLaunchFailed => {}, // The launch failure was recorded by the executor.
             else => return err,
         };
@@ -2085,7 +2093,9 @@ pub const Server = struct {
         defer candidate.deinit();
         const pane = try candidate.splitPane(split_source, direction);
         _ = try @import("mux_geometry.zig").capture(&candidate);
-        if (direct and !candidate.fits(self.paneBoundsAt(self.size, null))) return error.InvalidResize;
+        // The sidebar can disappear after a split; the full frame is the
+        // layout limit. Reject before spawning or recording the candidate.
+        if (!candidate.fits(self.paneBoundsAt(self.size, null))) return error.InvalidResize;
         // Reserve the pane registry before committing; installation afterwards
         // performs no allocation. Candidate IDs never leak into the live tree.
         try window.panes.ensureUnusedCapacity(session.allocator, 1);
@@ -3459,6 +3469,47 @@ test "background pane intents use explicit targets and retry without reselection
     try std.testing.expectEqualDeep(closed, try testControlReply(&server, .pane_close, background, no_pane, "", close_retry));
     try std.testing.expectEqualDeep(resize, try testControlReply(&server, .pane_resize, background, 0, grow_right, resize_retry));
     try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
+}
+
+test "shell splits that cannot fit leave the layout and journal unchanged" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 2 });
+    defer server.deinit();
+    const id = try server.session.createWindow("main");
+    try server.relayout();
+    const window = server.session.active();
+    const sequence = server.session.journal.next_sequence;
+    const next_pane = window.tree.next_pane_id;
+    const config: config_mod.Config = .{};
+    const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };
+    var effects: Server.InputEffects = .{};
+    try server.handleInput(&context, &.{ config.prefix, config.binding(.split_vertical).keys[0] }, &effects);
+    try std.testing.expect(!effects.layout_changed);
+    try std.testing.expect(effects.redraw and server.ui.notification_len != 0);
+
+    server.launch_shell = "/bin/sh";
+    var control: PendingControl = .{ .connection = undefined };
+    defer control.output.deinit(server.allocator);
+    const request: protocol.Control = .{
+        .version_ = protocol.Control.version,
+        .operation = @backingInt(protocol.Control.Operation.split),
+        .direction = @backingInt(protocol.Control.Direction.vertical),
+        .window_id = id,
+        .pane_id = 0,
+    };
+    const retry = @import("request_receipt.zig").Request{ .id = @splat(1), .base_sequence = sequence };
+    try std.testing.expectError(error.InvalidResize, server.handleControl(&control, request, "", retry));
+    try std.testing.expectEqual(sequence, server.session.journal.next_sequence);
+    try std.testing.expectEqual(null, server.session.journal.pending_receipt);
+    try std.testing.expectEqual(@as(usize, 0), server.session.journal.requests.count);
+    try std.testing.expectEqual(@as(usize, 1), window.paneCount());
+    try std.testing.expectEqual(@as(?layout.PaneId, 0), window.focused_pane);
+    try std.testing.expectEqual(next_pane, window.tree.next_pane_id);
+    try server.relayout();
+
+    // The same request can succeed once the terminal grows.
+    try server.transitionGeometry(.{ .columns = 80, .rows = 24 }, .resize);
+    try server.handleControl(&control, request, "", retry);
+    try std.testing.expectEqual(@as(usize, 2), window.paneCount());
 }
 
 test "interactive focus and repeat resize commit the resolved pane" {

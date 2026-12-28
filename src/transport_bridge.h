@@ -22,8 +22,8 @@ bool yam_session_id_generate(char *destination, unsigned long capacity);
 /// content removes the record. The caller supplies already-serialized text.
 bool yam_registry_publish(const char *path, const char *content);
 /// Read a small registry record into destination and NUL terminate it.
-/// Returns false for missing, oversized, partial, or unreadable records.
-bool yam_registry_read(const char *path, char *destination,
+/// Returns 1 for success, 0 for absence, -1 for an unreadable record.
+int yam_registry_read(const char *path, char *destination,
                        unsigned long capacity);
 /// List metadata file names beneath an owner-only runtime root as newline
 /// separated entries. Returns false if the result cannot fit destination.
@@ -32,8 +32,8 @@ bool yam_registry_list(const char *root, char *destination,
 /// True when PID still exists or access is denied; false only for a confirmed
 /// dead/nonexistent process.
 bool yam_process_alive(int pid);
-/// Removes an owner-owned filesystem socket after its daemon has been proven
-/// dead. Missing paths are already clean; non-sockets and foreign owners fail.
+/// Removes an owner-owned filesystem socket only if its endpoint is gone.
+/// Caller must hold the session owner lock. Missing paths are already clean.
 bool yam_socket_remove_stale(const char *path);
 
 /// Creates owner-only XDG_STATE_HOME/yam/sessions/<id> paths and writes each

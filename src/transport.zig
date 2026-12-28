@@ -7,8 +7,8 @@ pub fn processAlive(pid: c_int) bool {
     return c.yam_process_alive(pid);
 }
 
-/// Removes a filesystem socket only after its registry owner has been proven
-/// dead. Listener creation itself never replaces an existing path.
+/// Removes an orphaned filesystem socket under the session owner lock.
+/// Listener creation itself never replaces an existing path.
 pub fn removeStaleSocket(path: [*:0]const u8) !void {
     if (!c.yam_socket_remove_stale(path)) return error.StaleSocketRemoveFailed;
 }

@@ -114,9 +114,9 @@ def expect_resize_redraw(master, columns, rows):
     raise AssertionError(f"no complete split redraw at {columns}x{rows} without input")
 
 
-def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1, resize=False, hangup=False):
+def detach_regression(env, arguments, session="crash-test", action=None, expected_panes=1, resize=False, hangup=False, rows=24):
     master, slave = os.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 80, 0, 0))
     original = termios.tcgetattr(slave)
     client = subprocess.Popen([yam, *arguments], env=env,
                               stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
@@ -184,6 +184,7 @@ def detach_regression(env, arguments, session="crash-test", action=None, expecte
 def expect_terminal_error(env, message, *arguments):
     master, slave = os.openpty()
     try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         result = subprocess.run([yam, *arguments], env=env, stdin=slave,
                                 capture_output=True, text=True, timeout=5, check=False)
         assert result.returncode == 1 and message in result.stderr, (arguments, result.stderr)
@@ -314,6 +315,43 @@ with tempfile.TemporaryDirectory(prefix="yam-detach-", dir="/tmp") as directory:
         print("session CLI: creation, attach version notices, idle resize, and prefix-d detach passed")
     finally:
         stop(daemon)
+
+with tempfile.TemporaryDirectory(prefix="yam-tall-", dir="/tmp") as directory:
+    runtime = Path(directory) / "run"
+    runtime.mkdir(mode=0o700)
+    env = dict(environment(directory, runtime), SHELL="/bin/sh")
+    session = "tall-recovery"
+    try:
+        detach_regression(env, ["session", "create", session], session=session, rows=160)
+        session_id = wait_live(env, session)["session_id"]
+        for _ in range(5):
+            command(env, "pane", "split", "-v", "--session", session)
+        assert command(env, "pane", "list", "--session", session).count("pane_id=") == 6
+        metadata = runtime / "yam" / f"{session_id}.meta"
+        pid = int(next(line[4:] for line in metadata.read_text().splitlines() if line.startswith("pid=")))
+        os.kill(pid, signal.SIGKILL)
+
+        state = Path(directory) / ".yam" / "sessions" / session_id
+        events = (state / "events.log").read_bytes()
+        checkpoint = (state / "checkpoint").read_bytes()
+        sentinel = Path(directory) / "shell-started"
+        shell = Path(directory) / "restore-shell"
+        shell.write_text(f'#!/bin/sh\ntouch "{sentinel}"\nexec /bin/sh\n')
+        shell.chmod(0o700)
+        restore_env = dict(env, SHELL=str(shell))
+        expect_terminal_error(restore_env, "terminal is too small for the pane layout", "attach", session_id)
+        assert not sentinel.exists(), "an impossible restore launched shells"
+        assert not metadata.exists(), "an impossible restore published live metadata"
+        assert (state / "events.log").read_bytes() == events
+        assert (state / "checkpoint").read_bytes() == checkpoint
+
+        detach_regression(restore_env, ["attach", session_id], session=session, rows=160)
+        assert command(env, "pane", "list", "--session", session).count("pane_id=") == 6
+        assert sentinel.exists()
+        print("session CLI: small terminal rejects recovery before spawning; six panes recover at 80x160")
+    finally:
+        subprocess.run([yam, "session", "delete", session], env=env,
+                       capture_output=True, timeout=15, check=False)
 
 with tempfile.TemporaryDirectory(prefix="yam-quit-", dir="/tmp") as directory:
     old_tmp = Path(directory) / "old"
