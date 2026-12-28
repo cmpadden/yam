@@ -63,10 +63,12 @@ The default prefix is `Ctrl-a`. Press it, release it, then press the key below.
 ### Program activity
 
 The sidebar (`Ctrl-a t`) and window picker (`Ctrl-a w`) mark windows with
-reported activity, even when the pane reporting it is not focused. From highest
-to lowest priority: `!` needs input, `x` failed, `+` has a result ready, `~` is
-working. No mark means no report or idle. The marks don't take focus, and a
-result-ready mark does not imply a successful command exit.
+reported activity, even when the pane reporting it is not focused. The colored
+marks sit at the right edge of each list. From highest to lowest priority:
+`!` needs input, `x` failed, `+` has a result ready, `~` is working. No mark
+means no report or idle. The marks don't take focus, and a result-ready mark
+does not imply a successful command exit. `›` marks the current window in the
+sidebar and the selected row in the picker.
 
 Programs such as interactive Pi report activity through OSC 7501 without a yam
 plugin. `Ctrl-a ?` shows details for the focused pane, including the program

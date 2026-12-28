@@ -62,7 +62,7 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         }
     }
 
-    if (sidebar) |view| try drawWindowList(desired, view, modal_theme, damage);
+    if (sidebar) |view| try drawWindowList(desired, view, modal_theme, separator_style, damage);
 
     if (overlay) |value| {
         value.markDamage(desired, overlay_damage);
@@ -122,15 +122,28 @@ pub const ModalTheme = struct {
     accent: frame.Color = .default,
 };
 
-fn activityGlyph(activity: Activity) []const u8 {
-    return switch (activity) {
-        .none => "",
-        .working => "~",
-        .done => "+",
-        .failed => "x",
-        .blocked => "!",
-    };
-}
+const selection_chevron = "›";
+
+const ActivityMark = struct {
+    glyph: []const u8 = "",
+    color: frame.Color = .default,
+
+    fn fromActivity(activity: Activity) ActivityMark {
+        return switch (activity) {
+            .none => .{},
+            .working => .{ .glyph = "~", .color = .{ .indexed = 4 } }, // Blue
+            .done => .{ .glyph = "+", .color = .{ .indexed = 6 } }, // Cyan
+            .failed => .{ .glyph = "x", .color = .{ .indexed = 1 } }, // Red
+            .blocked => .{ .glyph = "!", .color = .{ .indexed = 3 } }, // Yellow
+        };
+    }
+
+    fn draw(self: ActivityMark, target: *frame.Frame, x: usize, y: usize, row_style: frame.Style) !void {
+        var style = row_style;
+        if (self.glyph.len != 0) style.foreground = self.color;
+        try textAt(target, x, y, self.glyph, style);
+    }
+};
 
 pub const SidebarItem = struct { values: text_fmt.Values, selected: bool, activity: Activity = .none };
 pub const SidebarView = struct {
@@ -145,38 +158,47 @@ pub const SidebarView = struct {
         return 0;
     }
 
+    fn padding(self: SidebarView) usize {
+        // Keep at least one label cell even at the minimum configured width.
+        return @intFromBool(self.rect.width >= 7);
+    }
+
+    fn activityColumn(self: SidebarView) usize {
+        return self.rect.right() - 2 - self.padding();
+    }
+
     fn markActivityDamage(self: SidebarView, target: *const frame.Frame, damage: *frame.Damage) void {
-        if (self.rect.width <= 1) return;
-        const x = self.rect.x;
+        const x = self.activityColumn();
         // OSC reports need not damage any terminal cells. Compare against the
         // existing projection rather than retaining another activity cache.
         for (self.items[self.firstVisible()..], self.rect.y..) |item, y| {
             if (y == self.rect.bottom()) break;
-            if (damage.rows[y] == 0 and !std.mem.eql(u8, activityGlyph(item.activity), target.grapheme(target.cell(x, y).*, y))) damage.mark(y);
+            if (damage.rows[y] == 0 and !std.mem.eql(u8, ActivityMark.fromActivity(item.activity).glyph, target.grapheme(target.cell(x, y).*, y))) damage.mark(y);
         }
     }
 };
 
-fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, damage: *const frame.Damage) !void {
+fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, separator_style: frame.Style, damage: *const frame.Damage) !void {
     const rect = view.rect;
     const start = view.firstVisible();
-    const divider = frame.Style{ .foreground = theme.border, .background = theme.background, .dim = true };
     const edge = rect.right() - 1;
+    const activity_x = view.activityColumn();
+    const style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
+    const selection = frame.Style{ .foreground = theme.accent, .background = theme.background, .bold = true };
     for (rect.y..rect.bottom(), 0..) |y, row| {
         if (damage.rows[y] == 0) continue;
         const index = start + row;
         const item = if (index < view.items.len) view.items[index] else null;
-        const selected = if (item) |entry| entry.selected else false;
-        const style = frame.Style{ .foreground = theme.foreground, .background = theme.background, .inverse = selected };
-        try target.set(edge, y, "│", .text, divider);
-        if (rect.x < edge) try target.set(rect.x, y, activityGlyph(if (item) |entry| entry.activity else .none), .text, style);
-        for (@min(rect.x + 1, edge)..edge) |x| try target.set(x, y, "", .text, style);
+        try target.set(edge, y, "│", .text, separator_style);
+        for (rect.x..edge) |x| target.setBlank(x, y, style);
         if (item) |entry| {
+            if (entry.selected) try textAt(target, rect.x, y, selection_chevron, selection);
+            try ActivityMark.fromActivity(entry.activity).draw(target, activity_x, y, style);
             // A window name is longer than any numeric field can be.
             // Expand before clipping so even Unicode spanning substitutions
             // is measured in grapheme clusters by the normal label renderer.
             var text: [text_fmt.Format.maxExpandedBytes(window_mod.NameMax)]u8 = undefined;
-            try labelAt(target, rect.x + 1, y, edge, try view.format.expand(entry.values, &text), style);
+            try labelAt(target, rect.x + 1 + view.padding(), y, activity_x - view.padding(), try view.format.expand(entry.values, &text), style);
         }
     }
 }
@@ -605,19 +627,20 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
     const first = @min(selected -| (visible / 2), view.items.len -| visible);
     for (view.items[first..][0..@min(view.items.len, visible)], 0..) |item, index| {
         const y = first_item_y + index;
-        var style = normal;
-        if (item.selected) {
-            style.inverse = true;
-            style.bold = true;
-            for (x..list_end) |column| desired.setBlank(column, y, style);
-            try textAt(desired, x, y, "›", style);
-        }
         if (item.id) |id| {
-            try textAt(desired, x + 1, y, activityGlyph(item.activity), style);
+            if (item.selected) try textAt(desired, x, y, selection_chevron, accent);
+            try ActivityMark.fromActivity(item.activity).draw(desired, list_end - 1, y, normal);
             var line: [window_mod.NameMax + 8]u8 = undefined;
             const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ id, item.name });
-            try labelAt(desired, x + 2, y, list_end, value, style);
+            try labelAt(desired, x + 2, y, list_end - 2, value, normal);
         } else {
+            var style = normal;
+            if (item.selected) {
+                style.inverse = true;
+                style.bold = true;
+                for (x..list_end) |column| desired.setBlank(column, y, style);
+                try textAt(desired, x, y, selection_chevron, style);
+            }
             try labelAt(desired, x + 2, y, list_end, item.name, style);
         }
     }
@@ -760,26 +783,37 @@ test "scroll overlay replaces only the bottom row" {
 }
 
 test "window sidebar keeps the active row visible and clips to its own rectangle" {
-    var target = try frame.Frame.init(std.testing.allocator, 12, 2);
+    var target = try frame.Frame.init(std.testing.allocator, 14, 2);
     defer target.deinit();
     var damage = try frame.Damage.init(std.testing.allocator, target.height);
     defer damage.deinit();
     damage.markAll();
-    try target.set(8, 1, "x", .text, .{});
+    try target.set(11, 1, "x", .text, .{});
+    const items: []const SidebarItem = &.{
+        .{ .values = .{ .window_index = 0, .window_name = "main", .pane_count = 1, .active_pane_id = 0 }, .selected = false },
+        .{ .values = .{ .window_index = 5, .window_name = "logs", .pane_count = 1, .active_pane_id = 0 }, .selected = false },
+        .{ .values = .{ .window_index = 9, .window_name = "foo界", .pane_count = 1, .active_pane_id = 0 }, .selected = true, .activity = .failed },
+    };
     try drawWindowList(&target, .{
-        .rect = .{ .x = 0, .y = 0, .width = 8, .height = 2 },
-        .items = &.{
-            .{ .values = .{ .window_index = 0, .window_name = "main", .pane_count = 1, .active_pane_id = 0 }, .selected = false },
-            .{ .values = .{ .window_index = 5, .window_name = "logs", .pane_count = 1, .active_pane_id = 0 }, .selected = false },
-            .{ .values = .{ .window_index = 9, .window_name = "foo界", .pane_count = 1, .active_pane_id = 0 }, .selected = true },
-        },
-    }, .{}, &damage);
-    try std.testing.expectEqualStrings("5", target.grapheme(target.cell(1, 0).*, 0));
-    try std.testing.expectEqualStrings("9", target.grapheme(target.cell(1, 1).*, 1));
-    try std.testing.expect(target.cell(6, 1).style.inverse);
-    try std.testing.expectEqualStrings("", target.grapheme(target.cell(6, 1).*, 1));
-    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(7, 1).*, 1));
+        .rect = .{ .x = 0, .y = 0, .width = 11, .height = 2 },
+        .items = items,
+    }, .{}, .{}, &damage);
+    try std.testing.expectEqualStrings("5", target.grapheme(target.cell(2, 0).*, 0));
+    try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 1).*, 1));
+    try std.testing.expectEqualStrings("9", target.grapheme(target.cell(2, 1).*, 1));
+    try std.testing.expect(!target.cell(2, 1).style.inverse);
+    try std.testing.expectEqualStrings("", target.grapheme(target.cell(7, 1).*, 1));
     try std.testing.expectEqualStrings("x", target.grapheme(target.cell(8, 1).*, 1));
+    try std.testing.expectEqual(frame.Color{ .indexed = 1 }, target.cell(8, 1).style.foreground);
+    try std.testing.expectEqualStrings("", target.grapheme(target.cell(9, 1).*, 1));
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(10, 1).*, 1));
+    try std.testing.expectEqualStrings("x", target.grapheme(target.cell(11, 1).*, 1));
+
+    // At minimum width the gaps disappear, not the label or status.
+    try drawWindowList(&target, .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 2 }, .items = items }, .{}, .{}, &damage);
+    for ([_][]const u8{ "›", "9", "x", "│" }, 0..) |glyph, x| {
+        try std.testing.expectEqualStrings(glyph, target.grapheme(target.cell(x, 1).*, 1));
+    }
 }
 
 test "modals share the same padded footprint marked by dim corners" {
@@ -839,16 +873,25 @@ test "picker follows selection, clips long queries and shows configured hints" {
     defer target.deinit();
     var items: [10]PickerItem = @splat(.{ .id = 2, .name = "build", .selected = false });
     const query: [512]u8 = @splat('x');
+    items[8].activity = .working;
     items[9].selected = true;
     items[9].activity = .blocked;
     const view = PickerView{ .size = .{ .width = modalWidth(63, target.width) }, .items = &items, .query = &query, .bindings = &.{.{ .keys = "z", .label = "select" }} };
-    try composePicker(view, &target, .{});
+    const theme: ModalTheme = .{ .foreground = .{ .indexed = 7 }, .background = .{ .indexed = 0 }, .accent = .{ .indexed = 5 } };
+    try composePicker(view, &target, theme);
     try std.testing.expectEqualStrings("›", target.grapheme(target.cell(3, 3).*, 3));
-    try std.testing.expectEqualStrings("!", target.grapheme(target.cell(4, 3).*, 3));
-    try std.testing.expect(target.cell(36, 3).style.inverse);
-    try std.testing.expect(!target.cell(37, 3).style.inverse);
-    try std.testing.expect(!target.cell(2, 3).style.inverse);
-    try std.testing.expect(!target.cell(37, 2).style.inverse);
+    try std.testing.expectEqual(theme.accent, target.cell(3, 3).style.foreground);
+    try std.testing.expectEqualStrings("", target.grapheme(target.cell(4, 3).*, 3));
+    try std.testing.expectEqualStrings("2", target.grapheme(target.cell(5, 3).*, 3));
+    try std.testing.expectEqualStrings("~", target.grapheme(target.cell(36, 2).*, 2));
+    try std.testing.expectEqual(frame.Color{ .indexed = 4 }, target.cell(36, 2).style.foreground);
+    try std.testing.expectEqualStrings("!", target.grapheme(target.cell(36, 3).*, 3));
+    try std.testing.expectEqual(frame.Color{ .indexed = 3 }, target.cell(36, 3).style.foreground);
+    try std.testing.expectEqualDeep(target.cell(5, 2).style, target.cell(5, 3).style);
+    for (2..38) |x| {
+        try std.testing.expect(!target.cell(x, 3).style.inverse);
+        try std.testing.expectEqual(theme.background, target.cell(x, 3).style.background);
+    }
     try std.testing.expectEqualStrings("z", target.grapheme(target.cell(3, 4).*, 4));
     try std.testing.expect(target.cell(3, 4).style.bold);
     try std.testing.expect((Overlay{ .picker = view }).hidesCursor());

@@ -2433,6 +2433,7 @@ test "sidebar toggle resizes PTYs without changing split ratios or journaling" {
     try server.relayout();
     var config: config_mod.Config = .{};
     config_mod.parseLine(&config, "sidebar-width = 34");
+    config_mod.parseLine(&config, "theme-pane-active-border = colour240");
     const context = Server.InputContext{ .config = &config, .shell = shell, .command = null };
     const journal_count = server.session.journal.events.items.len;
     const focus = window.focused_pane.?;
@@ -2461,10 +2462,15 @@ test "sidebar toggle resizes PTYs without changing split ratios or journaling" {
     try server.render(Server.RenderOptions.fromConfig(&config, true));
     const target = &server.presentation.desired;
     try std.testing.expectEqual(@as(usize, server.size.columns), target.width);
-    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(reduced.x - 1, 0).*, 0));
-    try std.testing.expectEqualStrings("0", target.grapheme(target.cell(1, 0).*, 0));
-    try std.testing.expect(target.cell(1, 0).style.inverse);
-    try std.testing.expect(!target.cell(1, 1).style.inverse);
+    const divider = target.cell(reduced.x - 1, 0).*;
+    try std.testing.expectEqualStrings("│", target.grapheme(divider, 0));
+    const split = server.presentation.separators.items[0].rect;
+    const split_cell = target.cell(split.x, split.y).*;
+    try std.testing.expectEqualStrings("│", target.grapheme(split_cell, split.y));
+    try std.testing.expectEqualDeep(split_cell.style, divider.style);
+    try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 0).*, 0));
+    try std.testing.expectEqualStrings("0", target.grapheme(target.cell(2, 0).*, 0));
+    try std.testing.expect(!target.cell(2, 0).style.inverse);
 
     try server.handleInput(&context, toggle, &effects);
     try std.testing.expect(server.ui.sidebar_width == null);
@@ -2493,10 +2499,11 @@ test "sidebar format uses the pane count and focus of each window" {
 
     const target = &server.presentation.desired;
     for ([_][]const u8{ "main [1] p0", "logs [2] p1" }, 0..) |text, y| {
-        for (text, 1..) |byte, x| try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, y).*, y));
+        for (text, 2..) |byte, x| try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, y).*, y));
     }
-    try std.testing.expect(target.cell(1, 0).style.inverse);
-    try std.testing.expect(!target.cell(1, 1).style.inverse);
+    try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 0).*, 0));
+    try std.testing.expectEqualStrings("", target.grapheme(target.cell(0, 1).*, 1));
+    try std.testing.expect(!target.cell(2, 0).style.inverse);
 }
 
 test "control rename updates sidebar with an incremental frame and no relayout" {
@@ -2515,7 +2522,7 @@ test "control rename updates sidebar with an incremental frame and no relayout" 
     try std.testing.expect(server.presentation.frame_dirty and !server.presentation.full_redraw_pending);
     try server.render(Server.RenderOptions.fromConfig(&config, false));
     const target = &server.presentation.desired;
-    for ("renamed", 1..) |byte, x| try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, 0).*, 0));
+    for ("renamed", 2..) |byte, x| try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, 0).*, 0));
 }
 
 test "window activity comes from unfocused panes and damages sidebar rows on report-only updates" {
@@ -2545,7 +2552,8 @@ test "window activity comes from unfocused panes and damages sidebar rows on rep
         c.ghostty_terminal_vt_write(@ptrCast(case.handle.terminal()), case.report.ptr, case.report.len);
         try server.render(Server.RenderOptions.fromConfig(&config, false));
         const target = &server.presentation.desired;
-        try std.testing.expectEqualStrings(case.glyph, target.grapheme(target.cell(0, 1).*, 1));
+        const activity_x = config_mod.Config.default_sidebar_width - 3;
+        try std.testing.expectEqualStrings(case.glyph, target.grapheme(target.cell(activity_x, 1).*, 1));
     }
     try std.testing.expectEqual(main, server.session.active_window);
     try std.testing.expectEqual(right, window.focused_pane.?);
