@@ -195,6 +195,11 @@ pub fn build(b: *std.Build) !void {
     appearance_test.addArtifactArg(yam);
     b.step("test-appearance", "Verify terminal appearance through a live PTY and daemon").dependOn(&appearance_test.step);
 
+    const client_backpressure_test = b.addSystemCommand(&.{"python3"});
+    client_backpressure_test.addFileArg(b.path("scripts/client-backpressure.py"));
+    client_backpressure_test.addArtifactArg(yam);
+    b.step("test-client-backpressure", "Verify client shutdown and input ordering under backpressure").dependOn(&client_backpressure_test.step);
+
     const pane_run_test = b.addSystemCommand(&.{"python3"});
     pane_run_test.addFileArg(b.path("scripts/pane-run.py"));
     pane_run_test.addArtifactArg(yam);

@@ -11,7 +11,11 @@ const stdin_fd = 0;
 const stdout_fd = 1;
 const max_pending_output_bytes = protocol.max_payload_bytes;
 const input_read_bytes = 4096;
-const KeyboardMode = enum { disabled, waiting, writing, pushed };
+const terminal_drain_ms = 250;
+const terminal_cleanup_ms = 100;
+const blocked_socket_check_ms = 50;
+const socket_end_events = c.POLLHUP | c.POLLERR | c.POLLNVAL;
+const KeyboardMode = enum { disabled, awaiting_query, writing_query, waiting, writing_push, pushed };
 
 /// Attaches the calling terminal to an already-running daemon. This owns only
 /// terminal presentation and framing; session state and pane processes remain
@@ -133,21 +137,28 @@ pub fn requestDelete(socket_path: [*:0]const u8) !void {
 }
 
 pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
-    var connection = try transport.Connection.connect(socket_path);
-    defer connection.deinit();
-    if (!connection.isSameUser()) return error.ForeignSession;
-
     const graphics_mode = attachment.graphicsMode();
     var size = try attachment.terminalSize(stdin_fd, graphics_mode);
     var graphics_used = size.cell_width != 0;
     var outgoing = transport.FrameQueue{};
     defer outgoing.deinit(std.heap.c_allocator);
-    var keyboard: KeyboardMode = if (attachment.kittyKeyboard()) .waiting else .disabled;
-    try sendAttach(&outgoing, size, keyboard == .waiting);
-    try flushBlocking(&outgoing, &connection);
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(std.heap.c_allocator);
-    try awaitAccepted(&connection, &received, monotonicMilliseconds() + 5_000);
+    var attach_tag: protocol.Tag = if (attachment.kittyKeyboard()) .attach_kitty_confirmed else .attach;
+    var connection = attachAttempt(socket_path, &outgoing, &received, size, attach_tag) catch |err| fallback: {
+        // An older daemon rejects the unknown tag before attaching. Retry only
+        // an explicit rejection, not an uncertain or partially accepted attach.
+        if (err != error.AttachRejected or attach_tag != .attach_kitty_confirmed) return err;
+        attach_tag = .attach_kitty;
+        received.clearRetainingCapacity();
+        break :fallback try attachAttempt(socket_path, &outgoing, &received, size, attach_tag);
+    };
+    defer connection.deinit();
+    var keyboard: KeyboardMode = switch (attach_tag) {
+        .attach_kitty_confirmed => .awaiting_query,
+        .attach_kitty => .waiting,
+        else => .disabled,
+    };
 
     // This foreground client does not spawn children. Make EPIPE an ordinary
     // stdout error so terminal restoration runs even for a broken pipe.
@@ -155,29 +166,31 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &saved_pipe);
     defer std.posix.sigaction(.PIPE, &saved_pipe, null);
 
+    const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
+    if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
+    defer _ = c.fcntl(stdout_fd, c.F_SETFL, stdout_flags);
+
     var saved: c.termios = undefined;
     if (c.tcgetattr(stdin_fd, &saved) == -1) return error.TerminalSetupFailed;
     var raw = saved;
     c.cfmakeraw(&raw);
-    if (c.tcsetattr(stdin_fd, c.TCSAFLUSH, &raw) == -1) return error.TerminalSetupFailed;
-    defer _ = c.tcsetattr(stdin_fd, c.TCSAFLUSH, &saved);
-    const terminal_appearance = @import("terminal_appearance.zig");
+    if (c.tcflush(stdin_fd, c.TCIFLUSH) < 0 or c.tcsetattr(stdin_fd, c.TCSANOW, &raw) < 0) return error.TerminalSetupFailed;
     defer {
-        // The keyboard stack is per screen. Undo only our completed push,
-        // before returning to the main screen.
-        if (keyboard == .pushed) writeAll(stdout_fd, kitty_keyboard.pop) catch {};
-        if (graphics_used) writeAll(stdout_fd, @import("kitty_output.zig").cleanup()) catch {};
-        writeAll(stdout_fd, "\x1b[?2026l" ++ @import("ansi.zig").clear_progress ++ bracketed_paste.disable ++ terminal_appearance.focus_unsubscribe ++ terminal_appearance.unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l") catch {};
+        // TCSAFLUSH may wait for blocked terminal output. Restore attributes
+        // immediately, independently of whether escape cleanup got through.
+        while (c.tcsetattr(stdin_fd, c.TCSANOW, &saved) < 0 and c.yam_errno_is_eintr()) {}
+        // Flush after restoring: Darwin sets PENDIN when switching back to
+        // canonical mode, and TCIFLUSH then clears it without draining output.
+        _ = c.tcflush(stdin_fd, c.TCIFLUSH);
     }
-    try writeAll(stdout_fd, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable);
-    if (attach_notice) |notice| try showAttachNotice(notice, size.columns, connection.fd());
+    defer cleanupTerminal(keyboard, graphics_used);
+    const setup_deadline = monotonicMilliseconds() + 5_000;
+    const socket_fd = connection.fd();
+    if (!try writeTerminal("\x1b[?1049h\x1b[?25l\x1b[2J" ++ bracketed_paste.disable, setup_deadline, socket_fd)) return;
+    if (attach_notice) |notice| if (!try showAttachNotice(notice, size.columns, socket_fd, setup_deadline)) return;
     // Enabling DEC 1004 can immediately produce a focus event. Don't let
     // that synthetic input dismiss the attach notice.
-    try writeAll(stdout_fd, terminal_appearance.focus_subscribe);
-
-    const stdout_flags = c.fcntl(stdout_fd, c.F_GETFL);
-    if (stdout_flags < 0 or c.fcntl(stdout_fd, c.F_SETFL, stdout_flags | c.O_NONBLOCK) < 0) return error.TerminalSetupFailed;
-    defer _ = c.fcntl(stdout_fd, c.F_SETFL, stdout_flags);
+    if (!try writeTerminal(@import("terminal_appearance.zig").focus_subscribe, setup_deadline, socket_fd)) return;
 
     const resize_fd = c.yam_resize_watch_start();
     if (resize_fd < 0) return error.ResizeWatchSetupFailed;
@@ -186,32 +199,54 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     var pending_output: std.ArrayListUnmanaged(u8) = .empty;
     defer pending_output.deinit(std.heap.c_allocator);
     var output_start: usize = 0;
-    var socket_state: enum { open, draining, closed } = .open;
+    var socket_state: union(enum) { open, draining: u64, closed: u64 } = .open;
+    var resize_notified = false;
+    var pending_resize: ?attachment.Size = null;
     while (true) {
-        var notifications: [256]u8 = undefined;
-        const resize_notified = c.read(resize_fd, &notifications, notifications.len) > 0;
-        if (attachment.terminalSize(stdin_fd, graphics_mode)) |current_size| {
-            // Even if a rapid shrink/grow ends at the original dimensions,
-            // the outer terminal may no longer match the daemon's diff base.
-            if (resize_notified or !std.meta.eql(current_size, size)) {
-                if (socket_state == .open) try sendResize(&outgoing, current_size);
+        if (socket_state == .open) {
+            var notifications: [256]u8 = undefined;
+            if (c.read(resize_fd, &notifications, notifications.len) > 0) resize_notified = true;
+            if (attachment.terminalSize(stdin_fd, graphics_mode)) |current_size| {
+                // A shrink/grow can invalidate the diff base even if the
+                // sampled size returns to the original dimensions.
+                if (resize_notified or !std.meta.eql(current_size, size)) pending_resize = current_size;
+                resize_notified = false;
                 graphics_used = graphics_used or current_size.cell_width != 0;
                 size = current_size;
+            } else |_| {} // Keep the invalidation until geometry is valid again.
+            // A resize is a single replaceable value until older frames have
+            // left the queue. Never replace a partially transmitted frame.
+            if (pending_resize != null and outgoing.pending() == 0) {
+                try sendResize(&outgoing, pending_resize.?);
+                pending_resize = null;
             }
-        } else |_| {} // Transient invalid geometry during a drag; retry on notification.
+        }
 
         // Leave a complete frame buffered until stdout makes room. Reading
         // ahead could cut a large clipboard or graphics transaction in half.
         const output_blocked = try stageTerminalOutput(std.heap.c_allocator, &received, &pending_output, &output_start, &keyboard);
         if (socket_state == .closed and output_start == pending_output.items.len) break;
+        // Darwin poll can suppress HUP when no events were requested. Request
+        // POLLIN in a non-waiting probe while staging can't accept reads;
+        // waiting on POLLIN here would spin on the unread suffix.
+        if (output_blocked and socket_state == .open and socketEnded(socket_fd)) socket_state = .{ .draining = monotonicMilliseconds() + terminal_drain_ms };
+        const remaining = switch (socket_state) {
+            .open => null,
+            .draining, .closed => |deadline| deadline -| monotonicMilliseconds(),
+        };
+        if (remaining == 0) break;
         var fds: [4]c.pollfd = undefined;
         fds[0] = .{ .fd = resize_fd, .events = c.POLLIN, .revents = 0 };
         var count: usize = 1;
         const input_index = count;
         // A paste can fill the socket queue faster than the daemon drains it.
-        // Wait for space rather than disconnecting mid-paste; reserve a resize frame.
-        const input_frame_space = input_read_bytes + 2 * protocol.Header.bytes_len + @sizeOf(protocol.Resize);
-        const input_fd: c_int = if (socket_state == .open and transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
+        // Wait for space rather than disconnecting mid-paste. A pending resize
+        // follows input already read, but precedes further reads from the TTY.
+        // Reserve one confirmation: the peer can't request the push until it
+        // consumed the query confirmation, so two can never contend for space.
+        const input_frame_space = input_read_bytes + protocol.Header.bytes_len +
+            @as(usize, if (attach_tag == .attach_kitty_confirmed) protocol.Header.bytes_len else 0);
+        const input_fd: c_int = if (socket_state == .open and pending_resize == null and transport.FrameQueue.max_pending_bytes - outgoing.pending() >= input_frame_space) stdin_fd else -1;
         fds[count] = .{ .fd = input_fd, .events = c.POLLIN, .revents = 0 };
         count += 1;
         const socket_index = count;
@@ -225,23 +260,29 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
             count += 1;
             break :index count - 1;
         } else null;
-        if (c.poll(&fds, @intCast(count), -1) < 0) {
+        const timeout: c_int = if (remaining) |ms| @intCast(ms) else if (socket_read == 0) blocked_socket_check_ms else -1;
+        if (c.poll(&fds, @intCast(count), timeout) < 0) {
             if (c.yam_errno_is_eintr()) continue;
             return error.ClientPollFailed;
         }
 
         if (output_index) |index| {
             try flushTerminalOutput(stdout_fd, fds[index].revents, &pending_output, &output_start);
-            if (keyboard == .writing and pending_output.items.len == 0) keyboard = .pushed;
+            if (pending_output.items.len == 0 and (keyboard == .writing_query or keyboard == .writing_push)) {
+                keyboard = if (keyboard == .writing_query) .waiting else .pushed;
+                // A reply or newly enhanced key can become readable as soon
+                // as the write completes. Its input frame must follow the ACK.
+                if (socket_state == .open and attach_tag == .attach_kitty_confirmed) try send(&outgoing, .kitty_written, "");
+            }
         }
 
         const socket_events = fds[socket_index].revents;
-        if ((socket_events & (c.POLLHUP | c.POLLERR | c.POLLNVAL)) != 0) socket_state = .draining;
+        if (socket_state == .open and (socket_events & socket_end_events) != 0) socket_state = .{ .draining = monotonicMilliseconds() + terminal_drain_ms };
         if (socket_read != 0 and (socket_events & transport.read_poll_events) != 0) {
             _ = connection.readInto(&received, std.heap.c_allocator) catch |err| switch (err) {
                 error.PeerClosed => closed: {
                     if (received.items.len != 0) return error.TruncatedFrame;
-                    socket_state = .closed;
+                    socket_state = .{ .closed = if (socket_state == .draining) socket_state.draining else monotonicMilliseconds() + terminal_drain_ms };
                     break :closed false;
                 },
                 else => return err,
@@ -261,7 +302,7 @@ pub fn run(socket_path: [*:0]const u8, attach_notice: ?[]const u8) !void {
     // Only a local EOF needs an explicit detach; closure handles failures.
     if (socket_state == .open) {
         send(&outgoing, .detach, "") catch {};
-        flushBlocking(&outgoing, &connection) catch {};
+        flushUntil(&outgoing, &connection, monotonicMilliseconds() + terminal_drain_ms) catch {};
     }
 }
 
@@ -280,15 +321,16 @@ fn flushTerminalOutput(fd: c_int, events: c_short, pending: *std.ArrayListUnmana
 
 /// Returns true when the next frame must wait for pending terminal output.
 fn stageTerminalOutput(allocator: std.mem.Allocator, received: *std.ArrayListUnmanaged(u8), pending: *std.ArrayListUnmanaged(u8), start: *usize, keyboard: *KeyboardMode) !bool {
-    // Keep the push alone so its completion is identifiable even if a
-    // subsequent terminal write fails.
-    if (keyboard.* == .writing) return true;
+    // Isolate each write-confirmed command at its exact stream position,
+    // after previous output and before staging the next output frame.
+    if (keyboard.* == .writing_query or keyboard.* == .writing_push) return true;
     while (try protocol.decode(received)) |message| {
-        if (message.tag == .kitty_keyboard) {
-            if (keyboard.* != .waiting or message.payload.len != 0) return error.InvalidMessage;
+        if (message.tag == .kitty_query or message.tag == .kitty_keyboard) {
+            const query = message.tag == .kitty_query;
+            if (keyboard.* != (if (query) KeyboardMode.awaiting_query else .waiting) or message.payload.len != 0) return error.InvalidMessage;
             if (pending.items.len != start.*) return true;
-            try pending.appendSlice(allocator, kitty_keyboard.push);
-            keyboard.* = .writing;
+            try pending.appendSlice(allocator, if (query) kitty_keyboard.query else kitty_keyboard.push);
+            keyboard.* = if (query) .writing_query else .writing_push;
             protocol.consume(received, message);
             return true;
         }
@@ -407,7 +449,7 @@ test "client stages a Kitty mode push alone and only for an opted-in attachment"
     keyboard = .waiting;
     try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
     try std.testing.expectEqualStrings(kitty_keyboard.push, pending.items);
-    try std.testing.expectEqual(KeyboardMode.writing, keyboard);
+    try std.testing.expectEqual(KeyboardMode.writing_push, keyboard);
     try std.testing.expect(try stageTerminalOutput(allocator, &received, &pending, &start, &keyboard));
     try std.testing.expectEqualStrings("after", (try protocol.decode(&received)).?.payload);
 }
@@ -423,21 +465,29 @@ test "client frames prefix bytes without interpreting bindings" {
 
 /// Show a client-owned message before the daemon's first redraw. An input
 /// event dismisses it without consuming the input or altering pane geometry.
-fn showAttachNotice(text: []const u8, columns: u16, socket_fd: c_int) !void {
-    try writeAll(stdout_fd, "\x1b[H\x1b[7m");
-    try writeAll(stdout_fd, text[0..@min(text.len, columns)]);
-    try writeAll(stdout_fd, "\x1b[0m");
-    var fds = [_]c.pollfd{
-        .{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 },
-        .{ .fd = socket_fd, .events = 0, .revents = 0 }, // Wake on disconnect, not on redraw data.
-    };
-    _ = c.poll(&fds, fds.len, 1_500);
-    try writeAll(stdout_fd, "\x1b[H\x1b[2J");
+fn showAttachNotice(text: []const u8, columns: u16, socket_fd: c_int, deadline: u64) !bool {
+    if (!try writeTerminal("\x1b[H\x1b[7m", deadline, socket_fd)) return false;
+    if (!try writeTerminal(text[0..@min(text.len, columns)], deadline, socket_fd)) return false;
+    if (!try writeTerminal("\x1b[0m", deadline, socket_fd)) return false;
+    const dismiss = monotonicMilliseconds() + 1_500;
+    var input = c.pollfd{ .fd = stdin_fd, .events = c.POLLIN, .revents = 0 };
+    while (true) {
+        if (socketEnded(socket_fd)) break;
+        const remaining = dismiss -| monotonicMilliseconds();
+        if (remaining == 0 or c.poll(&input, 1, @intCast(@min(remaining, blocked_socket_check_ms))) != 0) break;
+    }
+    return writeTerminal("\x1b[H\x1b[2J", deadline, socket_fd);
 }
 
-fn sendAttach(outgoing: *transport.FrameQueue, size: attachment.Size, kitty: bool) !void {
-    var attach = protocol.Attach.fromSize(size);
-    try outgoing.enqueue(std.heap.c_allocator, if (kitty) .attach_kitty else .attach, std.mem.asBytes(&attach));
+fn attachAttempt(socket_path: [*:0]const u8, outgoing: *transport.FrameQueue, received: *std.ArrayListUnmanaged(u8), size: attachment.Size, tag: protocol.Tag) !transport.Connection {
+    var connection = try transport.Connection.connect(socket_path);
+    errdefer connection.deinit();
+    if (!connection.isSameUser()) return error.ForeignSession;
+    const attach = protocol.Attach.fromSize(size);
+    try send(outgoing, tag, std.mem.asBytes(&attach));
+    try flushBlocking(outgoing, &connection);
+    try awaitAccepted(&connection, received, monotonicMilliseconds() + 5_000);
+    return connection;
 }
 
 fn sendResize(outgoing: *transport.FrameQueue, size: attachment.Size) !void {
@@ -450,7 +500,10 @@ fn send(outgoing: *transport.FrameQueue, tag: protocol.Tag, payload: []const u8)
 }
 
 fn flushBlocking(outgoing: *transport.FrameQueue, connection: *transport.Connection) !void {
-    const deadline = monotonicMilliseconds() + 5_000;
+    return flushUntil(outgoing, connection, monotonicMilliseconds() + 5_000);
+}
+
+fn flushUntil(outgoing: *transport.FrameQueue, connection: *transport.Connection, deadline: u64) !void {
     while (!(try outgoing.flush(connection, std.heap.c_allocator))) {
         transport.waitReady(connection.fd(), c.POLLOUT, deadline) catch |err| return if (err == error.PollTimeout) error.TransportBackpressure else err;
     }
@@ -458,15 +511,46 @@ fn flushBlocking(outgoing: *transport.FrameQueue, connection: *transport.Connect
 
 fn awaitAccepted(connection: *transport.Connection, received: *std.ArrayListUnmanaged(u8), deadline: u64) !void {
     const message = connection.waitFrame(received, std.heap.c_allocator, deadline) catch |err| return if (err == error.PollTimeout) error.HandshakeTimeout else err;
-    if (message.tag != .accepted or message.payload.len != 0) return error.AttachRejected;
+    if (message.tag == .rejected and message.payload.len == 0) return error.AttachRejected;
+    if (message.tag != .accepted or message.payload.len != 0) return error.InvalidMessage;
     protocol.consume(received, message);
 }
 
-fn writeAll(fd: c_int, bytes: []const u8) !void {
+fn socketEnded(fd: c_int) bool {
+    var probe = c.pollfd{ .fd = fd, .events = c.POLLIN, .revents = 0 };
+    return c.poll(&probe, 1, 0) > 0 and (probe.revents & socket_end_events) != 0;
+}
+
+/// For startup only, stop if the socket closes while stdout is unavailable.
+/// Cleanup owns a single short deadline and has no dependency on the peer.
+fn writeTerminal(bytes: []const u8, deadline: u64, socket_fd: ?c_int) !bool {
     var remaining = bytes;
+    var output = c.pollfd{ .fd = stdout_fd, .events = c.POLLOUT, .revents = 0 };
     while (remaining.len != 0) {
-        const count = c.yam_fd_write_nonblocking(fd, remaining.ptr, remaining.len);
-        if (count <= 0) return error.TerminalWriteFailed;
-        remaining = remaining[@intCast(count)..];
+        const time_left = deadline -| monotonicMilliseconds();
+        if (time_left == 0) return error.TerminalWriteTimeout;
+        const count = c.yam_fd_write_nonblocking(stdout_fd, remaining.ptr, remaining.len);
+        if (count < 0) return error.TerminalWriteFailed;
+        if (count > 0) {
+            remaining = remaining[@intCast(count)..];
+            continue;
+        }
+        if (socket_fd) |fd| if (socketEnded(fd)) return false;
+        const interval = if (socket_fd != null) @min(time_left, blocked_socket_check_ms) else time_left;
+        const result = c.poll(&output, 1, @intCast(interval));
+        if (result < 0 and c.yam_errno_is_eintr()) continue;
+        if (result < 0 or (output.revents & socket_end_events) != 0) return error.TerminalWriteFailed;
     }
+    return true;
+}
+
+fn cleanupTerminal(keyboard: KeyboardMode, graphics_used: bool) void {
+    const terminal_appearance = @import("terminal_appearance.zig");
+    const deadline = monotonicMilliseconds() + terminal_cleanup_ms;
+    // The keyboard stack is per screen. Undo only our completed push, before
+    // returning to the main screen. If stdout stays blocked the sequence may
+    // be lost, but termios restoration does not depend on it.
+    if (keyboard == .pushed) _ = writeTerminal(kitty_keyboard.pop, deadline, null) catch false;
+    if (graphics_used) _ = writeTerminal(@import("kitty_output.zig").cleanup(), deadline, null) catch false;
+    _ = writeTerminal("\x1b[?2026l" ++ @import("ansi.zig").clear_progress ++ bracketed_paste.disable ++ terminal_appearance.focus_unsubscribe ++ terminal_appearance.unsubscribe ++ "\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l", deadline, null) catch false;
 }

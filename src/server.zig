@@ -431,14 +431,19 @@ pub const Server = struct {
             self.pending_control = control;
             return false;
         }
-        if ((message.tag != .attach and message.tag != .attach_kitty) or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid()) {
+        const delivery: ?kitty_keyboard.Negotiation.Delivery = switch (message.tag) {
+            .attach_kitty => .legacy,
+            .attach_kitty_confirmed => .confirmed,
+            else => null,
+        };
+        if ((message.tag != .attach and delivery == null) or message.payload.len != @sizeOf(protocol.Attach) or !std.mem.bytesAsValue(protocol.Attach, message.payload).*.valid()) {
             reject(&owned.connection, self.allocator);
             owned.connection.deinit();
             return error.InvalidAttach;
         }
         const hello = std.mem.bytesAsValue(protocol.Attach, message.payload).*;
         try self.attachSocket(owned.connection, hello.geometry.size());
-        if (message.tag == .attach_kitty) self.presentation.keyboard = .want_probe;
+        if (delivery) |value| self.presentation.keyboard = .{ .want_probe = value };
         protocol.consume(&owned.received, message);
         std.mem.swap(std.ArrayListUnmanaged(u8), &owned.received, &self.active_received);
         _ = self.notifyLifecycle(.{ .registry = true });
@@ -471,6 +476,16 @@ pub const Server = struct {
         } orelse return null;
         switch (message.tag) {
             .input => return message.payload,
+            .kitty_written => {
+                if (message.payload.len != 0) {
+                    try self.detach();
+                    return null;
+                }
+                self.presentation.keyboard = self.presentation.keyboard.written(monotonicMilliseconds()) orelse {
+                    try self.detach();
+                    return null;
+                };
+            },
             .resize => {
                 if (message.payload.len != @sizeOf(protocol.Resize)) {
                     try self.detach();
@@ -1690,17 +1705,19 @@ pub const Server = struct {
 
     fn handleTerminalKeys(self: *Server, context: *const InputContext, keys: []const u8, now_ms: u64, effects: *InputEffects) !void {
         var input = keys;
-        while (self.appearance_input.next(&input, now_ms, self.presentation.keyboard.input(now_ms))) |event| {
+        while (self.appearance_input.next(&input, now_ms, self.presentation.keyboard.input())) |event| {
             switch (event) {
                 .keys => |ordinary| try self.handleInput(context, ordinary, effects),
                 .report => |report| self.appearance_probe.receive(report),
                 .keyboard_report => {
-                    if (self.key_codec == null) self.key_codec = kitty_keyboard.Codec.init() catch |err| {
-                        self.diagnostics.pane_input.record(err);
-                        self.presentation.keyboard = .off;
-                        continue;
-                    };
-                    self.presentation.keyboard = .want_push;
+                    self.presentation.keyboard = self.presentation.keyboard.reported(now_ms);
+                    if (self.presentation.keyboard == .want_push and self.key_codec == null) {
+                        self.key_codec = kitty_keyboard.Codec.init() catch |err| {
+                            self.diagnostics.pane_input.record(err);
+                            self.presentation.keyboard = .off;
+                            continue;
+                        };
+                    }
                 },
                 .key => |key| try self.handleEnhancedKey(context, key.value, key.bytes, now_ms, effects),
                 .focus => |focus| {
@@ -3885,7 +3902,7 @@ test "Kitty probe and keys stay outside paste and use existing mux bindings" {
     // transaction and doesn't enable the mode until it receives a reply.
     server.presentation.output.clear();
     server.appearance_probe = .{};
-    server.presentation.keyboard = .want_probe;
+    server.presentation.keyboard = .{ .want_probe = .legacy };
     try server.presentation.queueOutputChunk(server.allocator, &server.appearance_probe, 1);
     const probe = (try protocol.decode(&server.presentation.output.bytes)).?;
     try std.testing.expectEqual(protocol.Tag.output, probe.tag);
@@ -3904,10 +3921,10 @@ test "Kitty probe and keys stay outside paste and use existing mux bindings" {
     try std.testing.expectEqual(command.len, try handle.write(command));
     try expectPaneOutput(handle, "yam-ready");
     try server.handleTerminalInput(&context, "\x1b[200~" ++ text ++ "\x1b[201~", 2, &effects);
-    try std.testing.expect(server.presentation.keyboard == .awaiting);
+    try std.testing.expect(server.presentation.keyboard == .awaiting_legacy);
 
     try server.handleTerminalInput(&context, "\x1b[?", 3, &effects);
-    try std.testing.expect(server.presentation.keyboard == .awaiting);
+    try std.testing.expect(server.presentation.keyboard == .awaiting_legacy);
     try server.handleTerminalInput(&context, "0u", 4, &effects);
     try server.presentation.queueOutputChunk(server.allocator, &server.appearance_probe, 4);
     const push = (try protocol.decode(&server.presentation.output.bytes)).?;

@@ -196,14 +196,19 @@ pub const Presentation = struct {
                 return;
             }
             switch (self.keyboard) {
-                .want_probe => {
-                    try self.queueProtocol(allocator, .output, kitty_keyboard.query);
-                    self.keyboard = .sentProbe(now_ms);
+                .want_probe => |delivery| {
+                    if (delivery == .confirmed) {
+                        try self.queueProtocol(allocator, .kitty_query, "");
+                        self.keyboard = .query_queued;
+                    } else {
+                        try self.queueProtocol(allocator, .output, kitty_keyboard.query);
+                        self.keyboard = .awaiting_legacy;
+                    }
                     return;
                 },
-                .want_push => {
+                .want_push => |delivery| {
                     try self.queueProtocol(allocator, .kitty_keyboard, "");
-                    self.keyboard = .push_queued;
+                    self.keyboard = if (delivery == .confirmed) .push_queued else .on;
                     return;
                 },
                 else => {},
