@@ -257,16 +257,16 @@ pub const Connection = struct {
 
 test "a full Unix listen queue is retryable for a nonblocking control client" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    const id = try SessionId.generate();
-    var path_buffer: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/yam-backlog-{s}.sock", .{id.slice()}, 0);
-    var listener = try Listener.create(path.ptr);
+    var endpoint = try @import("test_socket_path.zig").Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
+    var listener = try Listener.create(path);
     defer listener.deinit();
     var peers: [32]Connection = undefined;
     var count: usize = 0;
     defer for (peers[0..count]) |*peer| peer.deinit();
     while (count < peers.len) : (count += 1) {
-        peers[count] = Connection.connectNonblocking(path.ptr) catch |err| switch (err) {
+        peers[count] = Connection.connectNonblocking(path) catch |err| switch (err) {
             error.ConnectBusy => return,
             else => return err,
         };
@@ -275,10 +275,10 @@ test "a full Unix listen queue is retryable for a nonblocking control client" {
 }
 
 test "reachable decodes fragmented replies and bounds a stalled peer" {
-    const id = try SessionId.generate();
-    var path_buffer: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/yam-probe-{s}.sock", .{id.slice()}, 0);
-    var listener = try Listener.create(path.ptr);
+    var endpoint = try @import("test_socket_path.zig").Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
+    var listener = try Listener.create(path);
     defer listener.deinit();
     const Peer = struct {
         fn run(server: *Listener, reply: bool) void {
@@ -299,12 +299,12 @@ test "reachable decodes fragmented replies and bounds a stalled peer" {
         }
     };
     const first = try std.Thread.spawn(.{}, Peer.run, .{ &listener, true });
-    const ok = reachable(path.ptr);
+    const ok = reachable(path);
     first.join();
     try std.testing.expect(ok);
     const second = try std.Thread.spawn(.{}, Peer.run, .{ &listener, false });
     const start = monotonicMilliseconds();
-    const stalled = reachable(path.ptr);
+    const stalled = reachable(path);
     const elapsed = monotonicMilliseconds() - start;
     second.join();
     try std.testing.expect(!stalled);
@@ -335,8 +335,9 @@ test "session IDs are opaque, stable values with bounded runtime paths" {
 }
 
 test "owner-only Unix listener accepts a nonblocking local connection" {
-    const path = "/tmp/yam-transport-test.sock";
-    removeStaleSocket(path) catch {};
+    var endpoint = try @import("test_socket_path.zig").Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try Listener.create(path);
     defer listener.deinit();
     var client = try Connection.connect(path);

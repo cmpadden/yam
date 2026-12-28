@@ -2447,7 +2447,9 @@ test "the attachment uses one poll entry and requests writes only with queued ou
     defer server.deinit();
     var peer = try test_socket.attach(&server, server.size);
     defer peer.deinit();
-    var listener = try transport.Listener.create("/tmp/yam-server-attachment-poll-test.sock");
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    var listener = try transport.Listener.create(&endpoint.socket);
     defer listener.deinit();
 
     const attached = (try server.buildPollSet(&listener)).attachment.?;
@@ -2464,7 +2466,9 @@ test "the attachment uses one poll entry and requests writes only with queued ou
 }
 
 test "socket presentation streams large output without interleaving clipboard or color probes" {
-    const path = "/tmp/yam-server-output-chunk-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3042,7 +3046,9 @@ test "same-size attach retains presentation storage and requests redraw" {
 }
 
 test "server accepts only one pending socket handshake" {
-    const path = "/tmp/yam-server-pending-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var first = try transport.Connection.connect(path);
@@ -3063,7 +3069,9 @@ test "server accepts only one pending socket handshake" {
 }
 
 test "server rejects an excess same-user client without disturbing its attachment" {
-    const path = "/tmp/yam-server-rejected-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var first = try transport.Connection.connect(path);
@@ -3095,7 +3103,9 @@ test "server rejects an excess same-user client without disturbing its attachmen
 }
 
 test "server expires an incomplete pending handshake" {
-    const path = "/tmp/yam-server-expired-pending-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3115,7 +3125,9 @@ test "server expires an incomplete pending handshake" {
 }
 
 test "server promotes a complete framed socket attach" {
-    const path = "/tmp/yam-server-handshake-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3155,7 +3167,9 @@ test "server promotes a complete framed socket attach" {
 }
 
 test "server dispatches framed socket resize and detach" {
-    const path = "/tmp/yam-server-command-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3198,7 +3212,9 @@ test "server dispatches framed socket resize and detach" {
 
 test "buffered socket work is immediate and survives EOF after a maximum frame" {
     const allocator = std.testing.allocator;
-    const path = "/tmp/yam-server-max-frame-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client: ?transport.Connection = try transport.Connection.connect(path);
@@ -3238,7 +3254,9 @@ test "buffered socket work is immediate and survives EOF after a maximum frame" 
 }
 
 test "active socket EOF detaches without deleting session state" {
-    const path = "/tmp/yam-server-eof-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3258,7 +3276,9 @@ test "active socket EOF detaches without deleting session state" {
 }
 
 test "server dispatches a framed delete request" {
-    const path = "/tmp/yam-server-delete-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3285,7 +3305,9 @@ test "server dispatches a framed delete request" {
 }
 
 test "server owns a validated accepted socket attachment" {
-    const path = "/tmp/yam-server-attachment-test.sock";
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var client = try transport.Connection.connect(path);
@@ -3678,7 +3700,9 @@ test "interactive input is allowed, but rename is rejected at journal capacity" 
 test "copy mode pauses PTY output, including in-place redraws, until exit" {
     var server = try testInputServer("/bin/sh");
     defer server.deinit();
-    var listener = try transport.Listener.create("/tmp/yam-server-copy-poll-test.sock");
+    var endpoint = try test_socket.Path.create();
+    defer endpoint.deinit();
+    var listener = try transport.Listener.create(&endpoint.socket);
     defer listener.deinit();
     const config: config_mod.Config = .{};
     const context = Server.InputContext{ .config = &config, .shell = "/bin/sh", .command = null };

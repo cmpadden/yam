@@ -374,7 +374,9 @@ test "stdout retries EAGAIN but reports poll and write failures" {
 
 test "attach accepts fragmented ack and preserves following output" {
     const allocator = std.testing.allocator;
-    const path = "/tmp/yam-client-fragment-ack-test.sock";
+    var endpoint = try @import("test_socket.zig").Path.create();
+    defer endpoint.deinit();
+    const path = &endpoint.socket;
     var listener = try transport.Listener.create(path);
     defer listener.deinit();
     var connection = try transport.Connection.connect(path);
