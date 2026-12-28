@@ -879,7 +879,8 @@ fn requireAttachTerminal(init: std.process.Init) !void {
 }
 
 fn recoverAndAttach(shell: [*:0]const u8, id: transport.SessionId) !void {
-    var value = try daemon.Daemon.restore(std.heap.c_allocator, .{ .columns = 80, .rows = 24 }, id);
+    const size = try attachment.terminalSize(c.STDIN_FILENO, attachment.graphicsMode());
+    var value = try daemon.Daemon.restore(std.heap.c_allocator, size, id);
     try forkAndAttach(&value, shell);
 }
 

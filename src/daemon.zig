@@ -110,6 +110,8 @@ pub const Daemon = struct {
             if (value.server.session.name == null) return error.JournalReplayUnsupported;
         }
         if (value.server.session.openCount() == 0) return error.SessionDeleted;
+        // Reject before publication or spawning fresh shells for these panes.
+        try value.server.validateRetainedLayout();
         try value.publish();
         return value;
     }

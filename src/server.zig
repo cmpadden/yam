@@ -976,6 +976,13 @@ pub const Server = struct {
         return self.paneBoundsAt(self.size, self.ui.sidebar_width);
     }
 
+    pub fn validateRetainedLayout(self: *const Server) !void {
+        const bounds = self.paneBounds();
+        for (&self.session.windows) |*entry| {
+            if (entry.*) |*window| if (!window.tree.fits(bounds)) return error.TerminalTooSmall;
+        }
+    }
+
     fn prepareRelayout(self: *Server, bounds: layout.Rect, size: Size, separators: *std.ArrayListUnmanaged(layout.Separator)) !void {
         self.relayoutAt(bounds, size, separators) catch |err| {
             try self.rollbackRelayout();
