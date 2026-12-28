@@ -163,6 +163,8 @@ pub const NameMax = 64;
 pub const Window = struct {
     allocator: std.mem.Allocator,
     name: [NameMax]u8 = @splat(0),
+    /// Live launch provenance, not a layout or process ownership relationship.
+    delegation: ?@import("delegation.zig").Delegation = null,
     tree: layout.Tree,
     panes: std.AutoHashMapUnmanaged(PaneId, Pane) = .empty,
     focused_pane: ?PaneId = null,
@@ -212,6 +214,12 @@ pub const Window = struct {
 
     pub fn activity(self: *const Window) pane_bridge.Activity {
         var result: pane_bridge.Activity = .none;
+        if (self.delegation) |*link| {
+            if (link.latest) |*report| result = switch (report.kind) {
+                .blocked => .blocked,
+                .result => .done,
+            };
+        }
         var panes = self.panes.valueIterator();
         while (panes.next()) |pane| {
             const handle = pane.handle orelse continue;

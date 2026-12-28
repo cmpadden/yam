@@ -114,6 +114,9 @@ fn receiveControlResponse(connection: *transport.Connection, allocator: std.mem.
                 .needs_recovery => error.JournalNeedsRecovery,
                 .not_a_run => error.NotARun,
                 .capture_failed => error.CaptureFailed,
+                .run_not_settled => error.RunNotSettled,
+                .invalid_report => error.InvalidReport,
+                .no_live_parent => error.NoLiveParent,
             };
         }
         if (message.tag == .control_end) {

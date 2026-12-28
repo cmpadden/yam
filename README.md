@@ -11,7 +11,7 @@ yam (yet another multiplexer) is a terminal multiplexer with persistent sessions
 - **Agent activity** — See agent status in the sidebar and window picker via [OSC 7501](docs/usage.md#program-activity).
 - **Durable sessions** — [Restore your layout](ARCHITECTURE.md#durability-and-recovery) with fresh shells after a daemon crash.
 - **Terminal integration** — See focused-pane progress in Ghostty, use pane-local colors, and opt in to [command-completion notifications](docs/usage.md#command-completion-notifications) or [Kitty keyboard input](ARCHITECTURE.md#kitty-keyboard-input).
-- **Agent skills** — [Run tasks in nearby panes](#agent-skills) without stealing focus.
+- **Agent skills** — [Run tasks in nearby panes or named worker windows](#agent-skills) without stealing focus.
 
 ## Installation
 
@@ -31,7 +31,7 @@ Use `yam --help` or `yam <command> --help` for CLI usage.
 
 ## Agent skills
 
-yam ships a skill for agents to manage sessions and task delegation.
+yam ships a skill for agents to delegate work to named windows in the same session and check their results.
 
 ```sh
 yam skills list

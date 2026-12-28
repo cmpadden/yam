@@ -129,6 +129,9 @@ pub const Session = struct {
     pub fn installWindow(self: *Session, id: WindowId, window: window_mod.Window, select: bool) !void {
         if (id >= self.windows.len or self.windows[id] != null or self.order_len == self.order.len) return error.InvalidWindow;
         if (window.paneCount() != 1 or window.focused_pane != 0 or window.tree.next_pane_id != 1) return error.InvalidWindow;
+        if (window.delegation) |link| {
+            if (link.parent_window >= self.windows.len or self.windows[link.parent_window] == null) return error.WindowNotFound;
+        }
         const selected = select or self.order_len == 0;
         const facts = [_]journal.Log.Fact{
             .{ .kind = .window_created, .target = .{ .window = id }, .detail = .{ .window_name = .fromSlice(window.nameSlice()) } },
@@ -218,6 +221,14 @@ pub const Session = struct {
         }
         window.deinit();
         self.windows[id] = null;
+        // Slots are reusable. Drop live links before this slot can name a new window.
+        for (&self.windows) |*entry| {
+            if (entry.*) |*child| {
+                if (child.delegation) |*link| {
+                    if (link.parent_window == id) child.delegation = null;
+                }
+            }
+        }
         const remaining = self.order_len - position - 1;
         std.mem.copyForwards(WindowId, self.order[position .. position + remaining], self.order[position + 1 .. self.order_len]);
         self.order_len -= 1;

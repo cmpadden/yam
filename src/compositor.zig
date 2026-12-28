@@ -205,7 +205,13 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, se
     }
 }
 
-pub const PickerItem = struct { id: ?u16 = null, name: []const u8, selected: bool, activity: Activity = .none };
+pub const PickerItem = struct {
+    id: ?u16 = null,
+    name: []const u8,
+    selected: bool,
+    activity: Activity = .none,
+    parent_name: ?[]const u8 = null,
+};
 pub const ModalSize = struct { width: usize, height: ?usize = null };
 pub const PickerView = struct {
     size: ModalSize,
@@ -632,8 +638,11 @@ fn composePicker(view: PickerView, desired: *frame.Frame, theme: ModalTheme) !vo
         if (item.id) |id| {
             if (item.selected) try textAt(desired, x, y, selection_chevron, accent);
             try ActivityMark.fromActivity(item.activity).draw(desired, list_end - 1, y, normal);
-            var line: [window_mod.NameMax + 8]u8 = undefined;
-            const value = try std.fmt.bufPrint(&line, "{d}  {s}", .{ id, item.name });
+            var line: [2 * window_mod.NameMax + 12]u8 = undefined;
+            const value = if (item.parent_name) |parent|
+                try std.fmt.bufPrint(&line, "{d}  {s} ← {s}", .{ id, item.name, parent })
+            else
+                try std.fmt.bufPrint(&line, "{d}  {s}", .{ id, item.name });
             try labelAt(desired, x + 2, y, list_end - 2, value, normal);
         } else {
             var style = normal;

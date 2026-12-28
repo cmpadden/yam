@@ -91,6 +91,89 @@ def exercise(binary, root):
             return json.loads(yam("pane", "capture", run["pane_ref"],
                                   "--session", session).stdout)
 
+        # A named run gets a separate window, even while the picker is open
+        # and a different window is selected. A worker can delegate again.
+        os.write(fd, b"\x01w")
+        read_until(fd, b"foreground")
+        task = json.loads(yam("window", "run", "review-task", "--cwd", str(root), "--",
+                              "/bin/sh", "-c", '"$1" window report blocked "Need a scope decision" && IFS= read -r reply',
+                              "worker", binary, context=inherited).stdout)
+        assert task["session_id"] == session and task["window_id"] != source["window_id"], task
+        read_until(fd, "review-task ← main".encode())
+        running = yam("pane", "reap", task["pane_ref"], "--session", session, check=False)
+        assert running.returncode and b"has not exited and drained" in running.stderr, running
+
+        def reports(context=inherited):
+            return json.loads(yam("window", "reports", context=context).stdout)
+
+        deadline = time.monotonic() + 5
+        blocked_report = []
+        while not blocked_report and time.monotonic() < deadline:
+            blocked_report = reports()
+            if not blocked_report:
+                time.sleep(0.02)
+        assert blocked_report == [{"window_id": task["window_id"], "name": "review-task",
+                                   "kind": "blocked", "text": "Need a scope decision"}], blocked_report
+        delivered = 'Review result: "a ; * b"\nNo changes made.'
+        reply = json.loads(yam("window", "run", "reporter", "--", binary,
+                               "window", "report", "result", delivered, context=inherited).stdout)
+        assert wait(reply)[1]["status"]["exit"] == {"exited": 0}
+        assert reports() == blocked_report + [{"window_id": reply["window_id"], "name": "reporter",
+                                               "kind": "result", "text": delivered}]
+        assert "Review result:" not in capture(source)["text"]
+        assert "Review result:" not in capture(reply)["text"]
+        yam("pane", "reap", reply["pane_ref"], "--session", session)
+        assert reports() == blocked_report
+        no_parent = yam("window", "report", "result", "not a worker", context=inherited, check=False)
+        assert no_parent.returncode and b"no live launching pane" in no_parent.stderr, no_parent
+
+        nested = json.loads(yam("window", "run", "nested-task", "--session", session,
+                                "--from", task["pane_ref"], "--cwd", str(root), "--",
+                                "/bin/sh", "-c", 'test "$PWD" = "$1" || exit 9; '
+                                'IFS= read -r reply; printf "%s %s\\n" "$2" "$reply"; exit 7',
+                                "worker", str(root), "a ; * b").stdout)
+        task_context = dict(inherited, YAM_PANE=task["pane_ref"])
+        nested_context = dict(inherited, YAM_PANE=nested["pane_ref"])
+        yam("window", "report", "result", "Nested report", context=nested_context)
+        assert reports() == blocked_report
+        assert not reports(nested_context)
+        assert reports(task_context) == [{"window_id": nested["window_id"], "name": "nested-task",
+                                          "kind": "result", "text": "Nested report"}]
+        yam("window", "report", "result", "Updated report", context=nested_context)
+        assert [report["text"] for report in reports(task_context)] == ["Updated report"]
+        windows = yam("window", "list", "--session", session).stdout
+        assert b"name=foreground\tpanes=1\tfocused=1" in windows, windows
+        assert b"name=main\tpanes=1\tfocused=0" in windows, windows
+        assert f"name=review-task\tpanes=1\tfocused=0\tparent_window_id={source['window_id']}".encode() in windows, windows
+        assert f"name=nested-task\tpanes=1\tfocused=0\tparent_window_id={task['window_id']}".encode() in windows, windows
+        read_until(fd, "nested-task ← review-task".encode())
+        yam("window", "rename", "renamed-task", "--session", session, "--window", str(task["window_id"]))
+        # The renderer can repaint only the differing suffix on rename.
+        read_until(fd, b"named-task")
+        os.write(fd, b"\x1b")
+        yam("window", "close", "--session", session, "--window", str(task["window_id"]))
+        replacement = yam("window", "create", "replacement", "--session", session).stdout
+        assert f"window_id={task['window_id']}\n".encode() in replacement, replacement
+        nested_window = yam("window", "list", "--session", session, "--window", str(nested["window_id"])).stdout
+        assert b"name=nested-task" in nested_window and b"parent_window_id" not in nested_window, nested_window
+        orphan = yam("window", "report", "result", "cannot reroute", context=nested_context, check=False)
+        assert orphan.returncode and b"no live launching pane" in orphan.stderr, orphan
+        assert not reports()
+        yam("pane", "send-keys", "--session", session, "--window", str(nested["window_id"]),
+            "--pane", str(nested["pane_id"]), data=b"still running\n")
+        assert wait(nested) == (0, {"timed_out": False, "status": {"exit": {"exited": 7}, "output": "eof"}})
+        assert capture(nested)["text"].endswith("a ; * b still running")
+        stale = yam("window", "run", "not-created", "--session", session, "--from", task["pane_ref"],
+                    "--", "/bin/echo", check=False)
+        assert stale.returncode and not stale.stdout, stale
+        stale = yam("pane", "reap", task["pane_ref"], "--session", session, check=False)
+        assert stale.returncode, stale
+        yam("pane", "reap", nested["pane_ref"], "--session", session)
+        windows = yam("window", "list", "--session", session).stdout
+        assert b"name=nested-task" not in windows and b"name=replacement" in windows, windows
+        yam("window", "close", "--session", session, "--window", str(task["window_id"]))
+        yam("window", "focus", match.group(1).decode(), "--session", session)
+
         # Launch beside an inherited pane in an inactive window. Use a space,
         # an empty argument, and shell punctuation to catch accidental joining.
         run = launch("/bin/sh", "-c",
@@ -172,7 +255,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                 yam("pane", "close", str(remaining["pane_id"]), "--session", session,
                     "--window", str(remaining["window_id"]))
                 assert connection.recv(1) == b"", "worker survived its pane closing"
-        print("PASS: pane launch, wait, focus, detach, capture tail, and retained process-group cleanup")
+        print("PASS: named window delegation and reports, pane launch, wait, focus, detach, capture, and cleanup")
     finally:
         for entry in session_ids(yam("sessions", "list", check=False).stdout):
             yam("session", "delete", entry.decode(), check=False)
