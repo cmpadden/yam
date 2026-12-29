@@ -1,0 +1,142 @@
+:root {
+  --vp-c-brand-1: #933454;
+  --vp-c-brand-2: #802947;
+  --vp-c-brand-3: #742340;
+  --vp-c-brand-soft: rgb(147 52 84 / 14%);
+  --yam-code-tint: #a46532;
+  --vp-code-block-bg: color-mix(in srgb, var(--vp-c-bg) 93%, var(--yam-code-tint));
+  --vp-code-copy-code-bg: color-mix(in srgb, var(--vp-c-bg) 97%, var(--yam-code-tint));
+  --yam-heading: #2d1922;
+  --yam-landing-width: 52rem;
+  --yam-leaf: #536720;
+}
+
+:root.dark {
+  --vp-c-brand-1: #f19abb;
+  --vp-c-brand-2: #e27da4;
+  --vp-c-brand-3: #983457;
+  --vp-c-brand-soft: rgb(241 154 187 / 16%);
+  --yam-heading: #f9eaf0;
+  --yam-leaf: #bed583;
+}
+
+.VPNavBar.home .wrapper {
+  padding-inline: 1.5rem;
+}
+
+.VPNavBar.home .container,
+.yam-landing {
+  max-width: var(--yam-landing-width);
+}
+
+.VPNavBar.home .container > .title,
+.VPNavBar .content-body .VPNavBarSearch {
+  display: none;
+}
+
+.Layout.yam-home-page {
+  min-height: 100svh;
+}
+
+.yam-home-page .VPContent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+}
+
+.yam-home-page .VPHome {
+  margin-block: 0;
+  padding-block: clamp(1.75rem, 4vw, 3.25rem);
+}
+
+.yam-landing {
+  margin-inline: auto;
+}
+
+.yam-landing-hero {
+  --yam-hero-logo-size: clamp(5.5rem, 12vw, 8rem);
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  align-items: center;
+  gap: 0.625rem clamp(1rem, 2.5vw, 1.75rem);
+}
+
+.yam-landing-hero > p:first-child {
+  grid-row: span 2;
+  /* The art occupies 46% of the square PNG, starting 26% from the left. */
+  width: calc(var(--yam-hero-logo-size) * 0.46);
+}
+
+.yam-landing-hero img {
+  display: block;
+  width: var(--yam-hero-logo-size);
+  max-width: none;
+  height: auto;
+  translate: -26% 0;
+}
+
+.vp-doc .yam-landing-hero h1 {
+  align-self: end;
+  font-size: clamp(2.75rem, 6vw, 4rem);
+  line-height: 1;
+  color: var(--yam-heading);
+}
+
+.vp-doc .yam-landing-hero p {
+  margin: 0;
+}
+
+.vp-doc .yam-landing-hero p:last-child {
+  align-self: start;
+  color: var(--vp-c-text-2);
+  font-size: clamp(1rem, 3vw, 1.25rem);
+}
+
+.vp-doc .yam-landing h2 {
+  margin: 1.5rem 0 0.5rem;
+  border: 0;
+  padding: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--yam-leaf);
+}
+
+.vp-doc div[class*='language-']:not(.vp-code-group *, .custom-block *) {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 0.75rem;
+}
+
+.vp-doc .yam-landing .language-sh {
+  margin: 0;
+}
+
+.vp-doc .yam-landing .language-sh pre {
+  margin-inline-end: 3.5rem;
+  padding-block: 0.875rem;
+}
+
+.vp-doc .yam-landing .language-sh code {
+  padding-inline: 1rem 0.5rem;
+}
+
+.vp-doc .yam-landing .language-sh > .lang {
+  display: none;
+}
+
+.vp-doc .yam-landing .language-sh > button.copy {
+  top: 50%;
+  translate: 0 -50%;
+  opacity: 1;
+}
+
+@media (min-width: 40rem) {
+  .VPNavBar.home .wrapper {
+    padding-inline: 3rem;
+  }
+}
+
+@media (min-width: 60rem) {
+  .VPNavBar.home .wrapper {
+    padding-inline: 4rem;
+  }
+}
