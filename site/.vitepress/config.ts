@@ -6,7 +6,14 @@ export default defineConfig({
   title: 'yam',
   appearance: 'force-auto',
   description: 'A terminal multiplexer with persistent sessions, powered by libghostty.',
-  head: [['link', { rel: 'icon', type: 'image/png', href: '/yam-logo.png' }]],
+  transformPageData({ frontmatter }, { siteConfig }) {
+    frontmatter.head ??= []
+    frontmatter.head.push(['link', {
+      rel: 'icon',
+      type: 'image/png',
+      href: `${siteConfig.site.base}yam-logo.png`,
+    }])
+  },
   markdown: {
     config(md) {
       const renderLink = md.renderer.rules.link_open!

@@ -45,8 +45,16 @@
 }
 
 .yam-home-page .VPHome {
+  --yam-home-gutter: clamp(1.75rem, 4vw, 3.25rem);
   margin-block: 0;
-  padding-block: clamp(1.75rem, 4vw, 3.25rem);
+  padding-block: var(--yam-home-gutter);
+}
+
+@media (min-height: 36rem) {
+  .yam-home-page .VPHome {
+    /* Balance the navbar's reserved space so the content centers in the viewport. */
+    padding-block-end: calc(var(--yam-home-gutter) + var(--vp-nav-height));
+  }
 }
 
 .yam-landing {
