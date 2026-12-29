@@ -80,6 +80,38 @@ scenario. These are local comparisons, not CI thresholds. Allow a few minutes,
 or pass `-n 100 --samples 20` for a quick run. Pass multiple executable paths to
 compare builds on the same machine.
 
+## Website prototype
+
+The VitePress site in [`site/`](site/) uses Node.js 24 and is independent of the
+Zig build. From the repository root:
+
+```sh
+npm --prefix site ci
+npm --prefix site run dev
+npm --prefix site run build
+```
+
+Edit [`site/index.md`](site/index.md) for the landing page and
+[`docs/usage.md`](docs/usage.md) for the user guide. The static build goes to
+`site/.vitepress/dist/`.
+
+### Deploy the website
+
+In the repository's **Settings → Pages**, set **Source** to **GitHub Actions**.
+For a repository where Pages is not yet enabled, an admin can also do this with:
+
+```sh
+gh api --method POST repos/cmpadden/yam/pages -f build_type=workflow
+```
+
+The [Deploy website workflow](.github/workflows/pages.yml) publishes site changes
+on `main` to <https://colton.foo/yam/>. To deploy manually after the
+workflow is on `main`:
+
+```sh
+gh workflow run pages.yml --repo cmpadden/yam --ref main
+```
+
 ## Manual releases
 
 Pushing a new tag does not start a release. Build macOS on an Apple Silicon

@@ -15,9 +15,13 @@ yam (yet another multiplexer) is a terminal multiplexer with persistent sessions
 
 ## Installation
 
+<!-- #region install -->
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cmpadden/yam/main/scripts/install.sh | sh
 ```
+
+<!-- #endregion install -->
 
 ## Quick start
 
