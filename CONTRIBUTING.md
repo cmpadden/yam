@@ -105,7 +105,7 @@ gh api --method POST repos/cmpadden/yam/pages -f build_type=workflow
 ```
 
 The [Deploy website workflow](.github/workflows/pages.yml) publishes site changes
-on `main` to <https://cmpadden.github.io/yam/>. To deploy manually after the
+on `main` to <https://colton.foo/yam/>. To deploy manually after the
 workflow is on `main`:
 
 ```sh
