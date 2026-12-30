@@ -204,7 +204,8 @@ pub const Daemon = struct {
 
     fn writeCheckpoint(self: *Daemon) !void {
         try self.server.session.journal.flush();
-        try checkpoint.writeVersion(self.durability_paths.checkpointPath().ptr, &self.server.session, self.legacy_checkpoint);
+        const saved_at = try checkpoint.writeVersion(self.durability_paths.checkpointPath().ptr, &self.server.session, self.legacy_checkpoint);
+        self.server.noteCheckpoint(saved_at);
     }
 
     fn publishRegistry(self: *Daemon) !void {
@@ -373,13 +374,16 @@ test "checkpoint failure leaves only checkpoint work pending" {
     var daemon = try Daemon.create(std.testing.allocator, .{ .columns = 80, .rows = 24 });
     defer daemon.deinit();
     _ = try daemon.server.session.createWindow("main");
-    const before = (try checkpoint.summary(daemon.durability_paths.checkpointPath().ptr)).applied_sequence;
+    const path = daemon.durability_paths.checkpointPath().ptr;
+    const before = try checkpoint.summary(path);
+    try std.testing.expectEqual(before.snapshotted_at, daemon.server.last_snapshotted_at);
     durability.injectTestFailure(.checkpoint_before_rename);
     defer durability.injectTestFailure(.none);
     try std.testing.expect(!Daemon.publishLifecycle(&daemon, .{ .checkpoint = true, .registry = true }));
     try std.testing.expect(daemon.persistenceHealth().pending);
     try std.testing.expectEqual(error.CheckpointWriteFailed, daemon.persistenceHealth().last_error.?);
-    try std.testing.expectEqual(before, (try checkpoint.summary(daemon.durability_paths.checkpointPath().ptr)).applied_sequence);
+    try std.testing.expectEqual(before.applied_sequence, (try checkpoint.summary(path)).applied_sequence);
+    try std.testing.expectEqual(before.snapshotted_at, daemon.server.last_snapshotted_at);
     try std.testing.expectEqual(@as(usize, 1), (try registry.read(daemon.paths.metadataPath().ptr)).window_count);
 
     // Retrying a failed checkpoint must not repeat the successful registry write.
@@ -387,7 +391,9 @@ test "checkpoint failure leaves only checkpoint work pending" {
     daemon.retryPublication();
     try std.testing.expect(!daemon.persistenceHealth().pending);
     try std.testing.expect(daemon.persistenceHealth().last_error == null);
-    try std.testing.expectEqual(daemon.server.session.journal.next_sequence - 1, (try checkpoint.summary(daemon.durability_paths.checkpointPath().ptr)).applied_sequence.?);
+    const saved = try checkpoint.summary(path);
+    try std.testing.expectEqual(daemon.server.session.journal.next_sequence - 1, saved.applied_sequence.?);
+    try std.testing.expectEqual(saved.snapshotted_at, daemon.server.last_snapshotted_at);
     try std.testing.expectError(error.RegistryReadFailed, registry.read(daemon.paths.metadataPath().ptr));
 }
 

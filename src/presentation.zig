@@ -432,6 +432,7 @@ pub const Presentation = struct {
                 .rect = .{ .x = 0, .y = 0, .width = bounds.x, .height = bounds.height },
                 .items = sidebar_items[0..count],
                 .format = &options.config.sidebar_format,
+                .last_snapshotted_at = ui_view.last_snapshotted_at,
             };
         };
         if (self.sidebar_dirty) {
@@ -520,6 +521,7 @@ pub const RenderOptions = struct {
 /// mutates input state or reads the clock.
 pub const View = struct {
     sidebar_width: ?u16 = null,
+    last_snapshotted_at: i64 = 0,
     labels: ?*const modal.Labels = null,
     notice: ?[]const u8 = null,
     diagnostics: ?compositor.DiagnosticsView = null,

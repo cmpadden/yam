@@ -59,13 +59,16 @@ fn encodeVersion(allocator: std.mem.Allocator, session: *const session_mod.Sessi
 /// Persists only yam-owned mux metadata. Pane processes and terminal contents
 /// are deliberately absent: recovery creates fresh interactive shells.
 pub fn write(path: [*:0]const u8, session: *const session_mod.Session) !void {
-    return writeVersion(path, session, false);
+    _ = try writeVersion(path, session, false);
 }
 
-pub fn writeVersion(path: [*:0]const u8, session: *const session_mod.Session, legacy: bool) !void {
-    const bytes = try encodeVersion(std.heap.c_allocator, session, c.time(null), legacy);
+/// Returns the exact timestamp persisted in the checkpoint, on success.
+pub fn writeVersion(path: [*:0]const u8, session: *const session_mod.Session, legacy: bool) !i64 {
+    const snapshotted_at = c.time(null);
+    const bytes = try encodeVersion(std.heap.c_allocator, session, snapshotted_at, legacy);
     defer std.heap.c_allocator.free(bytes);
     try durability.writeCheckpoint(path, bytes);
+    return snapshotted_at;
 }
 
 pub fn summary(path: [*:0]const u8) !Summary {
