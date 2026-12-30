@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/pages.yml'
       - 'site/**'
+      - 'scripts/install.sh'
       - 'README.md'
       - 'docs/usage.md'
       - 'assets/yam-logo.png'
@@ -47,6 +48,9 @@ jobs:
         run: |
           npm ci
           npm run build -- --base "${PAGES_BASE_PATH%/}/"
+
+      - name: Stage installer
+        run: cp scripts/install.sh site/.vitepress/dist/install.sh
 
       - name: Upload website
         uses: actions/upload-pages-artifact@v5
