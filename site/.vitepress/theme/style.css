@@ -7,7 +7,7 @@
   --vp-code-block-bg: color-mix(in srgb, var(--vp-c-bg) 93%, var(--yam-code-tint));
   --vp-code-copy-code-bg: color-mix(in srgb, var(--vp-c-bg) 97%, var(--yam-code-tint));
   --yam-heading: #2d1922;
-  --yam-landing-width: 52rem;
+  --yam-landing-width: 36rem;
   --yam-leaf: #536720;
 }
 
@@ -52,8 +52,8 @@
 
 @media (min-height: 36rem) {
   .yam-home-page .VPHome {
-    /* Balance the navbar's reserved space so the content centers in the viewport. */
-    padding-block-end: calc(var(--yam-home-gutter) + var(--vp-nav-height));
+    /* Offset the navbar's reserved space, then bias the visual center upward. */
+    padding-block-end: calc(var(--yam-home-gutter) + var(--vp-nav-height) + 1.5rem);
   }
 }
 
