@@ -193,7 +193,8 @@ Use `yam config list` to print your config. Start a new session to use changes.
 
 - `sidebar-width` includes the divider (default 28, range 4–256). The sidebar
   does not take keyboard focus and hides if fewer than 40 columns would remain
-  for panes or if the split layout would not fit.
+  for panes or if the split layout would not fit. When there’s room, the footer
+  shows when the last successful session snapshot was saved (UTC).
 - `sidebar-format` accepts `#{window_index}`, `#{window_name}`, `#{pane_count}`,
   and `#{active_pane_id}`. The pane ID belongs to the focused pane in that row's
   window (`-` if none).

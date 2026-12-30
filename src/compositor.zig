@@ -4,6 +4,7 @@ const layout = @import("layout.zig");
 const pane_label = @import("pane_label.zig");
 const Activity = @import("pane.zig").Activity;
 const text_fmt = @import("text_format.zig");
+const snapshot_time = @import("snapshot_time.zig");
 const window_mod = @import("window.zig");
 const labelAt = @import("modal_text.zig").draw;
 const graphics = @import("graphics.zig");
@@ -14,7 +15,9 @@ const Size = @import("geometry.zig").Size;
 /// content is restored for exactly those rows before the current overlay is
 /// applied and recorded in `overlay_damage` for the next transaction.
 pub fn compose(window: *window_mod.Window, separators: []const layout.Separator, separator_color: u8, modal_theme: ModalTheme, sidebar: ?SidebarView, overlay: ?Overlay, desired: *frame.Frame, damage: *frame.Damage, overlay_damage: *frame.Damage, full: bool, now_ms: u64) !void {
-    if (full) damage.markAll() else if (sidebar) |view| view.markActivityDamage(desired, damage);
+    var time_buffer: [32]u8 = undefined;
+    const footer = if (sidebar) |view| view.snapshotFooter(&time_buffer) else null;
+    if (full) damage.markAll() else if (sidebar) |view| view.markActivityDamage(desired, damage, footer != null);
 
     var iterator = window.panes.iterator();
     while (iterator.next()) |entry| {
@@ -61,7 +64,7 @@ pub fn compose(window: *window_mod.Window, separators: []const layout.Separator,
         }
     }
 
-    if (sidebar) |view| try drawWindowList(desired, view, modal_theme, separator_style, damage);
+    if (sidebar) |view| try drawWindowList(desired, view, modal_theme, separator_style, damage, footer);
 
     if (overlay) |value| {
         value.markDamage(desired, overlay_damage);
@@ -152,10 +155,32 @@ pub const SidebarView = struct {
     rect: layout.Rect,
     items: []const SidebarItem,
     format: *const text_fmt.Format = &text_fmt.default_sidebar,
+    last_snapshotted_at: i64 = 0,
 
-    fn firstVisible(self: SidebarView) usize {
+    const footer_label = "Saved ";
+
+    fn snapshotFooter(self: SidebarView, buffer: []u8) ?[]const u8 {
+        // A one-row sidebar must still show the active window.
+        if (self.rect.height < 2 or self.last_snapshotted_at <= 0) return null;
+        const stamp = snapshot_time.format(self.last_snapshotted_at, buffer);
+        const split = std.mem.indexOfScalar(u8, stamp, 'T') orelse return null;
+        const available = self.rect.width - 2; // left margin and divider
+        if (footer_label.len + stamp.len <= available) {
+            buffer[split] = ' ';
+            return stamp;
+        }
+        const time = stamp[split + 1 ..];
+        return if (footer_label.len + time.len <= available) time else null;
+    }
+
+    fn listBottom(self: SidebarView, has_footer: bool) usize {
+        return self.rect.bottom() - @intFromBool(has_footer);
+    }
+
+    fn firstVisible(self: SidebarView, has_footer: bool) usize {
+        const list_height = self.listBottom(has_footer) - self.rect.y;
         for (self.items, 0..) |item, index| {
-            if (item.selected) return index + 1 -| self.rect.height;
+            if (item.selected) return index + 1 -| list_height;
         }
         return 0;
     }
@@ -169,20 +194,20 @@ pub const SidebarView = struct {
         return self.rect.right() - 2 - self.padding();
     }
 
-    fn markActivityDamage(self: SidebarView, target: *const frame.Frame, damage: *frame.Damage) void {
+    fn markActivityDamage(self: SidebarView, target: *const frame.Frame, damage: *frame.Damage, has_footer: bool) void {
         const x = self.activityColumn();
         // OSC reports need not damage any terminal cells. Compare against the
         // existing projection rather than retaining another activity cache.
-        for (self.items[self.firstVisible()..], self.rect.y..) |item, y| {
-            if (y == self.rect.bottom()) break;
+        for (self.items[self.firstVisible(has_footer)..], self.rect.y..) |item, y| {
+            if (y == self.listBottom(has_footer)) break;
             if (damage.rows[y] == 0 and !std.mem.eql(u8, ActivityMark.fromActivity(item.activity).glyph, target.grapheme(target.cell(x, y).*, y))) damage.mark(y);
         }
     }
 };
 
-fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, separator_style: frame.Style, damage: *const frame.Damage) !void {
+fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, separator_style: frame.Style, damage: *const frame.Damage, footer: ?[]const u8) !void {
     const rect = view.rect;
-    const start = view.firstVisible();
+    const start = view.firstVisible(footer != null);
     const edge = rect.right() - 1;
     const activity_x = view.activityColumn();
     const style = frame.Style{ .foreground = theme.foreground, .background = theme.background };
@@ -193,7 +218,12 @@ fn drawWindowList(target: *frame.Frame, view: SidebarView, theme: ModalTheme, se
         const item = if (index < view.items.len) view.items[index] else null;
         try target.set(edge, y, "│", .text, separator_style);
         for (rect.x..edge) |x| target.setBlank(x, y, style);
-        if (item) |entry| {
+        if (y >= view.listBottom(footer != null)) {
+            var dim = style;
+            dim.dim = true;
+            try labelAt(target, rect.x + 1, y, edge, SidebarView.footer_label, dim);
+            try labelAt(target, rect.x + 1 + SidebarView.footer_label.len, y, edge, footer.?, dim);
+        } else if (item) |entry| {
             if (entry.selected) try textAt(target, rect.x, y, selection_chevron, selection);
             try ActivityMark.fromActivity(entry.activity).draw(target, activity_x, y, style);
             // A window name is longer than any numeric field can be.
@@ -794,7 +824,7 @@ test "scroll overlay replaces only the bottom row" {
 }
 
 test "window sidebar keeps the active row visible and clips to its own rectangle" {
-    var target = try frame.Frame.init(std.testing.allocator, 14, 2);
+    var target = try frame.Frame.init(std.testing.allocator, 18, 2);
     defer target.deinit();
     var damage = try frame.Damage.init(std.testing.allocator, target.height);
     defer damage.deinit();
@@ -808,7 +838,7 @@ test "window sidebar keeps the active row visible and clips to its own rectangle
     try drawWindowList(&target, .{
         .rect = .{ .x = 0, .y = 0, .width = 11, .height = 2 },
         .items = items,
-    }, .{}, .{}, &damage);
+    }, .{}, .{}, &damage, null);
     try std.testing.expectEqualStrings("5", target.grapheme(target.cell(2, 0).*, 0));
     try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 1).*, 1));
     try std.testing.expectEqualStrings("9", target.grapheme(target.cell(2, 1).*, 1));
@@ -820,8 +850,20 @@ test "window sidebar keeps the active row visible and clips to its own rectangle
     try std.testing.expectEqualStrings("│", target.grapheme(target.cell(10, 1).*, 1));
     try std.testing.expectEqualStrings("x", target.grapheme(target.cell(11, 1).*, 1));
 
+    // A footer takes one list row, without scrolling the active window out.
+    var view: SidebarView = .{ .rect = .{ .x = 0, .y = 0, .width = 17, .height = 2 }, .items = items, .last_snapshotted_at = 1_700_000_000 };
+    var buffer: [32]u8 = undefined;
+    try drawWindowList(&target, view, .{}, .{}, &damage, view.snapshotFooter(&buffer));
+    try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 0).*, 0));
+    for ("Saved 22:13:20Z", 1..) |byte, x| {
+        try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, 1).*, 1));
+    }
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(16, 1).*, 1));
+    view.rect.height = 1;
+    try std.testing.expect(view.snapshotFooter(&buffer) == null);
+
     // At minimum width the gaps disappear, not the label or status.
-    try drawWindowList(&target, .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 2 }, .items = items }, .{}, .{}, &damage);
+    try drawWindowList(&target, .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 2 }, .items = items }, .{}, .{}, &damage, null);
     for ([_][]const u8{ "›", "9", "x", "│" }, 0..) |glyph, x| {
         try std.testing.expectEqualStrings(glyph, target.grapheme(target.cell(x, 1).*, 1));
     }

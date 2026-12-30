@@ -187,6 +187,8 @@ pub const Server = struct {
     lifecycle_context: ?*anyopaque = null,
     lifecycle_callback: ?*const fn (*anyopaque, Publication) bool = null,
     lifecycle_retry_callback: ?*const fn (*anyopaque) void = null,
+    /// Presentation cache of the timestamp in the last published checkpoint.
+    last_snapshotted_at: i64 = 0,
     presentation: Presentation,
     terminal_input: bracketed_paste.Decoder = .{},
     outer_focus: ?terminal_appearance.Focus = null,
@@ -333,6 +335,15 @@ pub const Server = struct {
         self.lifecycle_context = context;
         self.lifecycle_callback = callback;
         self.lifecycle_retry_callback = retry_callback;
+    }
+
+    pub fn noteCheckpoint(self: *Server, saved_at: i64) void {
+        if (self.last_snapshotted_at == saved_at) return;
+        self.last_snapshotted_at = saved_at;
+        if (self.ui.sidebar_width != null) {
+            self.presentation.sidebar_dirty = true;
+            self.presentation.frame_dirty = true;
+        }
     }
 
     fn notifyLifecycle(self: *const Server, publication: Publication) bool {
@@ -1159,6 +1170,7 @@ pub const Server = struct {
         const now_ms = monotonicMilliseconds();
         try self.presentation.render(self.allocator, &self.session, self.size, options, .{
             .sidebar_width = self.ui.sidebar_width,
+            .last_snapshotted_at = self.last_snapshotted_at,
             .labels = if (self.ui.labelsActive()) &self.ui.mode.labels else null,
             .notice = if (self.ui.snapshot_notice_until_ms != null)
                 if (self.ui.snapshot_notice_saved) "Session snapshot saved" else "Session snapshot failed"
@@ -2844,6 +2856,29 @@ test "sidebar format uses the pane count and focus of each window" {
     try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 0).*, 0));
     try std.testing.expectEqualStrings("", target.grapheme(target.cell(0, 1).*, 1));
     try std.testing.expect(!target.cell(2, 0).style.inverse);
+}
+
+test "checkpoint publication updates the sidebar footer in an incremental frame" {
+    var server = try Server.initDetached(std.testing.allocator, .{ .columns = 80, .rows = 24 });
+    defer server.deinit();
+    _ = try server.session.createWindow("main");
+    try server.setSidebar(config_mod.Config.default_sidebar_width);
+    const config: config_mod.Config = .{};
+    try server.render(Server.RenderOptions.fromConfig(&config, true));
+    server.presentation.markPresented(1);
+    server.presentation.full_redraw_pending = false;
+
+    const y = server.size.rows - 1;
+    const target = &server.presentation.desired;
+    try std.testing.expectEqualStrings("", target.grapheme(target.cell(1, y).*, y));
+    server.noteCheckpoint(1_700_000_000);
+    try std.testing.expect(server.presentation.frame_dirty and !server.presentation.full_redraw_pending);
+    try server.render(Server.RenderOptions.fromConfig(&config, false));
+    for ("Saved 2023-11-14 22:13:20Z", 1..) |byte, x| {
+        try std.testing.expectEqualStrings(&.{byte}, target.grapheme(target.cell(x, y).*, y));
+    }
+    try std.testing.expectEqualStrings("│", target.grapheme(target.cell(config.sidebar_width - 1, y).*, y));
+    try std.testing.expectEqualStrings("›", target.grapheme(target.cell(0, 0).*, 0));
 }
 
 test "control rename updates sidebar with an incremental frame and no relayout" {
